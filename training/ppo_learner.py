@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,34 @@ from features.encoder import (
 )
 from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.delay_wrapper import DelayWrapperConfig
 
 from .reward import RewardConfig, RewardShaper
+
+_ENCODER_KEYS: tuple[str, ...] = (
+    "grid_base",
+    "grid_friendly_ids",
+    "grid_enemy_ids",
+    "global_scalars",
+    "hand_meta",
+    "hand_ids",
+    "next_id",
+    "queue_ids",
+    "ability_champ_ids",
+    "enemy_seen_ids",
+    "type_mask",
+    "slot_mask",
+    "tile_mask",
+    "priv_scalars",
+    "priv_hand_ids",
+    "priv_next_id",
+    "priv_queue_ids",
+    "priv_deck_ids",
+    "priv_ability_ids",
+)
 
 
 @dataclass
@@ -43,11 +67,13 @@ class PPOConfig:
     num_envs: int = 16
     threads: int = 4
     decision_ticks: int = 5
+    fast_chain_ticks: int = 1
+    max_fast_chain: int = 3
     level: int = 11
     tower_level: int = 11
     max_ticks: int = 6000
     inactivity_limit_seconds: float = 15.0
-    inactivity_mode: str = "force_action"
+    inactivity_mode: str = "penalty"
     extra_delay_enabled: bool = False
     extra_delay_min_ticks: int = 3
     extra_delay_max_ticks: int = 7
@@ -66,18 +92,21 @@ class PPOConfig:
 
     # PPO hyperparameters
     steps_per_rollout: int = 128
-    seq_len: int = 16
+    seq_len: int = 32
     total_updates: int = 200
-    gamma: float = 0.995
-    gae_lambda: float = 0.95
+    gamma: float = 0.999
+    gae_lambda: float = 0.97
     lr: float = 3e-4
     lr_end: float = 1e-4
     clip_coef: float = 0.2
-    value_clip_coef: float = 0.2
+    value_clip_coef: float = 0.0
     vf_coef: float = 0.5
     v_obs_coef: float = 0.25
     entropy_coef_start: float = 0.015
     entropy_coef_end: float = 0.003
+    ent_slot_weight: float = 0.5
+    ent_tile_weight: float = 0.15
+    weight_decay: float = 0.0
     max_grad_norm: float = 0.5
     update_epochs: int = 3
     num_minibatches: int = 4
@@ -131,160 +160,200 @@ def resolve_device(requested: str) -> torch.device:
 
 
 class _RolloutStorage:
-    """Pre-allocated sequence storage for `(T, B, ...)` recurrent CTDE PPO rollouts."""
+    """Variable-length per-seat rollout buffer supporting fast-chain SMDP transitions."""
 
-    def __init__(
+    def __init__(self, num_seats: int, seq_len: int, gru_dim: int) -> None:
+        self.num_seats = int(num_seats)
+        self.seq_len = int(seq_len)
+        self.gru_dim = int(gru_dim)
+        self.clear()
+
+    def clear(self) -> None:
+        """Reset all per-seat trajectories for the next rollout."""
+        self._obs: list[dict[str, list[np.ndarray]]] = [
+            {k: [] for k in _ENCODER_KEYS} for _ in range(self.num_seats)
+        ]
+        self._hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
+        self._actions: list[list[int]] = [[] for _ in range(self.num_seats)]
+        self._log_probs: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._values_full: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._values_obs: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._rewards: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._dones: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._truncated: list[list[bool]] = [[] for _ in range(self.num_seats)]
+        self._valid: list[list[bool]] = [[] for _ in range(self.num_seats)]
+        self._dt_ticks: list[list[int]] = [[] for _ in range(self.num_seats)]
+
+    def add_seat_step(
         self,
-        steps: int,
-        num_seats: int,
-        seq_len: int,
-        gru_dim: int,
-    ) -> None:
-        if steps % seq_len != 0:
-            raise ValueError(
-                f"steps_per_rollout ({steps}) must be divisible by seq_len ({seq_len})"
-            )
-        self.steps = steps
-        self.num_seats = num_seats
-        self.seq_len = seq_len
-        self.gru_dim = gru_dim
-
-        # Per-step encoded arrays stored on CPU (compact & low VRAM overhead)
-        self._batches: list[EncoderBatch] = []
-        self.actions = np.zeros((steps, num_seats), dtype=np.int64)
-        self.log_probs = np.zeros((steps, num_seats), dtype=np.float32)
-        self.values_full = np.zeros((steps, num_seats), dtype=np.float32)
-        self.values_obs = np.zeros((steps, num_seats), dtype=np.float32)
-        self.rewards = np.zeros((steps, num_seats), dtype=np.float32)
-        self.dones = np.zeros((steps, num_seats), dtype=np.float32)
-        self.truncated = np.zeros((steps, num_seats), dtype=bool)
-        self.valid = np.zeros((steps, num_seats), dtype=bool)
-        self.hx_init = np.zeros((steps, num_seats, gru_dim), dtype=np.float32)
-
-    def clear_batches(self) -> None:
-        self._batches.clear()
-
-    def add_step(
-        self,
-        t: int,
+        seat_idx: int,
         enc_batch: EncoderBatch,
+        batch_row: int,
         hx_before: np.ndarray,
-        actions: np.ndarray,
-        log_probs: np.ndarray,
-        v_full: np.ndarray,
-        v_obs: np.ndarray,
-    ) -> None:
-        if t == len(self._batches):
-            self._batches.append(enc_batch)
-        else:
-            self._batches[t] = enc_batch
-        self.hx_init[t] = hx_before
-        self.actions[t] = actions
-        self.log_probs[t] = log_probs
-        self.values_full[t] = v_full
-        self.values_obs[t] = v_obs
+        action: int,
+        log_prob: float,
+        v_full: float,
+        v_obs: float,
+        *,
+        valid: bool = True,
+    ) -> int:
+        """Append one decision transition for `seat_idx` and return its transition index."""
+        obs_lists = self._obs[seat_idx]
+        for k in _ENCODER_KEYS:
+            val = getattr(enc_batch, k)
+            obs_lists[k].append(val[batch_row])
+        self._hx_init[seat_idx].append(hx_before)
+        self._actions[seat_idx].append(int(action))
+        self._log_probs[seat_idx].append(float(log_prob))
+        self._values_full[seat_idx].append(float(v_full))
+        self._values_obs[seat_idx].append(float(v_obs))
+        self._rewards[seat_idx].append(0.0)
+        self._dones[seat_idx].append(0.0)
+        self._truncated[seat_idx].append(False)
+        self._valid[seat_idx].append(bool(valid))
+        self._dt_ticks[seat_idx].append(0)
+        return len(self._actions[seat_idx]) - 1
 
-    def set_outcome(
+    def accumulate_outcome(
         self,
-        t: int,
-        rewards: np.ndarray,
-        dones: np.ndarray,
-        truncated: np.ndarray,
-        valid: np.ndarray,
+        seat_idx: int,
+        trans_idx: int,
+        reward_delta: float,
+        dt_delta: int,
+        done: bool,
+        truncated: bool,
+        forced: bool,
     ) -> None:
-        self.rewards[t] = rewards
-        self.dones[t] = dones.astype(np.float32)
-        self.truncated[t] = truncated
-        self.valid[t] = valid
+        """Accumulate rewards and duration over simulation sub-ticks onto `trans_idx`."""
+        self._rewards[seat_idx][trans_idx] += float(reward_delta)
+        self._dt_ticks[seat_idx][trans_idx] += int(dt_delta)
+        if done:
+            self._dones[seat_idx][trans_idx] = 1.0
+        if truncated:
+            self._truncated[seat_idx][trans_idx] = True
+        if forced:
+            self._valid[seat_idx][trans_idx] = False
 
-    def compute_gae(
+    def compute_gae_and_pack(
         self,
         next_v_full: np.ndarray,
         gamma: float,
         gae_lambda: float,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute GAE advantages and returns, masking autoreset frames and bootstrapping cuts."""
-        adv = np.zeros((self.steps, self.num_seats), dtype=np.float32)
-        last = np.zeros(self.num_seats, dtype=np.float32)
+        decision_ticks: int,
+    ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        """Compute semi-MDP GAE per seat and pack padded `(N_chunks, seq_len, ...)` batches."""
+        chunk_obs: dict[str, list[np.ndarray]] = {k: [] for k in _ENCODER_KEYS}
+        chunk_actions: list[np.ndarray] = []
+        chunk_old_lp: list[np.ndarray] = []
+        chunk_old_vf: list[np.ndarray] = []
+        chunk_adv: list[np.ndarray] = []
+        chunk_ret: list[np.ndarray] = []
+        chunk_dones_gru: list[np.ndarray] = []
+        chunk_valid: list[np.ndarray] = []
+        chunk_hx0: list[np.ndarray] = []
 
-        for t in reversed(range(self.steps)):
-            is_valid = self.valid[t]
-            is_done = self.dones[t] > 0.5
-            is_trunc = self.truncated[t]
+        all_ret_valid: list[np.ndarray] = []
+        all_vf_valid: list[np.ndarray] = []
+        sl = self.seq_len
+        base_ticks = float(max(1, decision_ticks))
 
-            running = np.where(is_done, 0.0, 1.0).astype(np.float32)
-            next_v = next_v_full if t == self.steps - 1 else self.values_full[t + 1]
-            # For truncated/faulted episodes, bootstrap at V(s_t) so no artificial zero terminal
-            bootstrap = np.where(is_trunc, self.values_full[t], next_v * running)
-            delta = self.rewards[t] + gamma * bootstrap - self.values_full[t]
-            cur_adv = delta + gamma * gae_lambda * running * last
-            adv[t] = np.where(is_valid, cur_adv, 0.0)
-            last = np.where(is_valid, cur_adv, 0.0)
+        for s in range(self.num_seats):
+            l_len = len(self._actions[s])
+            if l_len == 0:
+                continue
 
-        returns = adv + self.values_full
-        return adv, returns
+            vf_arr = np.asarray(self._values_full[s], dtype=np.float32)
+            rew_arr = np.asarray(self._rewards[s], dtype=np.float32)
+            dones_arr = np.asarray(self._dones[s], dtype=np.float32)
+            trunc_arr = np.asarray(self._truncated[s], dtype=bool)
+            valid_arr = np.asarray(self._valid[s], dtype=bool)
+            dt_arr = np.asarray(self._dt_ticks[s], dtype=np.int32)
 
-    def stacked_sequences(
-        self,
-        advantages: np.ndarray,
-        returns: np.ndarray,
-    ) -> dict[str, np.ndarray]:
-        """Stack `(T, B, ...)` tensors into `(num_chunks * B, seq_len, ...)` sequences."""
-        t_len = self.steps
-        n_chunks = t_len // self.seq_len
-        bsz = self.num_seats
+            adv_arr = np.zeros(l_len, dtype=np.float32)
+            last = 0.0
+            for t in reversed(range(l_len)):
+                is_valid = bool(valid_arr[t])
+                is_done = float(dones_arr[t]) > 0.5
+                is_trunc = bool(trunc_arr[t])
+                dt_ratio = float(max(1, int(dt_arr[t]))) / base_ticks
+                g_t = gamma**dt_ratio
+                l_t = gae_lambda**dt_ratio
 
-        def _stack(attr: str) -> np.ndarray:
-            arr = np.stack([getattr(b, attr) for b in self._batches], axis=0)  # (T, B, ...)
-            return arr.reshape(n_chunks, self.seq_len, bsz, *arr.shape[2:])
+                running = 0.0 if is_done else 1.0
+                next_v = float(next_v_full[s]) if t == l_len - 1 else float(vf_arr[t + 1])
+                bootstrap = float(vf_arr[t]) if is_trunc else next_v * running
+                delta = float(rew_arr[t]) + g_t * bootstrap - float(vf_arr[t])
+                cur_adv = delta + g_t * l_t * running * last
+                adv_arr[t] = cur_adv if is_valid else 0.0
+                last = adv_arr[t]
 
-        seq_dict: dict[str, np.ndarray] = {}
-        for attr in (
-            "grid_base",
-            "grid_friendly_ids",
-            "grid_enemy_ids",
-            "global_scalars",
-            "hand_meta",
-            "hand_ids",
-            "next_id",
-            "queue_ids",
-            "ability_champ_ids",
-            "enemy_seen_ids",
-            "type_mask",
-            "slot_mask",
-            "tile_mask",
-            "priv_scalars",
-            "priv_hand_ids",
-            "priv_next_id",
-            "priv_queue_ids",
-            "priv_deck_ids",
-            "priv_ability_ids",
-        ):
-            seq_dict[attr] = _stack(attr)
+            ret_arr = adv_arr + vf_arr
+            if np.any(valid_arr):
+                all_ret_valid.append(ret_arr[valid_arr])
+                all_vf_valid.append(vf_arr[valid_arr])
 
-        # Transpose (n_chunks, seq_len, B, ...) -> (n_chunks * B, seq_len, ...) for easy chunking
-        out: dict[str, np.ndarray] = {}
-        for k, v in seq_dict.items():
-            perm = (0, 2, 1, *range(3, v.ndim))
-            v_t = np.transpose(v, perm)
-            out[k] = v_t.reshape(n_chunks * bsz, self.seq_len, *v.shape[3:])
+            act_arr = np.asarray(self._actions[s], dtype=np.int64)
+            lp_arr = np.asarray(self._log_probs[s], dtype=np.float32)
+            d_gru_arr = ((dones_arr > 0.5) | (~valid_arr)).astype(np.float32)
+            v_f_arr = valid_arr.astype(np.float32)
 
-        def _reshape_step(arr: np.ndarray) -> np.ndarray:
-            r = arr.reshape(n_chunks, self.seq_len, bsz)
-            return np.transpose(r, (0, 2, 1)).reshape(n_chunks * bsz, self.seq_len)
+            n_chunks_s = (l_len + sl - 1) // sl
+            pad = n_chunks_s * sl - l_len
 
-        out["actions"] = _reshape_step(self.actions)
-        out["old_log_probs"] = _reshape_step(self.log_probs)
-        out["old_values_full"] = _reshape_step(self.values_full)
-        out["advantages"] = _reshape_step(advantages)
-        out["returns"] = _reshape_step(returns)
-        out["dones_gru"] = _reshape_step(
-            ((self.dones > 0.5) | (~self.valid)).astype(np.float32)
-        )
-        out["valid"] = _reshape_step(self.valid.astype(np.float32))
-        hx_chunks = self.hx_init.reshape(n_chunks, self.seq_len, bsz, self.gru_dim)[:, 0]
-        out["hx0"] = hx_chunks.reshape(n_chunks * bsz, self.gru_dim)
-        return out
+            def _pad_and_chunk(
+                arr: np.ndarray,
+                pad_val: float = 0.0,
+                _pad: int = pad,
+                _nc: int = n_chunks_s,
+            ) -> np.ndarray:
+                if _pad > 0:
+                    pad_shape = (_pad, *arr.shape[1:])
+                    arr = np.concatenate(
+                        [arr, np.full(pad_shape, pad_val, dtype=arr.dtype)], axis=0
+                    )
+                return arr.reshape(_nc, sl, *arr.shape[1:])
+
+            obs_s = self._obs[s]
+            for k in _ENCODER_KEYS:
+                stacked = np.stack(obs_s[k], axis=0)
+                chunked = _pad_and_chunk(stacked)
+                if k == "type_mask" and pad > 0:
+                    chunked[-1, sl - pad :, 0] = True
+                chunk_obs[k].append(chunked)
+
+            chunk_actions.append(_pad_and_chunk(act_arr, 0))
+            chunk_old_lp.append(_pad_and_chunk(lp_arr, 0.0))
+            chunk_old_vf.append(_pad_and_chunk(vf_arr, 0.0))
+            chunk_adv.append(_pad_and_chunk(adv_arr, 0.0))
+            chunk_ret.append(_pad_and_chunk(ret_arr, 0.0))
+            chunk_dones_gru.append(_pad_and_chunk(d_gru_arr, 1.0))
+            chunk_valid.append(_pad_and_chunk(v_f_arr, 0.0))
+            hx_indices = [c * sl for c in range(n_chunks_s)]
+            chunk_hx0.append(
+                np.stack([self._hx_init[s][idx] for idx in hx_indices], axis=0).astype(np.float32)
+            )
+
+        out: dict[str, np.ndarray] = {
+            k: np.concatenate(v_list, axis=0) for k, v_list in chunk_obs.items()
+        }
+        out["actions"] = np.concatenate(chunk_actions, axis=0)
+        out["old_log_probs"] = np.concatenate(chunk_old_lp, axis=0)
+        out["old_values_full"] = np.concatenate(chunk_old_vf, axis=0)
+        out["advantages"] = np.concatenate(chunk_adv, axis=0)
+        out["returns"] = np.concatenate(chunk_ret, axis=0)
+        out["dones_gru"] = np.concatenate(chunk_dones_gru, axis=0)
+        out["valid"] = np.concatenate(chunk_valid, axis=0)
+        out["hx0"] = np.concatenate(chunk_hx0, axis=0)
+
+        ev = 0.0
+        if all_ret_valid:
+            y = np.concatenate(all_ret_valid, axis=0)
+            y_pred = np.concatenate(all_vf_valid, axis=0)
+            y_var = float(np.var(y))
+            ev = float(1.0 - np.var(y - y_pred) / (y_var + 1e-8)) if y_var > 1e-8 else 0.0
+
+        self.clear()
+        return out, {"explained_variance": ev}
 
 
 class RecurrentPPOLearner:
@@ -303,6 +372,8 @@ class RecurrentPPOLearner:
             num_envs=config.num_envs,
             threads=config.threads,
             decision_ticks=config.decision_ticks,
+            fast_chain_ticks=config.fast_chain_ticks,
+            max_fast_chain=config.max_fast_chain,
             level=config.level,
             tower_level=config.tower_level,
             max_ticks=config.max_ticks,
@@ -322,7 +393,10 @@ class RecurrentPPOLearner:
         self.encoder = ObsEncoder(self.env.schema, self.env.vocab_names, self.card_stats)
         self.model = DilatedResNetGRU(self.encoder.card_stats_matrix, config.model).to(self.device)
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=config.lr, eps=1e-5, weight_decay=1e-4
+            self.model.parameters(),
+            lr=config.lr,
+            eps=1e-5,
+            weight_decay=config.weight_decay,
         )
         self.use_amp = bool(config.use_amp and self.device.type == "cuda")
         self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
@@ -343,7 +417,6 @@ class RecurrentPPOLearner:
 
         self.num_seats = len(self.env_indices)
         self.storage = _RolloutStorage(
-            config.steps_per_rollout,
             self.num_seats,
             config.seq_len,
             config.model.gru_dim,
@@ -405,22 +478,37 @@ class RecurrentPPOLearner:
         self.reward_shaper.reset(obs)
         self.hx = self.model.init_hidden(self.num_seats, self.device)
 
-    def _select_batch_encode(
+    def _select_batch_encode_subset(
         self,
         obs_all: np.ndarray,
         masks_all: np.ndarray,
         delay_all: np.ndarray,
+        seat_sel: np.ndarray | None = None,
     ) -> EncoderBatch:
-        actor_obs = obs_all[self.env_indices, self.seat_indices]
-        actor_masks = masks_all[self.env_indices, self.seat_indices]
-        actor_delay = delay_all[self.env_indices, self.seat_indices]
-        opp_obs = obs_all[self.env_indices, 1 - self.seat_indices]
+        if seat_sel is None:
+            envs = self.env_indices
+            seats = self.seat_indices
+        else:
+            envs = self.env_indices[seat_sel]
+            seats = self.seat_indices[seat_sel]
+        actor_obs = obs_all[envs, seats]
+        actor_masks = masks_all[envs, seats]
+        actor_delay = delay_all[envs, seats]
+        opp_obs = obs_all[envs, 1 - seats]
         return self.encoder.encode_batch(
             actor_obs,
             actor_masks,
             delay_pending=actor_delay,
             opp_obs=opp_obs,
         )
+
+    def _select_batch_encode(
+        self,
+        obs_all: np.ndarray,
+        masks_all: np.ndarray,
+        delay_all: np.ndarray,
+    ) -> EncoderBatch:
+        return self._select_batch_encode_subset(obs_all, masks_all, delay_all, None)
 
     def save_checkpoint(
         self,
@@ -473,7 +561,7 @@ class RecurrentPPOLearner:
         return False
 
     def train(self, updates: int | None = None) -> list[dict[str, float]]:
-        """Execute recurrent PPO rollout + update loop."""
+        """Execute recurrent PPO rollout + update loop with fast-chain intra-decision sequencing."""
         target_updates = int(updates if updates is not None else self.config.total_updates)
         self._reset_env()
         history: list[dict[str, float]] = []
@@ -482,9 +570,15 @@ class RecurrentPPOLearner:
 
         steps = self.config.steps_per_rollout
         winner_idx = self.env.schema.info["winner"]
+        vb_ticks = self.env.vb_decision_ticks
+        macro_ticks = max(1, int(self.config.decision_ticks))
+        sub_steps = max(1, macro_ticks // vb_ticks)
+        max_chain = min(max(1, int(self.config.max_fast_chain)), sub_steps)
+        recent_wins: deque[float] = deque(maxlen=100)
 
         while self.update_step < target_updates:
             self.update_step += 1
+            upd_t0 = time.time()
             frac = min(1.0, float(self.update_step - 1) / float(max(1, target_updates - 1)))
             lr_now = self.config.lr + frac * (self.config.lr_end - self.config.lr)
             ent_coef = self.config.entropy_coef_start + frac * (
@@ -493,41 +587,62 @@ class RecurrentPPOLearner:
             for pg in self.optimizer.param_groups:
                 pg["lr"] = lr_now
 
-            # 1. Collect rollout
+            # 1. Collect rollout (250 ms macro windows with 1-tick/50 ms intra-window fast chains)
             self.model.eval()
-            self.storage.clear_batches()
+            self.storage.clear()
             ep_wins = 0
             ep_losses = 0
             ep_draws = 0
             ep_total = 0
             ep_faults = 0
             ep_reward_sum = 0.0
+            decisions_collected = 0
+            chain_opps = 0
+            chain_plays = 0
 
             delay_feat = self.env.delay_buffer.pending_features()
-            for t in range(steps):
+            for _ in range(steps):
+                open_idx = np.full(self.num_seats, -1, dtype=np.int32)
+                last_non_wait = np.zeros(self.num_seats, dtype=bool)
+                window_closed = np.zeros(self.num_seats, dtype=bool)
+
+                # Sub-step k = 0: query learner across all seats + fixed-cadence opponent
                 obs_all = self.env.observations
                 masks_all = self.env.masks
                 valid_env = ~self.env.resetting
-                enc_batch = self._select_batch_encode(obs_all, masks_all, delay_feat)
+                enc_batch = self._select_batch_encode_subset(obs_all, masks_all, delay_feat, None)
                 t_batch = enc_batch.to_torch(self.device)
                 hx_before_np = self.hx.squeeze(0).detach().cpu().numpy()
 
                 with torch.no_grad():
-                    dist, v_obs, v_full, next_hx = self.model.forward_step(
-                        t_batch, self.hx, include_critic_full=True
-                    )
+                    with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+                        dist, v_obs, v_full, next_hx = self.model.forward_step(
+                            t_batch, self.hx, include_critic_full=True
+                        )
                     acts_t, lp_t, _ = self.model.action_head.sample(dist)
 
                 acts_np = acts_t.cpu().numpy().astype(np.int32)
-                self.storage.add_step(
-                    t,
-                    enc_batch,
-                    hx_before_np,
-                    acts_np,
-                    lp_t.cpu().numpy(),
-                    v_full.cpu().numpy(),
-                    v_obs.cpu().numpy(),
-                )
+                lp_np = lp_t.float().cpu().numpy()
+                vf_np = v_full.float().cpu().numpy()
+                vo_np = v_obs.float().cpu().numpy()
+
+                for s in range(self.num_seats):
+                    env_i = int(self.env_indices[s])
+                    is_v = bool(valid_env[env_i])
+                    open_idx[s] = self.storage.add_seat_step(
+                        s,
+                        enc_batch,
+                        s,
+                        hx_before_np[s],
+                        int(acts_np[s]),
+                        float(lp_np[s]),
+                        float(vf_np[s]),
+                        float(vo_np[s]),
+                        valid=is_v,
+                    )
+                    if is_v:
+                        decisions_collected += 1
+                        self.env_steps += 1
 
                 full_actions = np.zeros((self.env.num_envs, 2), dtype=np.int32)
                 full_actions[self.env_indices, self.seat_indices] = acts_np
@@ -553,19 +668,32 @@ class RecurrentPPOLearner:
                     res.inactivity_stall,
                 )
 
-                seat_rewards = shaped_rewards[self.env_indices, self.seat_indices]
-                seat_dones = res.dones[self.env_indices]
-                seat_trunc = res.truncated[self.env_indices]
-                seat_valid = res.valid_mask[self.env_indices]
-                self.storage.set_outcome(t, seat_rewards, seat_dones, seat_trunc, seat_valid)
+                for s in range(self.num_seats):
+                    env_i = int(self.env_indices[s])
+                    seat_i = int(self.seat_indices[s])
+                    is_v = bool(res.valid_mask[env_i])
+                    forced = bool(res.forced_action[env_i, seat_i])
+                    if not is_v:
+                        window_closed[s] = True
+                        last_non_wait[s] = False
+                        continue
+                    r_val = float(shaped_rewards[env_i, seat_i])
+                    done_i = bool(res.dones[env_i])
+                    trunc_i = bool(res.truncated[env_i])
+                    self.storage.accumulate_outcome(
+                        s, open_idx[s], r_val, res.dt_ticks, done_i, trunc_i, forced
+                    )
+                    if not forced:
+                        ep_reward_sum += r_val
+                    if done_i:
+                        window_closed[s] = True
+                        last_non_wait[s] = False
+                    else:
+                        last_non_wait[s] = (acts_np[s] != ACTION_WAIT) and (not forced)
 
-                ep_reward_sum += float(seat_rewards[seat_valid].sum())
-                self.env_steps += int(seat_valid.sum())
-
-                # Reset GRU hidden state on episode finish or autoreset
                 reset_hx = res.dones[self.env_indices] | res.reset_flags[self.env_indices]
                 hx_np_mask = torch.from_numpy((~reset_hx).astype(np.float32)).to(self.device)
-                self.hx = next_hx * hx_np_mask.view(1, self.num_seats, 1)
+                self.hx = next_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
 
                 for i in np.flatnonzero(res.dones & res.valid_mask):
                     ep_total += 1
@@ -575,35 +703,171 @@ class RecurrentPPOLearner:
                         l_seat = int(self.seat_indices[i])
                         if winner == l_seat:
                             ep_wins += 1
+                            recent_wins.append(1.0)
                         elif winner == (1 - l_seat):
                             ep_losses += 1
+                            recent_wins.append(0.0)
                         elif winner == self.env.schema.winner_draw:
                             ep_draws += 1
+                            recent_wins.append(0.0)
+
+                # Sub-steps k = 1 .. sub_steps - 1: fast-chain 50 ms card sequencing
+                for k in range(1, sub_steps):
+                    full_actions = np.zeros((self.env.num_envs, 2), dtype=np.int32)
+                    if k < max_chain and np.any(last_non_wait):
+                        obs_sub = self.env.observations
+                        masks_sub = self.env.masks
+                        resetting_now = self.env.resetting
+                        active_list: list[int] = []
+                        for s in np.flatnonzero(last_non_wait & (~window_closed)):
+                            env_i = int(self.env_indices[s])
+                            seat_i = int(self.seat_indices[s])
+                            if not resetting_now[env_i] and bool(
+                                masks_sub[env_i, seat_i, 1:].any()
+                            ):
+                                active_list.append(int(s))
+                        active_s = np.asarray(active_list, dtype=np.int64)
+                    else:
+                        active_s = np.empty(0, dtype=np.int64)
+
+                    next_non_wait = np.zeros(self.num_seats, dtype=bool)
+                    if len(active_s) > 0:
+                        enc_sub = self._select_batch_encode_subset(
+                            obs_sub, masks_sub, delay_feat, active_s
+                        )
+                        t_sub = enc_sub.to_torch(self.device)
+                        hx_sub_in = self.hx[:, active_s]
+                        hx_sub_before = hx_sub_in.squeeze(0).detach().cpu().numpy()
+                        with torch.no_grad():
+                            with torch.autocast(
+                                device_type=self.device.type, enabled=self.use_amp
+                            ):
+                                dist_s, vo_s, vf_s, next_hx_s = self.model.forward_step(
+                                    t_sub, hx_sub_in, include_critic_full=True
+                                )
+                            acts_s_t, lp_s_t, _ = self.model.action_head.sample(dist_s)
+
+                        acts_s_np = acts_s_t.cpu().numpy().astype(np.int32)
+                        lp_s_np = lp_s_t.float().cpu().numpy()
+                        vf_s_np = vf_s.float().cpu().numpy()
+                        vo_s_np = vo_s.float().cpu().numpy()
+
+                        self.hx = self.hx.clone()
+                        self.hx[:, active_s] = next_hx_s.float()
+
+                        for j, s in enumerate(active_s):
+                            env_i = int(self.env_indices[s])
+                            seat_i = int(self.seat_indices[s])
+                            act_j = int(acts_s_np[j])
+                            open_idx[s] = self.storage.add_seat_step(
+                                int(s),
+                                enc_sub,
+                                j,
+                                hx_sub_before[j],
+                                act_j,
+                                float(lp_s_np[j]),
+                                float(vf_s_np[j]),
+                                float(vo_s_np[j]),
+                                valid=True,
+                            )
+                            full_actions[env_i, seat_i] = act_j
+                            decisions_collected += 1
+                            self.env_steps += 1
+                            chain_opps += 1
+                            if act_j != ACTION_WAIT:
+                                chain_plays += 1
+                                next_non_wait[s] = True
+                    last_non_wait = next_non_wait
+
+                    res = self.env.step(full_actions)
+                    delay_feat = res.delay_pending
+                    shaped_rewards, _ = self.reward_shaper.step(
+                        res.observations,
+                        res.rewards,
+                        res.dones,
+                        res.truncated,
+                        res.faults,
+                        res.reset_flags,
+                        res.elixir_leaked,
+                        res.inactivity_stall,
+                    )
+
+                    for s in range(self.num_seats):
+                        env_i = int(self.env_indices[s])
+                        seat_i = int(self.seat_indices[s])
+                        if res.reset_flags[env_i]:
+                            self.hx[:, s].zero_()
+                        if window_closed[s] or not bool(res.valid_mask[env_i]):
+                            last_non_wait[s] = False
+                            continue
+                        r_val = float(shaped_rewards[env_i, seat_i])
+                        done_i = bool(res.dones[env_i])
+                        trunc_i = bool(res.truncated[env_i])
+                        forced = bool(res.forced_action[env_i, seat_i])
+                        self.storage.accumulate_outcome(
+                            s, open_idx[s], r_val, res.dt_ticks, done_i, trunc_i, forced
+                        )
+                        if not forced:
+                            ep_reward_sum += r_val
+                        if done_i:
+                            window_closed[s] = True
+                            last_non_wait[s] = False
+                            self.hx[:, s].zero_()
+                        elif forced:
+                            last_non_wait[s] = False
+
+                    for i in np.flatnonzero(res.dones & res.valid_mask):
+                        ep_total += 1
+                        ep_faults += int(res.faults[i] != 0)
+                        winner = int(res.infos[i, winner_idx])
+                        if not self.self_play:
+                            l_seat = int(self.seat_indices[i])
+                            if winner == l_seat:
+                                ep_wins += 1
+                                recent_wins.append(1.0)
+                            elif winner == (1 - l_seat):
+                                ep_losses += 1
+                                recent_wins.append(0.0)
+                            elif winner == self.env.schema.winner_draw:
+                                ep_draws += 1
+                                recent_wins.append(0.0)
 
             # Bootstrap value at end of rollout
             with torch.no_grad():
-                last_enc = self._select_batch_encode(
-                    self.env.observations, self.env.masks, delay_feat
+                last_enc = self._select_batch_encode_subset(
+                    self.env.observations, self.env.masks, delay_feat, None
                 )
-                _, _, next_v_full_t, _ = self.model.forward_step(
-                    last_enc.to_torch(self.device), self.hx, include_critic_full=True
-                )
-                next_v_full = next_v_full_t.cpu().numpy()
+                with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+                    _, _, next_v_full_t, _ = self.model.forward_step(
+                        last_enc.to_torch(self.device), self.hx, include_critic_full=True
+                    )
+                next_v_full = next_v_full_t.float().cpu().numpy()
 
-            adv, ret = self.storage.compute_gae(
-                next_v_full, self.config.gamma, self.config.gae_lambda
+            seq_data, gae_stats = self.storage.compute_gae_and_pack(
+                next_v_full,
+                self.config.gamma,
+                self.config.gae_lambda,
+                self.config.decision_ticks,
             )
-            seq_data = self.storage.stacked_sequences(adv, ret)
             n_seq = seq_data["actions"].shape[0]
             mb_size = max(1, n_seq // max(1, self.config.num_minibatches))
 
-            # Normalize advantages globally across valid rollout entries
-            valid_flat = seq_data["valid"] > 0.5
-            if np.any(valid_flat):
-                v_adv = seq_data["advantages"][valid_flat]
-                seq_data["advantages"] = (seq_data["advantages"] - v_adv.mean()) / (
-                    v_adv.std() + 1e-8
+            # Normalize advantages strictly over valid choice steps (exclude forced-WAIT frames)
+            choice_valid = (seq_data["valid"] > 0.5) & (seq_data["type_mask"].sum(axis=-1) > 1)
+            norm_mask = choice_valid if np.any(choice_valid) else (seq_data["valid"] > 0.5)
+            if np.any(norm_mask):
+                c_adv = seq_data["advantages"][norm_mask]
+                seq_data["advantages"] = (seq_data["advantages"] - c_adv.mean()) / (
+                    c_adv.std() + 1e-8
                 )
+
+            # Upload rollout tensors to target device once per update (saves 12x host-device copies)
+            gpu_seq: dict[str, torch.Tensor] = {}
+            for k, arr in seq_data.items():
+                t_arr = torch.from_numpy(np.ascontiguousarray(arr)).to(self.device)
+                if self.use_amp and k == "grid_base":
+                    t_arr = t_arr.half()
+                gpu_seq[k] = t_arr
 
             # 2. PPO Recurrent Optimization
             self.model.train()
@@ -611,6 +875,12 @@ class RecurrentPPOLearner:
             vf_losses: list[float] = []
             vo_losses: list[float] = []
             entropies: list[float] = []
+            kls: list[float] = []
+            clip_fracs: list[float] = []
+            p_plays: list[float] = []
+            h_types: list[float] = []
+            h_slots: list[float] = []
+            h_tiles: list[float] = []
 
             for _ in range(self.config.update_epochs):
                 perm = self.rng.permutation(n_seq)
@@ -618,54 +888,19 @@ class RecurrentPPOLearner:
                     idx = perm[start_idx : start_idx + mb_size]
                     if len(idx) == 0:
                         continue
-
-                    # Transpose from (B_mb, seq_len, ...) -> (seq_len, B_mb, ...)
-                    def _seq_t(
-                        key: str,
-                        *,
-                        _data: dict[str, np.ndarray] = seq_data,
-                        _idx: np.ndarray = idx,
-                    ) -> torch.Tensor:
-                        arr = _data[key][_idx]
-                        arr_t = np.swapaxes(arr, 0, 1)
-                        return torch.from_numpy(np.ascontiguousarray(arr_t)).to(self.device)
+                    idx_t = torch.from_numpy(idx).to(self.device)
 
                     mb_batch = {
-                        k: _seq_t(k)
-                        for k in (
-                            "grid_base",
-                            "grid_friendly_ids",
-                            "grid_enemy_ids",
-                            "global_scalars",
-                            "hand_meta",
-                            "hand_ids",
-                            "next_id",
-                            "queue_ids",
-                            "ability_champ_ids",
-                            "enemy_seen_ids",
-                            "type_mask",
-                            "slot_mask",
-                            "tile_mask",
-                            "priv_scalars",
-                            "priv_hand_ids",
-                            "priv_next_id",
-                            "priv_queue_ids",
-                            "priv_deck_ids",
-                            "priv_ability_ids",
-                        )
+                        k: gpu_seq[k][idx_t].transpose(0, 1).contiguous() for k in _ENCODER_KEYS
                     }
-                    mb_actions = _seq_t("actions").reshape(-1)
-                    mb_old_lp = _seq_t("old_log_probs").reshape(-1)
-                    mb_old_vf = _seq_t("old_values_full").reshape(-1)
-                    mb_adv = _seq_t("advantages").reshape(-1)
-                    mb_ret = _seq_t("returns").reshape(-1)
-                    mb_valid = _seq_t("valid").reshape(-1)
-                    mb_dones_gru = _seq_t("dones_gru")
-                    mb_hx0 = (
-                        torch.from_numpy(np.ascontiguousarray(seq_data["hx0"][idx]))
-                        .unsqueeze(0)
-                        .to(self.device)
-                    )
+                    mb_actions = gpu_seq["actions"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_old_lp = gpu_seq["old_log_probs"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_old_vf = gpu_seq["old_values_full"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_valid = gpu_seq["valid"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_dones_gru = gpu_seq["dones_gru"][idx_t].transpose(0, 1).contiguous()
+                    mb_hx0 = gpu_seq["hx0"][idx_t].unsqueeze(0).contiguous()
 
                     valid_denom = mb_valid.sum().clamp(min=1.0)
                     with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
@@ -673,37 +908,53 @@ class RecurrentPPOLearner:
                             mb_batch, mb_hx0, mb_dones_gru, include_critic_full=True
                         )
 
-                    # Compute log-probs, entropy, and PPO losses strictly in FP32
-                    new_lp, ent = self.model.action_head.evaluate_actions(dist, mb_actions)
+                    # Compute log-probs, decoupled entropies, and PPO losses strictly in FP32
+                    new_lp, h_type, h_slot, h_tile = (
+                        self.model.action_head.evaluate_actions_detailed(dist, mb_actions)
+                    )
                     v_full_f = v_full.float()
                     v_obs_f = v_obs.float()
 
-                    ratio = torch.exp((new_lp - mb_old_lp).clamp(-20.0, 20.0))
+                    policy_mask = mb_valid * (dist.type_mask.sum(dim=-1) > 1).float()
+                    policy_denom = policy_mask.sum().clamp(min=1.0)
+                    play_legal_mask = mb_valid * dist.type_mask[:, ACTION_PLAY_CARD].float()
+                    play_legal_denom = play_legal_mask.sum().clamp(min=1.0)
+
+                    dlp = new_lp - mb_old_lp
+                    ratio = torch.exp(dlp.clamp(-20.0, 20.0))
                     pg1 = -mb_adv * ratio
                     pg2 = -mb_adv * torch.clamp(
                         ratio, 1.0 - self.config.clip_coef, 1.0 + self.config.clip_coef
                     )
-                    pg_loss = (torch.maximum(pg1, pg2) * mb_valid).sum() / valid_denom
+                    pg_loss = (torch.maximum(pg1, pg2) * policy_mask).sum() / policy_denom
 
-                    # Clipped value loss for V_full
-                    v_clipped = mb_old_vf + torch.clamp(
-                        v_full_f - mb_old_vf,
-                        -self.config.value_clip_coef,
-                        self.config.value_clip_coef,
-                    )
-                    vf_loss1 = (v_full_f - mb_ret).pow(2)
-                    vf_loss2 = (v_clipped - mb_ret).pow(2)
-                    vf_loss = (
-                        0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
-                    )
+                    if self.config.value_clip_coef > 0.0:
+                        v_clipped = mb_old_vf + torch.clamp(
+                            v_full_f - mb_old_vf,
+                            -self.config.value_clip_coef,
+                            self.config.value_clip_coef,
+                        )
+                        vf_loss1 = (v_full_f - mb_ret).pow(2)
+                        vf_loss2 = (v_clipped - mb_ret).pow(2)
+                        vf_loss = (
+                            0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
+                        )
+                    else:
+                        vf_loss = 0.5 * ((v_full_f - mb_ret).pow(2) * mb_valid).sum() / valid_denom
 
-                    # Observable value head regression against bounded returns [-1, 1]
                     ret_obs_target = mb_ret.clamp(-1.0, 1.0)
                     v_obs_loss = (
                         0.5 * ((v_obs_f - ret_obs_target).pow(2) * mb_valid).sum() / valid_denom
                     )
 
-                    ent_loss = (ent * mb_valid).sum() / valid_denom
+                    h_type_m = (h_type * policy_mask).sum() / policy_denom
+                    h_slot_m = (h_slot * play_legal_mask).sum() / play_legal_denom
+                    h_tile_m = (h_tile * play_legal_mask).sum() / play_legal_denom
+                    ent_loss = (
+                        h_type_m
+                        + self.config.ent_slot_weight * h_slot_m
+                        + self.config.ent_tile_weight * h_tile_m
+                    )
                     loss = (
                         pg_loss
                         + self.config.vf_coef * vf_loss
@@ -718,28 +969,63 @@ class RecurrentPPOLearner:
                     self.grad_scaler.step(self.optimizer)
                     self.grad_scaler.update()
 
+                    with torch.no_grad():
+                        lp_type, _, _ = self.model.action_head._log_probs(dist)
+                        p_play_t = (
+                            lp_type[:, ACTION_PLAY_CARD].exp() * play_legal_mask
+                        ).sum() / play_legal_denom
+                        kl_t = (((ratio - 1.0) - dlp) * policy_mask).sum() / policy_denom
+                        clip_t = (
+                            ((ratio - 1.0).abs() > self.config.clip_coef).float() * policy_mask
+                        ).sum() / policy_denom
+
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     vo_losses.append(float(v_obs_loss.item()))
                     entropies.append(float(ent_loss.item()))
+                    kls.append(float(kl_t.item()))
+                    clip_fracs.append(float(clip_t.item()))
+                    p_plays.append(float(p_play_t.item()))
+                    h_types.append(float(h_type_m.item()))
+                    h_slots.append(float(h_slot_m.item()))
+                    h_tiles.append(float(h_tile_m.item()))
 
+            del gpu_seq
             elapsed = time.time() - t_start
+            upd_dt = max(1e-6, time.time() - upd_t0)
+            steps_per_sec = float(decisions_collected) / upd_dt
             win_rate = float(ep_wins) / float(max(1, ep_total)) if not self.self_play else 0.5
+            wr100 = (
+                float(sum(recent_wins)) / float(len(recent_wins))
+                if (recent_wins and not self.self_play)
+                else win_rate
+            )
             row = {
                 "update": float(self.update_step),
                 "env_steps": float(self.env_steps),
                 "elapsed_s": round(elapsed, 2),
+                "steps_per_sec": round(steps_per_sec, 1),
                 "episodes": float(ep_total),
                 "wins": float(ep_wins),
                 "losses": float(ep_losses),
                 "draws": float(ep_draws),
                 "win_rate": round(win_rate, 4),
+                "win_rate_100": round(wr100, 4),
                 "faults": float(ep_faults),
-                "mean_step_reward": round(ep_reward_sum / float(max(1, steps * self.num_seats)), 5),
+                "mean_step_reward": round(ep_reward_sum / float(max(1, decisions_collected)), 5),
                 "policy_loss": round(float(np.mean(pg_losses)), 5),
                 "value_loss": round(float(np.mean(vf_losses)), 5),
                 "v_obs_loss": round(float(np.mean(vo_losses)), 5),
+                "explained_variance": round(gae_stats["explained_variance"], 4),
                 "entropy": round(float(np.mean(entropies)), 4),
+                "h_type": round(float(np.mean(h_types)), 4),
+                "h_slot": round(float(np.mean(h_slots)), 4),
+                "h_tile": round(float(np.mean(h_tiles)), 4),
+                "approx_kl": round(float(np.mean(kls)), 5),
+                "clip_frac": round(float(np.mean(clip_fracs)), 4),
+                "p_play": round(float(np.mean(p_plays)), 4),
+                "chain_plays": float(chain_plays),
+                "chain_opps": float(chain_opps),
                 "lr": lr_now,
             }
             history.append(row)
@@ -758,13 +1044,16 @@ class RecurrentPPOLearner:
                     self.syncer.save_checkpoint(
                         step=self.env_steps,
                         source_path=ckpt_path,
-                        metrics={"win_rate": win_rate, "elo": 800.0 + 400.0 * win_rate},
+                        metrics={"win_rate": wr100, "elo": 800.0 + 400.0 * wr100},
                     )
             print(
                 f"[PPO] upd={self.update_step:4d}/{target_updates} steps={self.env_steps:8d} "
-                f"ep={ep_total:3d} wr={win_rate:.2f} "
+                f"({steps_per_sec:5.0f}/s) ep={ep_total:3d} wr={win_rate:.2f} wr100={wr100:.2f} "
                 f"pg={row['policy_loss']:+.4f} vf={row['value_loss']:.4f} "
-                f"ent={row['entropy']:.3f} t={elapsed:.1f}s",
+                f"ev={row['explained_variance']:+.2f} "
+                f"kl={row['approx_kl']:.4f} clip={row['clip_frac']:.2f} pP={row['p_play']:.2f} "
+                f"H=({row['h_type']:.2f},{row['h_slot']:.2f},{row['h_tile']:.2f}) "
+                f"ch={chain_plays}/{chain_opps} t={elapsed:.1f}s",
                 flush=True,
             )
 

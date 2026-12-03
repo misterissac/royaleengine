@@ -16,8 +16,64 @@ from crforge_env import LadderConfig, SideSetup, VectorBattle
 from features.card_stats import CardStatsTable
 from features.encoder import ObsEncoder
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from sim.action_space import (
+    ACTION_ABILITY_0,
+    ACTION_ABILITY_1,
+    ACTION_PLAY_CARD,
+    ACTION_WAIT,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_ACTION_TYPES,
+    NUM_TILES,
+)
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+
+
+def _logsumexp_1d(vals: np.ndarray) -> float:
+    m = float(np.max(vals))
+    return m + float(np.log(np.sum(np.exp(vals - m))))
+
+
+def _hierarchical_greedy_from_flat_lp(
+    flat_lp: np.ndarray,
+    type_mask: np.ndarray,
+    slot_mask: np.ndarray,
+    tile_mask: np.ndarray,
+) -> int:
+    """Select hierarchical greedy (`type -> slot -> tile`) from flat ONNX log-probs."""
+    type_scores = np.full(NUM_ACTION_TYPES, -1e9, dtype=np.float64)
+    if type_mask[ACTION_WAIT]:
+        type_scores[ACTION_WAIT] = float(flat_lp[0])
+    if type_mask[ACTION_ABILITY_0]:
+        type_scores[ACTION_ABILITY_0] = float(flat_lp[FIRST_ABILITY_ACTION])
+    if type_mask[ACTION_ABILITY_1]:
+        type_scores[ACTION_ABILITY_1] = float(flat_lp[FIRST_ABILITY_ACTION + 1])
+
+    play_lps = flat_lp[1:FIRST_ABILITY_ACTION].reshape(HAND_SLOTS, NUM_TILES).astype(np.float64)
+    slot_scores = np.full(HAND_SLOTS, -1e9, dtype=np.float64)
+    if type_mask[ACTION_PLAY_CARD]:
+        for sl in range(HAND_SLOTS):
+            if slot_mask[sl]:
+                legal_t = play_lps[sl, tile_mask[sl]]
+                if legal_t.size > 0:
+                    slot_scores[sl] = _logsumexp_1d(legal_t)
+        legal_slots = slot_scores[slot_mask]
+        if legal_slots.size > 0:
+            type_scores[ACTION_PLAY_CARD] = _logsumexp_1d(legal_slots)
+
+    best_type = int(np.argmax(type_scores))
+    if best_type == ACTION_WAIT:
+        return ACTION_WAIT
+    if best_type == ACTION_ABILITY_0:
+        return FIRST_ABILITY_ACTION
+    if best_type == ACTION_ABILITY_1:
+        return FIRST_ABILITY_ACTION + 1
+
+    best_slot = int(np.argmax(slot_scores))
+    masked_tiles = np.where(tile_mask[best_slot], play_lps[best_slot], -1e9)
+    best_tile = int(np.argmax(masked_tiles))
+    return 1 + best_slot * NUM_TILES + best_tile
 
 ANCHOR_RATINGS: dict[str, float] = {
     "wait": 600.0,
@@ -104,6 +160,11 @@ class PolicyWrapper:
         cls, fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int]
     ) -> PolicyWrapper:
         return cls("callable", callable_fn=fn)
+
+    @property
+    def supports_fast_chain(self) -> bool:
+        """Whether this policy can chain rapid 50 ms follow-up actions cleanly."""
+        return self.backend in ("torch", "onnx")
 
     def bind(self, vb: VectorBattle) -> PolicyWrapper:
         """Bind to a `VectorBattle` (loading encoder & checkpoint weights if needed)."""
@@ -197,7 +258,9 @@ class PolicyWrapper:
         self._hx_np = next_hx
         self.last_v_obs = float(v_obs[0])
         if self.deterministic:
-            return int(np.argmax(flat_lp[0]))
+            return _hierarchical_greedy_from_flat_lp(
+                flat_lp[0], batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+            )
         logits = flat_lp[0].astype(np.float64)
         logits = np.where(mask.astype(bool), logits - logits.max(), -1e9)
         probs = np.exp(logits)
@@ -319,6 +382,8 @@ def run_gauntlet(
     seed: int = 10_000,
     max_ticks: int = 6000,
     decision_ticks: int = 5,
+    fast_chain_ticks: int = 1,
+    max_fast_chain: int = 3,
     install: str | Path | None = None,
     tables: str | Path | None = None,
     elo_tracker: EloTracker | None = None,
@@ -329,12 +394,19 @@ def run_gauntlet(
     tracker = elo_tracker or EloTracker()
     matchup_results: dict[str, MatchupStats] = {}
 
+    use_chain = bool(getattr(candidate, "supports_fast_chain", False)) and (
+        0 < int(fast_chain_ticks) < int(decision_ticks)
+    )
+    vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
+    sub_steps = max(1, int(decision_ticks) // vb_ticks)
+    max_ch = min(max(1, int(max_fast_chain)), sub_steps)
+
     with VectorBattle(
         1,
         1,
         install=inst,
         tables=tbl,
-        config=LadderConfig(decision_ticks=decision_ticks, max_ticks=max_ticks),
+        config=LadderConfig(decision_ticks=vb_ticks, max_ticks=max_ticks),
         jvm_args=default_jvm_args(),
     ) as vb:
         vb.set_autoreset(False)
@@ -382,12 +454,48 @@ def run_gauntlet(
                     setup1=st1,
                 )
 
+                tick_in_window = 0
+                cand_chain_count = 0
+                cand_last_non_wait = False
                 while not vb.dones[0]:
-                    p0 = candidate if cand_seat == 0 else opp_pol
-                    p1 = opp_pol if cand_seat == 0 else candidate
-                    vb.actions[0, 0] = int(p0(vb.observations[0, 0], vb.masks[0, 0], rng0))
-                    vb.actions[0, 1] = int(p1(vb.observations[0, 1], vb.masks[0, 1], rng1))
+                    opp_seat = 1 - cand_seat
+                    if tick_in_window == 0:
+                        cand_chain_count = 0
+                        cand_last_non_wait = False
+                        a_opp = int(
+                            opp_pol(vb.observations[0, opp_seat], vb.masks[0, opp_seat], rng1)
+                        )
+                        a_cand = int(
+                            candidate(vb.observations[0, cand_seat], vb.masks[0, cand_seat], rng0)
+                        )
+                        if a_cand != ACTION_WAIT:
+                            cand_last_non_wait = True
+                            cand_chain_count = 1
+                    else:
+                        a_opp = ACTION_WAIT
+                        if (
+                            use_chain
+                            and cand_last_non_wait
+                            and cand_chain_count < max_ch
+                            and bool(vb.masks[0, cand_seat, 1:].any())
+                        ):
+                            a_cand = int(
+                                candidate(
+                                    vb.observations[0, cand_seat], vb.masks[0, cand_seat], rng0
+                                )
+                            )
+                            if a_cand != ACTION_WAIT:
+                                cand_chain_count += 1
+                            else:
+                                cand_last_non_wait = False
+                        else:
+                            a_cand = ACTION_WAIT
+                            cand_last_non_wait = False
+
+                    vb.actions[0, cand_seat] = a_cand
+                    vb.actions[0, opp_seat] = a_opp
                     vb.step()
+                    tick_in_window = (tick_in_window + 1) % sub_steps
 
                 info = vb.info(0)
                 stats.episodes += 1

@@ -112,6 +112,8 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
         threads=1,
         steps_per_rollout=32,
         seq_len=8,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
         total_updates=2,
         num_minibatches=2,
         update_epochs=1,
@@ -122,6 +124,22 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
     with RecurrentPPOLearner(cfg) as learner:
         hist = learner.train()
         assert len(hist) == 2
+        for row in hist:
+            for key in (
+                "win_rate_100",
+                "explained_variance",
+                "approx_kl",
+                "clip_frac",
+                "p_play",
+                "h_type",
+                "h_slot",
+                "h_tile",
+                "chain_opps",
+                "chain_plays",
+                "steps_per_sec",
+            ):
+                assert key in row and np.isfinite(row[key]), f"Missing/non-finite {key}"
+        assert sum(r["chain_opps"] for r in hist) >= 0
         assert (tmp_path / "train" / "latest.pt").is_file()
         assert (tmp_path / "remote" / "manifest.json").is_file()
         ckpt = torch.load(tmp_path / "train" / "latest.pt", map_location="cpu")
@@ -138,6 +156,8 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
         threads=1,
         steps_per_rollout=32,
         seq_len=8,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
         total_updates=3,
         num_minibatches=2,
         update_epochs=1,

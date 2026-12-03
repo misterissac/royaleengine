@@ -24,13 +24,15 @@ class EnvConfig:
     num_envs: int = 16
     threads: int = 4
     decision_ticks: int = 5
+    fast_chain_ticks: int = 1
+    max_fast_chain: int = 3
     level: int = 11
     tower_level: int = 11
     max_ticks: int = 6000
     arena: str | None = None
     fields: bool = False
     inactivity_limit_seconds: float = 15.0
-    inactivity_mode: str = "force_action"  # "none" | "penalty" | "force_action" | "both"
+    inactivity_mode: str = "penalty"  # "none" | "penalty" | "force_action" | "both"
     delay: DelayWrapperConfig = field(default_factory=DelayWrapperConfig)
     jvm_heap: str = "2g"
     seed: int = 42
@@ -52,6 +54,8 @@ class StepResult:
     reset_flags: np.ndarray  # (N,) bool (True on fresh episode tick-0 emitted by autoreset)
     elixir_leaked: np.ndarray  # (N, 2) float32 whole elixir leaked during this step
     inactivity_stall: np.ndarray  # (N, 2) bool
+    forced_action: np.ndarray  # (N, 2) bool
+    dt_ticks: int
     delay_pending: np.ndarray  # (N, 2, 6) float32
     infos: np.ndarray  # (N, info_ints) int32
 
@@ -69,6 +73,12 @@ class CrforgeVecEnv:
         self.install_dir = inst
         self.tables_dir = tbl
         arena = default_arena(tbl) if self.config.arena == "auto" else self.config.arena
+        self.vb_decision_ticks = (
+            int(self.config.fast_chain_ticks)
+            if 0 < int(self.config.fast_chain_ticks) < int(self.config.decision_ticks)
+            else int(self.config.decision_ticks)
+        )
+        self.fast_chain_enabled = self.vb_decision_ticks < int(self.config.decision_ticks)
 
         self.vb = VectorBattle(
             self.config.num_envs,
@@ -76,7 +86,7 @@ class CrforgeVecEnv:
             install=inst,
             tables=tbl,
             config=LadderConfig(
-                decision_ticks=self.config.decision_ticks,
+                decision_ticks=self.vb_decision_ticks,
                 level=self.config.level,
                 tower_level=self.config.tower_level,
                 max_ticks=self.config.max_ticks,
@@ -89,9 +99,15 @@ class CrforgeVecEnv:
         self.num_envs = self.config.num_envs
         self.action_space = FactorizedActionSpace.from_schema(self.schema)
         self.rng = np.random.default_rng(self.config.seed)
+        delay_cfg = DelayWrapperConfig(
+            enabled=self.config.delay.enabled,
+            min_ticks=self.config.delay.min_ticks,
+            max_ticks=self.config.delay.max_ticks,
+            decision_ticks=self.vb_decision_ticks,
+        )
         self.delay_buffer = ExtraDelayBuffer(
             self.num_envs,
-            self.config.delay,
+            delay_cfg,
             action_space=self.action_space,
             seed=self.config.seed + 10_000,
         )
@@ -113,7 +129,7 @@ class CrforgeVecEnv:
         self._prev_play_open = np.zeros((self.num_envs, 2), dtype=np.int32)
         self._closed = False
 
-        decisions_per_sec = 20.0 / float(max(1, self.config.decision_ticks))
+        decisions_per_sec = 20.0 / float(max(1, self.vb_decision_ticks))
         self._stall_threshold = max(
             1, int(round(self.config.inactivity_limit_seconds * decisions_per_sec))
         )
@@ -199,11 +215,12 @@ class CrforgeVecEnv:
         setup1: list[SideSetup] = []
         own_seats = np.zeros(self.num_envs, dtype=np.int32)
 
+        opp_perm = rng.permutation(len(opp_decks)) if len(opp_decks) > 0 else None
         for i in range(self.num_envs):
-            if len(opp_decks) == 0 or rng.random() < mirror_prob:
+            if opp_perm is None or rng.random() < mirror_prob:
                 opp = own_deck
             else:
-                opp = opp_decks[int(rng.integers(0, len(opp_decks)))]
+                opp = opp_decks[int(opp_perm[i % len(opp_decks)])]
             own_seat = (i % 2) if swap_seats_odd else 0
             own_seats[i] = own_seat
             if own_seat == 0:
@@ -233,6 +250,7 @@ class CrforgeVecEnv:
 
         # 1. Inactivity safeguard check & optional forced action
         inactivity_stall = np.zeros((self.num_envs, 2), dtype=bool)
+        forced_action = np.zeros((self.num_envs, 2), dtype=bool)
         at_max_elixir = (
             (obs_before[:, :, self._elixir_idx] >= 99_500)
             & (obs_before[:, :, self._pending_count_idx] == 0)
@@ -253,6 +271,7 @@ class CrforgeVecEnv:
                     legal_non_wait = np.flatnonzero(masks_before[i, seat, 1:]) + 1
                     if len(legal_non_wait) > 0:
                         raw_actions[i, seat] = int(self.rng.choice(legal_non_wait))
+                        forced_action[i, seat] = True
                         self._stall_decisions[i, seat] = 0
 
         # 2. Optional extra reaction jitter (disabled in Phase 1-2)
@@ -275,7 +294,7 @@ class CrforgeVecEnv:
 
         # 4. Compute exact elixir leaked during active decision steps
         cur_elixir = obs_after[:, :, self._elixir_idx].astype(np.float32) / self._elixir_scale
-        dt_ms = float(self.config.decision_ticks * self.schema.scales.get("ms_per_tick", 50))
+        dt_ms = float(self.vb_decision_ticks * self.schema.scales.get("ms_per_tick", 50))
         expected_regen = (10.0 * dt_ms) / np.maximum(1.0, self._prev_full_bar_ms)
         can_leak = (
             valid_mask[:, None]
@@ -310,6 +329,8 @@ class CrforgeVecEnv:
             reset_flags=reset_flags,
             elixir_leaked=elixir_leaked,
             inactivity_stall=inactivity_stall,
+            forced_action=forced_action,
+            dt_ticks=self.vb_decision_ticks,
             delay_pending=self.delay_buffer.pending_features(),
             infos=infos,
         )

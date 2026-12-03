@@ -28,7 +28,7 @@ class CardDualEncoder(nn.Module):
         card_stats_matrix: np.ndarray,
         *,
         id_emb_dim: int = 16,
-        id_dropout_p: float = 0.25,
+        id_dropout_p: float = 0.0,
     ) -> None:
         super().__init__()
         stats = torch.as_tensor(card_stats_matrix, dtype=torch.float32)
@@ -51,10 +51,14 @@ class CardDualEncoder(nn.Module):
         stats = self.card_stats[clamped]
         emb = self.id_embedding(clamped)
         if self.training and self.id_dropout_p > 0.0:
-            # Drop the entire learned ID vector so policy relies on 24 physical stat features
-            keep_shape = (*emb.shape[:-1], 1)
-            keep = (torch.rand(keep_shape, device=emb.device) >= self.id_dropout_p).to(emb.dtype)
-            emb = emb * keep
+            # Drop the entire learned ID vector with inverted scaling so E[emb] matches eval()
+            if self.id_dropout_p >= 1.0:
+                emb = torch.zeros_like(emb)
+            else:
+                keep_prob = 1.0 - self.id_dropout_p
+                keep_shape = (*emb.shape[:-1], 1)
+                keep = (torch.rand(keep_shape, device=emb.device) < keep_prob).to(emb.dtype)
+                emb = emb * (keep / keep_prob)
         return torch.cat([stats, emb], dim=-1)
 
 
@@ -91,10 +95,10 @@ class DilatedResNetGRUConfig:
     global_dim: int = 192
     gru_dim: int = 256
     id_emb_dim: int = 16
-    id_dropout_p: float = 0.25
+    id_dropout_p: float = 0.0
     tile_hidden: int = 32
     critic_hidden: int = 128
-    wait_bias: float = 2.0
+    wait_bias: float = 1.0
     pool_channels: int = 32
 
     @classmethod
@@ -107,10 +111,10 @@ class DilatedResNetGRUConfig:
             global_dim=96,
             gru_dim=128,
             id_emb_dim=16,
-            id_dropout_p=0.25,
+            id_dropout_p=0.0,
             tile_hidden=24,
             critic_hidden=64,
-            wait_bias=1.8,
+            wait_bias=1.0,
             pool_channels=24,
         )
 
@@ -352,16 +356,51 @@ class DilatedResNetGRU(nn.Module):
         gru_in_flat, spatial_flat, hand_feats_flat = self._encode_trunk(flat_batch)
         gru_in_seq = gru_in_flat.reshape(t_len, bsz, -1)
 
-        hx = hx0
-        gru_outs = []
-        done_f = dones_seq.to(gru_in_seq.dtype)
-        for t in range(t_len):
-            out_t, hx = self.gru(gru_in_seq[t : t + 1], hx)
-            gru_outs.append(out_t.squeeze(0))
-            reset_mask = (1.0 - done_f[t]).view(1, bsz, 1)
-            hx = hx * reset_mask
+        # Fused cuDNN GRU fast-path for clean sequences; step-wise reset only on done chunks
+        has_done = dones_seq.bool().any(dim=0)  # (B,)
+        if not bool(has_done.any()):
+            gru_out_seq, hx = self.gru(gru_in_seq, hx0.to(gru_in_seq.dtype))
+            gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
+        elif bool(has_done.all()):
+            hx = hx0.to(gru_in_seq.dtype)
+            gru_outs = []
+            done_f = dones_seq.to(gru_in_seq.dtype)
+            for t in range(t_len):
+                out_t, hx = self.gru(gru_in_seq[t : t + 1], hx)
+                gru_outs.append(out_t.squeeze(0))
+                reset_mask = (1.0 - done_f[t]).view(1, bsz, 1)
+                hx = (hx * reset_mask).to(gru_in_seq.dtype)
+            gru_out_flat = torch.cat(gru_outs, dim=0)  # (T*B, gru_dim)
+        else:
+            clean_idx = torch.nonzero(~has_done, as_tuple=False).squeeze(-1)
+            dirty_idx = torch.nonzero(has_done, as_tuple=False).squeeze(-1)
+            out_clean, hx_clean = self.gru(
+                gru_in_seq[:, clean_idx], hx0[:, clean_idx].to(gru_in_seq.dtype)
+            )
+            gru_out_seq = torch.empty(
+                (t_len, bsz, self.config.gru_dim),
+                dtype=out_clean.dtype,
+                device=out_clean.device,
+            )
+            hx = torch.empty(
+                (1, bsz, self.config.gru_dim),
+                dtype=hx_clean.dtype,
+                device=hx_clean.device,
+            )
+            gru_out_seq[:, clean_idx] = out_clean
+            hx[:, clean_idx] = hx_clean
 
-        gru_out_flat = torch.cat(gru_outs, dim=0)  # (T*B, gru_dim)
+            hx_d = hx0[:, dirty_idx].to(out_clean.dtype)
+            g_d = gru_in_seq[:, dirty_idx]
+            done_d = dones_seq[:, dirty_idx].to(out_clean.dtype)
+            n_dirty = int(dirty_idx.numel())
+            for t in range(t_len):
+                out_t, hx_d = self.gru(g_d[t : t + 1], hx_d)
+                gru_out_seq[t, dirty_idx] = out_t.squeeze(0).to(gru_out_seq.dtype)
+                reset_mask = (1.0 - done_d[t]).view(1, n_dirty, 1)
+                hx_d = (hx_d * reset_mask).to(hx.dtype)
+            hx[:, dirty_idx] = hx_d.to(hx.dtype)
+            gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
         dist = self.action_head(
             gru_out_flat,
             spatial_flat,

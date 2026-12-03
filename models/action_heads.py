@@ -73,7 +73,7 @@ class FactorizedActionHead(nn.Module):
         card_feat_dim: int = 40,
         hand_meta_dim: int = 6,
         tile_hidden: int = 32,
-        wait_bias: float = 2.0,
+        wait_bias: float = 1.0,
     ) -> None:
         super().__init__()
         self.gru_dim = gru_dim
@@ -176,6 +176,37 @@ class FactorizedActionHead(nn.Module):
         flat = torch.cat([lp_wait, lp_play_tiles, lp_ab0, lp_ab1], dim=-1)
         return torch.clamp(flat, min=-1e9)
 
+    def entropy_components(
+        self,
+        lp_type: torch.Tensor,
+        lp_slot: torch.Tensor,
+        lp_tile: torch.Tensor,
+        dist: ActionDist,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return decoupled `(h_type, h_slot, h_tile)` over legal play states.
+
+        Conditions `h_slot` and `h_tile` on `PLAY_CARD` legality (no `p_play` gating) and
+        detaches slot weights when weighting `h_tile` so `tile_head` entropy never biases
+        `slot_logits` toward high-tile spells over troops.
+        """
+        h_type = _masked_entropy(lp_type, dist.type_mask, dim=-1)
+        play_legal = dist.type_mask[:, ACTION_PLAY_CARD]
+        h_slot = torch.where(
+            play_legal,
+            _masked_entropy(lp_slot, dist.slot_mask, dim=-1),
+            torch.zeros_like(h_type),
+        )
+        h_tile_per_slot = _masked_entropy(lp_tile, dist.tile_mask, dim=-1)  # (B, 4)
+        p_slot_det = torch.where(
+            dist.slot_mask, lp_slot.detach().exp(), torch.zeros_like(lp_slot)
+        )
+        h_tile = torch.where(
+            play_legal,
+            (p_slot_det * h_tile_per_slot).sum(dim=-1),
+            torch.zeros_like(h_type),
+        )
+        return h_type, h_slot, h_tile
+
     def hierarchical_entropy(
         self,
         lp_type: torch.Tensor,
@@ -183,17 +214,9 @@ class FactorizedActionHead(nn.Module):
         lp_tile: torch.Tensor,
         dist: ActionDist,
     ) -> torch.Tensor:
-        """Compute exact hierarchical policy entropy H(a_type) + p(PLAY)*[H(slot) + E[H(tile)]]."""
-        h_type = _masked_entropy(lp_type, dist.type_mask, dim=-1)
-        h_slot = _masked_entropy(lp_slot, dist.slot_mask, dim=-1)
-        h_tile = _masked_entropy(lp_tile, dist.tile_mask, dim=-1)  # (B, 4)
-        p_slot = torch.where(dist.slot_mask, lp_slot.exp(), torch.zeros_like(lp_slot))
-        p_play = torch.where(
-            dist.type_mask[:, ACTION_PLAY_CARD],
-            lp_type[:, ACTION_PLAY_CARD].exp(),
-            torch.zeros_like(h_type),
-        )
-        return h_type + p_play * (h_slot + (p_slot * h_tile).sum(dim=-1))
+        """Compute balanced decoupled policy entropy `H_type + 0.5*H_slot + 0.15*H_tile`."""
+        h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
+        return h_type + 0.5 * h_slot + 0.15 * h_tile
 
     def sample(self, dist: ActionDist) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample legal flat actions `(B,)` and return `(actions, log_probs, entropy)`."""
@@ -240,13 +263,35 @@ class FactorizedActionHead(nn.Module):
         return raw_action, log_prob, entropy
 
     def greedy(self, dist: ActionDist) -> torch.Tensor:
-        """Select MAP legal flat crforge action `(B,)`."""
-        return self.flat_log_probs(dist).argmax(dim=-1)
+        """Select legal flat action via hierarchical argmax (`type -> slot -> tile`)."""
+        lp_type, lp_slot, lp_tile = self._log_probs(dist)
+        bsz = lp_type.shape[0]
+        b_idx = torch.arange(bsz, device=lp_type.device)
 
-    def evaluate_actions(
+        a_type = lp_type.argmax(dim=-1)
+        slot = lp_slot.argmax(dim=-1)
+        tile = lp_tile[b_idx, slot].argmax(dim=-1)
+
+        raw_action = torch.zeros(bsz, dtype=torch.long, device=lp_type.device)
+        raw_action = torch.where(
+            a_type == ACTION_PLAY_CARD, 1 + slot * NUM_TILES + tile, raw_action
+        )
+        raw_action = torch.where(
+            a_type == ACTION_ABILITY_0,
+            torch.full_like(raw_action, FIRST_ABILITY_ACTION),
+            raw_action,
+        )
+        raw_action = torch.where(
+            a_type == ACTION_ABILITY_1,
+            torch.full_like(raw_action, FIRST_ABILITY_ACTION + 1),
+            raw_action,
+        )
+        return raw_action
+
+    def evaluate_actions_detailed(
         self, dist: ActionDist, raw_actions: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Evaluate exact factorized log-prob and entropy for previously sampled `raw_actions`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate log-probs and decoupled entropy components `(lp, h_type, h_slot, h_tile)`."""
         lp_type, lp_slot, lp_tile = self._log_probs(dist)
         bsz = raw_actions.shape[0]
         b_idx = torch.arange(bsz, device=raw_actions.device)
@@ -272,5 +317,12 @@ class FactorizedActionHead(nn.Module):
         log_prob = lp_type[b_idx, a_type]
         play_lp = lp_slot[b_idx, slot] + lp_tile[b_idx, slot, tile]
         log_prob = torch.where(is_play, log_prob + play_lp, log_prob)
-        entropy = self.hierarchical_entropy(lp_type, lp_slot, lp_tile, dist)
-        return log_prob, entropy
+        h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
+        return log_prob, h_type, h_slot, h_tile
+
+    def evaluate_actions(
+        self, dist: ActionDist, raw_actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate exact factorized log-prob and balanced entropy for `raw_actions`."""
+        log_prob, h_type, h_slot, h_tile = self.evaluate_actions_detailed(dist, raw_actions)
+        return log_prob, h_type + 0.5 * h_slot + 0.15 * h_tile

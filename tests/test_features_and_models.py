@@ -116,16 +116,25 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert torch.equal(v_obs_a, v_obs_b)
         assert not torch.allclose(v_full_a, v_full_b)
 
-        # ID embedding dropout active in train(), deterministic in eval()
-        model.train()
+        # ID embedding dropout active in train() with inverted scaling; deterministic in eval()
+        drop_cfg = DilatedResNetGRUConfig.smoke()
+        drop_cfg.id_dropout_p = 0.25
+        drop_model = DilatedResNetGRU(enc.card_stats_matrix, drop_cfg)
+        drop_model.train()
         torch.manual_seed(123)
-        feats_t1 = model.card_encoder(torch.tensor([1, 2, 3, 4]))
-        feats_t2 = model.card_encoder(torch.tensor([1, 2, 3, 4]))
+        feats_t1 = drop_model.card_encoder(torch.tensor([1, 2, 3, 4]))
+        feats_t2 = drop_model.card_encoder(torch.tensor([1, 2, 3, 4]))
         assert not torch.equal(feats_t1, feats_t2)
-        model.eval()
+        # Monte Carlo mean of inverted-scaled train embeddings matches eval()
+        eval_feats = drop_model.card_encoder.eval()(torch.tensor([1, 2, 3, 4])).detach()
+        drop_model.train()
+        mc_sum = torch.zeros_like(eval_feats)
+        for _ in range(400):
+            mc_sum += drop_model.card_encoder(torch.tensor([1, 2, 3, 4])).detach()
+        assert torch.allclose(mc_sum / 400.0, eval_feats, atol=0.05)
         assert torch.equal(
-            model.card_encoder(torch.tensor([1, 2, 3, 4])),
-            model.card_encoder(torch.tensor([1, 2, 3, 4])),
+            drop_model.card_encoder.eval()(torch.tensor([1, 2, 3, 4])),
+            drop_model.card_encoder.eval()(torch.tensor([1, 2, 3, 4])),
         )
 
         # All-masked PLAY_CARD gradient finiteness + GRU hidden reset on dones
@@ -173,3 +182,86 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert h_flat.dtype == torch.float32 and torch.isfinite(h_flat).all()
         (-h_ev_lp.mean() - 0.01 * h_ev_ent.mean()).backward()
         assert torch.isfinite(half_dist.type_logits.grad).all()
+
+        # Verify hierarchical greedy() vs flat_log_probs argmax bug + ONNX parity
+        from eval.gauntlet import _hierarchical_greedy_from_flat_lp
+
+        model.eval()
+        with torch.no_grad():
+            model.action_head.type_head.weight.zero_()
+            model.action_head.type_head.bias.zero_()
+            model.action_head.type_head.bias[0] = -1.4  # P(PLAY_CARD) ~ 80%
+            model.action_head.slot_head[-1].weight.zero_()
+            model.action_head.slot_head[-1].bias.zero_()
+            model.action_head.tile_conv[-1].weight.zero_()
+            model.action_head.tile_conv[-1].bias.zero_()
+            dist_g, _, _, _ = model.forward_step(batch_a.to_torch("cpu"), hx)
+            greedy_act = int(model.action_head.greedy(dist_g).item())
+            assert 1 <= greedy_act < 2305
+            flat_lp_np = model.action_head.flat_log_probs(dist_g)[0].numpy()
+            onnx_greedy = _hierarchical_greedy_from_flat_lp(
+                flat_lp_np, batch_a.type_mask[0], batch_a.slot_mask[0], batch_a.tile_mask[0]
+            )
+            assert 1 <= onnx_greedy < 2305
+
+        # Non-tied logits: PyTorch greedy() and ONNX hierarchical greedy agree bit-for-bit
+        nt_dist = ActionDist(
+            type_logits=torch.tensor([[-1.4, 0.0, -5.0, -5.0]]),
+            slot_logits=torch.tensor([[0.1, 0.8, -0.3, 0.2]]),
+            tile_logits=torch.arange(4 * 576, dtype=torch.float32).reshape(1, 4, 576) * 0.01,
+            type_mask=dist_g.type_mask,
+            slot_mask=dist_g.slot_mask,
+            tile_mask=dist_g.tile_mask,
+        )
+        nt_torch = int(model.action_head.greedy(nt_dist).item())
+        nt_onnx = _hierarchical_greedy_from_flat_lp(
+            model.action_head.flat_log_probs(nt_dist).detach().numpy()[0],
+            batch_a.type_mask[0],
+            batch_a.slot_mask[0],
+            batch_a.tile_mask[0],
+        )
+        assert nt_torch == nt_onnx and 1 <= nt_torch < 2305
+
+        # Verify decoupled entropy has zero gradient leakage from tile_logits -> slot_logits
+        t_log = dist_a.type_logits.detach().clone().requires_grad_(True)
+        s_log = dist_a.slot_logits.detach().clone().requires_grad_(True)
+        tl_log = dist_a.tile_logits.detach().clone().requires_grad_(True)
+        d_ent = ActionDist(
+            t_log, s_log, tl_log, dist_a.type_mask, dist_a.slot_mask, dist_a.tile_mask
+        )
+        _, ht, hs, htile = model.action_head.evaluate_actions_detailed(d_ent, torch.tensor([0]))
+        htile.sum().backward(retain_graph=True)
+        assert s_log.grad is None or torch.all(s_log.grad == 0.0)
+        t_log.grad = None
+        s_log.grad = None
+        tl_log.grad = None
+        ht.sum().backward()
+        assert tl_log.grad is None or torch.all(tl_log.grad == 0.0)
+
+        # Verify fused cuDNN GRU fast-path matches step-by-step forward_step for clean, done & mixed
+        model.eval()
+        for done_pat in (
+            torch.zeros((3, 2)),
+            torch.tensor([[0.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+            torch.ones((3, 2)),
+        ):
+            t_s = {
+                k: v.unsqueeze(0).expand(3, 2, *v.shape[1:]).clone()
+                for k, v in batch_a.to_torch("cpu").items()
+            }
+            hx_step = model.init_hidden(2, "cpu")
+            with torch.no_grad():
+                dist_seq2, _, vf_seq2, hx_seq2 = model.forward_sequence(
+                    t_s, hx_step, done_pat, include_critic_full=True
+                )
+                step_vf, step_hx = [], hx_step.clone()
+                for t_idx in range(3):
+                    step_b = {k: v[t_idx] for k, v in t_s.items()}
+                    _, _, vf_t, step_hx = model.forward_step(
+                        step_b, step_hx, include_critic_full=True
+                    )
+                    step_vf.append(vf_t)
+                    step_hx = step_hx * (1.0 - done_pat[t_idx]).view(1, 2, 1)
+                assert torch.allclose(vf_seq2, torch.cat(step_vf, dim=0), atol=1e-5)
+                assert torch.allclose(hx_seq2, step_hx, atol=1e-5)
+                assert torch.isfinite(dist_seq2.tile_logits).all()

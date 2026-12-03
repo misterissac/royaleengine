@@ -1,7 +1,7 @@
 # RoyaleEngine: Up-to-Date & Self-Contained Implementation Plan (Post–Phase 1)
 
 **Last Updated:** 2026-12-03  
-**Current Status:** **Phase 1 Complete & Verified Locally** (all 33 unit/parity/FoW/model/PPO/SearchTeacher/eval tests passing, `ruff` clean, 28/28 deterministic micro-tests verified, 2.38M-param Backbone A + Recurrent CTDE PPO + SearchTeacher + OCI eval daemon + LibGDX replay export verified locally; Kaggle `<1h >95% vs random` smoke gate & Phase 2 Curriculum ready to launch)
+**Current Status:** **Phase 1 Verified + PPO Convergence & Fast-Chain Sequencing Upgrades Applied** (FP16 AMP fix, Kaggle 250-update smoke diagnosis resolved, 1-tick / 50 ms intra-decision fast-chain card sequencing added for deterministic cycle control, decoupled entropy + hierarchical greedy decoding + fused cuDNN GRU fast-path verified; Kaggle `<1h >95% vs random` re-run & Phase 2 Curriculum ready)
 
 ---
 
@@ -59,15 +59,19 @@ Target deck ([deck_pool.py](../sim/deck_pool.py)): `HogRider`, `Firecracker` (`S
 * **Evolutions:** Both `Firecracker_EV1` and `Cannon_EV1` require 2 cycles (`DarkElixirCost: 2`). Track exact per-slot `deck_evolution` counts, `hand_form` (`form_evolved`), enemy revealed evolution progress (`enemy_seen_evolution_*`), and active hazards (`FirecrackerFireworks*_EV1` lingering sparks, `Cannon_EV1_barrage_*` spawn barrage).
 * **Full 18×32 Tile Precision:** Anti-EQ Cannon spacing, avoiding King Tower activation with Evo Firecracker, Skeleton surrounds, and Barbarian Barrel timing forbid coarse downsampling — full **18×32 tile resolution** is mandatory.
 
-### 3.2 Environment Wrapper & MDP Formulation
+### 3.2 Environment Wrapper, Fast-Chain Card Sequencing & MDP Formulation
 
 * **Authoritative Simulator Interface (`crforge` Schema v4):**
-  * Physics step: **50 ms (20 Hz)**; agent decision cadence: **5 ticks (250 ms)** (~720–1,200 decision steps per 3–5 min match).
+  * Physics step: **50 ms (20 Hz)**; macro agent decision cadence: **5 ticks (250 ms)** (~720–1,200 macro decisions per 3–5 min match).
+  * **Adaptive Fast-Chain Intra-Decision Card Sequencing (`fast_chain_ticks = 1`, `max_fast_chain = 3`):** Clash Royale & `crforge` run on discrete **50 ms (20 Hz)** server ticks (so 1 server tick = 50 ms is the finest distinct-tick command ordering supported without modifying Java sources). Rather than locking the agent out for a full 250 ms after a card play, `CrforgeVecEnv` runs `VectorBattle` at `fast_chain_ticks = 1` tick (`50 ms`) and exposes variable-interval queries inside `RecurrentPPOLearner`, `run_gauntlet`, and `record_match_replay`:
+    * Every seat queries `policy` at macro cadence (`k = 0`, every 250 ms), while opponents remain on strict 250 ms cadence (`WAIT` on `k = 1..4`).
+    * Whenever the learner emits a non-`WAIT` action (`PLAY_CARD` or ability) and still has legal non-`WAIT` actions (`masks[1:].any()`), the learner is immediately re-queried on the **very next 50 ms server tick** (`k = 1`, up to `max_fast_chain = 3` plays per 250 ms window). Because `PlayerCommands` stamps each play sequentially and pushes cards immediately into `Hand` upon deployment, placing **Card 1 at tick $T$ and Card 2 at tick $T+1$** guarantees deterministic 4-card cycle ordering (e.g., `Firecracker -> Skeletons` vs. `Skeletons -> Firecracker`, or instant `Hog + Earthquake` combos) without opening the door to 1,000-step passive stalling overhead.
+    * Rewards and ticks over unqueried `WAIT` ticks are accumulated into the active transition (`dt_ticks`), and `_RolloutStorage` computes exact semi-MDP GAE discounting ($\gamma^{\Delta t / 5}, \lambda^{\Delta t / 5}$).
   * Native command delay: **`PLAY_DELAY_TICKS = 20` (1.0 s)** built into `crforge`, with pending plays exposed in observations (`pending_count`, `pending_card`, `pending_x`, `pending_y`, `pending_ticks`, `hand_pending`, `elixir_reserved`).
   * Built-in 180° perspective normalization: `crforge` natively rotates Seat 1's coordinates (`x0 + x1 == 18000`, `y0 + y1 == 32000`, `side0 + side1 == 1`) so both players act bottom-to-top.
   * Native Fog-of-War contract: `V4Adapter` passes `require_fair` (opponent hand/elixir/unseen deck excluded; `enemy_seen` tracks revealed cards).
 * **Stochastic Extra Execution Delay (`sim/delay_wrapper.py`, Phase 3+):** On top of Clash Royale's native 20-tick play delay, sample human reaction jitter $d \sim \text{Uniform}\{3, 4, 5, 6, 7\}$ ticks (150–350 ms). Buffer the queued action and expose `[has_extra_pending, pending_type, pending_slot, pending_x, pending_y, ticks_left]` alongside `crforge`'s native pending fields so the MDP stays strictly Markovian.
-* **Inactivity Safeguard (Phases 1–2):** If either player takes `WAIT` for 15 consecutive seconds at 10 elixir, force a legal action or apply a steep stall penalty so early self-play cannot degenerate into passive draws.
+* **Deck Coverage & Inactivity Safeguard (`sim/crforge_env.py`):** `reset_from_pool` uses shuffled round-robin opponent assignment so `num_envs >= 25` guarantees balanced coverage across all 25 meta decks. Inactivity default `inactivity_mode = "penalty"` keeps PPO strictly on-policy while penalizing passive 15s full-elixir stalls (and `StepResult.forced_action` masks forced overrides if `"force_action"` is selected).
 
 ### 3.3 Asymmetric Observation Space (Fog-of-War Actor vs. Full-State Critic)
 
@@ -77,7 +81,7 @@ Use **Centralized Training with Decentralized Execution (CTDE)** by constructing
    * Rasterize every visible troop, building, projectile, and area/hazard (Earthquake zone, Evo Firecracker sparks, Evo Cannon barrage, Mighty Miner bomb) onto its tile `(y, x)` (bilinear splatting or additive/max aggregation for stacked units):
      * **Dynamic state channels (~14):** friendly/enemy presence, HP fraction, log-scaled max HP, shield fraction, stun/slow/freeze/rage/buff timers, velocity `(vx, vy)`, deploy-timer remaining, targeting-tower flag, evolved flag, champion/hero flag.
      * **Card Stat channels (~24, auto-extracted from `crforge` tables via `features/card_stats.py`):** normalized elixir cost, DPS, hit speed, first-hit delay, attack range, sight range, move speed, mass/weight, collision radius, splash radius, `targets_air`, `targets_ground`, `targets_buildings_only`, `is_air`, `is_building`, `is_spell`, `crown_tower_dmg_ratio`, `has_death_dmg`, `has_knockback`, `has_charge`, `has_evo_special`, `has_ability`, `spawn_count`, `deploy_time`.
-     * **Learned Card-ID Embedding channels (16-dim projected onto grid):** trained with **20–30% ID Embedding Dropout** so the policy generalizes via the 24 stat channels while retaining top-ladder accuracy on scripted mechanics.
+     * **Learned Card-ID Embedding channels (16-dim projected onto grid):** supports **ID Embedding Dropout** with inverted $1/(1-p)$ scaling (kept at `0.0` during on-policy PPO so rollout vs. optimization ratios stay exact; enabled for supervised/ExIt stages) so the policy generalizes via the 24 stat channels while retaining top-ladder accuracy on scripted mechanics.
      * **Static / Legality channels (~8):** Princess/King tower HP & King-activated flags, river/bridges, and per-slot legal placement masks (4 channels from `vb.masks`).
 2. **Global / Economy / Cycle Vector (Actor):**
    * Match clock (normalized), overtime flag, elixir multiplier (`1x`, `2x`, `3x` from `full_bar_ms`), own exact elixir, `elixir_reserved`, own & enemy tower HPs (L/R/King), King-activated flags.
@@ -95,7 +99,7 @@ Use **Centralized Training with Decentralized Execution (CTDE)** by constructing
 1. **Action Type Head:** `a_type` $\in \{\text{WAIT}, \text{PLAY\_CARD}, \text{CHAMP\_ABILITY\_0}, \text{CHAMP\_ABILITY\_1}\}$.
    * Mask `CHAMP_ABILITY_0` and `CHAMP_ABILITY_1` strictly by `vb.masks[..., s.ability(0)]` and `vb.masks[..., s.ability(1)]` (supports 0, 1, or 2 Champions/Heroes per deck natively).
    * Mask `PLAY_CARD` unless at least one card slot has $\ge 1$ legal tile in `vb.masks`.
-   * Initialize `WAIT` bias positively (~88–95% of 250 ms steps are waits).
+   * Initialize `WAIT` bias positively (`wait_bias = 1.0`).
 2. **Card Slot Head (conditioned on `a_type == PLAY_CARD`):** `slot` $\in \{0, 1, 2, 3\}$, masked to slots with at least one legal placement tile (and not `hand_pending`).
 3. **Spatial Placement Head (conditioned on chosen `slot`'s `stat + ID` embedding):** Logits over **$18 \times 32 = 576$ tiles**, masked strictly by `crforge`'s exact per-slot mask slice `vb.masks[..., 1 + slot*576 : 1 + (slot+1)*576]`.
 
@@ -149,7 +153,7 @@ royaleengine/
 │   ├── jvm_utils.py                 # [DONE] Auto-discovers JDK 21 for JPype, resolves crforge install/tables
 │   ├── deck_pool.py                 # [DONE] HOG_26_EQ + 25 meta opponent decks + 4 tower troops + SLOT_EVO/HERO
 │   ├── crforge_snapshot.py          # [DONE] SnapshotManager (fork_exact, fork_fair, lookahead, replay resync)
-│   ├── crforge_env.py               # [DONE] Vectorized RL wrapper on VectorBattle (250 ms cadence, leak/stall tracking)
+│   ├── crforge_env.py               # [DONE] Vectorized RL wrapper (250 ms macro + 50 ms fast-chain cadence, leak/stall, round-robin decks)
 │   ├── fog_of_war.py                # [DONE] Strict Actor-observable tracker (universal 4-card cycle, enemy_seen, est. elixir)
 │   ├── action_space.py              # [DONE] Factorized WAIT | PLAY(slot,x,y) | CHAMP_ABILITY_0/1 + strict masks
 │   └── delay_wrapper.py             # [DONE] Extra 3-7 tick reaction delay + Markov pending observation (off in Phase 1-2)
@@ -270,7 +274,16 @@ Full report: [phase1_report.md](phase1_report.md)
 5. **Backbone A + Recurrent CTDE PPO + Eval Daemon (`models/`, `training/`, `eval/`, `infra/` — Verified Locally):**
    * [dilated_resnet_gru.py](../models/dilated_resnet_gru.py) (**2,380,452** default params; **546,036** smoke preset), [action_heads.py](../models/action_heads.py), [critic.py](../models/critic.py), [reward.py](../training/reward.py) (with tick-0 King `awake` guard, premature King penalty, leak penalty, and linear annealing), and [ppo_learner.py](../training/ppo_learner.py) (recurrent chunked PPO + `CheckpointSyncer` + `--resume`).
    * [gauntlet.py](../eval/gauntlet.py) + [oci_eval_daemon.py](../infra/oci_eval_daemon.py) verified end-to-end (PPO smoke train → local sync → `oci_eval_daemon --once` → `elo_history.jsonl`, `elo_leaderboard.json`, and `replay.json` resync).
-* **Remaining Phase 1 Cloud Exit Gate (Kaggle T4):** Run `python -m training.ppo_learner --config configs/phase1_smoke.yaml --updates 250` on Kaggle T4 (after `kaggle_bootstrap.sh`) to verify `>95%` win rate vs `random_opponent` in `<1 hour` alongside remote HF/R2 `oci_eval_daemon` logging.
+   * **Fused Recurrent Path (`models/dilated_resnet_gru.py`):** `forward_sequence()` splits clean sequences (~98% of chunks) into one fused cuDNN `nn.GRU` call and runs step-wise episode-boundary resets only on chunks containing `dones`, alongside single-upload GPU rollout slicing in `ppo_learner.py` for ~3–4× faster T4 iteration speed.
+* **Phase 1 Kaggle Smoke Audit & Convergence Fixes (Applied Post–250-Update Smoke Run):**
+   * Initial Kaggle T4 smoke (`1.02M` steps, `34.3 min` at `497 dec/s`, `id_dropout_p=0.25`, `gamma=0.995`, `beta_hp=0.20`, `wait_bias=1.8`) climbed from `12.5%` to `43%` WR vs `random_opponent` and plateaued while entropy dropped to `0.187`.
+   * **Root causes fixed:**
+     1. *Choice-only policy gradients & advantage normalization:* Mask out ~65% forced-`WAIT` ticks (low elixir / opening lock where $\nabla \log \pi = 0, H = 0$) from `pg_loss`, advantage normalization, and `approx_kl`/`clip_frac`, preventing critic losses from drowning the trunk (`~3×` policy signal recovery).
+     2. *Decoupled conditional entropy ([action_heads.py](../models/action_heads.py)):* Replaced `p(PLAY)`-weighted entropy (which starved `tile_logits` and biased `type_logits`) with unweighted conditional entropy $H_{\text{type}} + 0.5 H_{\text{slot}} + 0.15 H_{\text{tile}}$ (detached slot weights so `H_tile` never favors high-tile spells).
+     3. *Hierarchical greedy decoding ([action_heads.py](../models/action_heads.py), [gauntlet.py](../eval/gauntlet.py)):* Replaced flat `2,307`-way argmax (which picked `WAIT` 100% of the time even at `P(PLAY) = 80%`) with exact `type -> slot -> tile` greedy decoding in both PyTorch and ONNX `PolicyWrapper`.
+     4. *On-policy consistency (`id_dropout_p=0.0` in PPO + inverted `1/(1-p)` scaling in `CardDualEncoder`, `inactivity_mode="penalty"`):* Eliminated train/eval dropout shift in PPO ratios and unlogged `force_action` overrides.
+     5. *Long-horizon credit assignment:* Tuned `gamma=0.999`, `gae_lambda=0.97`, `beta_hp=0.50`, `wait_bias=1.0`, `seq_len=32`, unclipped value regression (`value_clip_coef=0.0`), and `weight_decay=0.0` in [phase1_smoke.yaml](../configs/phase1_smoke.yaml) & [phase1_default.yaml](../configs/phase1_default.yaml).
+   * **Remaining Phase 1 Cloud Exit Gate (Kaggle T4):** Pull latest `main` and re-run `python3 -u -m training.ppo_learner --config configs/phase1_smoke.yaml --updates 500` (monitor `wr100`, `ev`, `kl`, `pP`, `H=(Ht,Hs,Htile)`, `ch=...`) to clear `>95%` win rate vs `random_opponent` in `<1 hour` alongside OCI eval daemon tracking.
 
 ---
 
