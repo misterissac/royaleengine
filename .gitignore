@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.pyc
+.pytest_cache/
+*.egg-info/
+third_party/
+fault-bundles/
+runs/
+checkpoints/
+*.pt
+*.onnx
+.DS_Store
+build/
+dist/

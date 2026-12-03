@@ -1,0 +1,37 @@
+data_version: "17.456.261206"
+
+paths:
+  crforge_repo: "third_party/crforge"
+  crforge_install: "third_party/crforge/env/build/install/env"
+  crforge_tables: "~/.crforge/tables/17.456.261206"
+  firstlight_cr_repo: "third_party/FirstLight_CR"
+  benchmark_output: "docs/phase0_bench_m1.json"
+
+env:
+  decision_ticks: 5
+  max_ticks: 6000
+  level: 11
+
+benchmark:
+  throughput_grid:
+    - { envs: 1, threads: 1, decisions: 400 }
+    - { envs: 16, threads: 1, decisions: 200 }
+    - { envs: 32, threads: 2, decisions: 200 }
+    - { envs: 64, threads: 4, decisions: 200 }
+    - { envs: 128, threads: 4, decisions: 150 }
+    - { envs: 128, threads: 8, decisions: 150 }
+  fork_warmup_decisions: 120
+  fork_batch_sizes: [1, 8, 16, 32]
+  fork_iterations: 40
+  lookahead_steps: [5, 20]
+  lookahead_candidates: 8
+
+checkpoint_sync:
+  backend: "local"
+  interval_minutes: 20
+  keep_top_k: 3
+  milestone_interval: 1000
+  local_remote_dir: "runs/local_remote"
+  hf_repo_id: ""
+  r2_bucket: ""
+  r2_prefix: "royaleengine/checkpoints"
