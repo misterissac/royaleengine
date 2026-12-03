@@ -1,0 +1,73 @@
+# Production Phase 1 Backbone A (~2.38M params) configuration for Kaggle T4 (4 vCPUs + T4 GPU)
+out_dir: "runs/phase1_default"
+device: "auto"
+seed: 42
+opponent: "random"
+mirror_prob: 0.0
+use_meta_pool: true
+
+env:
+  num_envs: 64
+  threads: 4
+  decision_ticks: 5
+  level: 11
+  tower_level: 11
+  max_ticks: 6000
+  inactivity_limit_seconds: 15.0
+  inactivity_mode: "force_action"
+  extra_delay_enabled: false
+  extra_delay_min_ticks: 3
+  extra_delay_max_ticks: 7
+  jvm_heap: "2g"
+
+model:
+  channels: 96
+  num_blocks: 6
+  dilations: [1, 2, 4, 1, 2, 4]
+  global_dim: 192
+  gru_dim: 256
+  id_emb_dim: 16
+  id_dropout_p: 0.25
+  tile_hidden: 32
+  critic_hidden: 128
+  wait_bias: 2.0
+  pool_channels: 32
+
+reward:
+  beta_hp: 0.20
+  lambda_leak: 0.005
+  lambda_king: 0.15
+  lambda_stall: 0.02
+  draw_tiebreak_coef: 0.05
+  alpha_stage: 1.0
+
+ppo:
+  steps_per_rollout: 128
+  seq_len: 16
+  total_updates: 1000
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  lr_end: 1.0e-4
+  clip_coef: 0.2
+  value_clip_coef: 0.2
+  vf_coef: 0.5
+  v_obs_coef: 0.25
+  entropy_coef_start: 0.015
+  entropy_coef_end: 0.003
+  max_grad_norm: 0.5
+  update_epochs: 3
+  num_minibatches: 4
+  use_amp: true
+  use_cuda_graphs: false
+
+checkpoint_sync:
+  sync_backend: "local"
+  sync_interval_minutes: 20.0
+  sync_local_dir: "runs/local_remote"
+  sync_hf_repo_id: ""
+  sync_r2_bucket: ""
+  sync_prefix: "royaleengine/checkpoints"
+  keep_top_k: 3
+  milestone_interval: 1000
+  save_every_updates: 20

@@ -1,0 +1,151 @@
+"""Tests for RewardShaper (King activation, leaks, annealing) and RecurrentPPOLearner."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+from crforge_env import LadderConfig, VectorBattle
+
+from models.dilated_resnet_gru import DilatedResNetGRUConfig
+from sim.deck_pool import HOG_26_EQ
+from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+from training.ppo_learner import PPOConfig, RecurrentPPOLearner
+from training.reward import RewardConfig, RewardShaper, tower_hp_potential
+
+
+@pytest.fixture(scope="module")
+def crforge_paths():
+    ensure_java_home()
+    return resolve_crforge_paths()
+
+
+def test_reward_shaper_king_tick0_and_annealing(crforge_paths) -> None:
+    inst, tbl = crforge_paths
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        s = vb.schema
+        vb.reset(
+            [42],
+            list(HOG_26_EQ.cards),
+            list(HOG_26_EQ.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(HOG_26_EQ.slots),
+        )
+        shaper = RewardShaper(s, num_envs=1, config=RewardConfig())
+        shaper.reset(vb.observations)
+
+        # Tick 0 -> Tick 5 must NOT trigger false premature King penalty from tick-0 awake flag
+        vb.actions[0, 0] = s.wait
+        vb.actions[0, 1] = s.wait
+        vb.step()
+        r1, info1 = shaper.step(
+            vb.observations,
+            vb.rewards,
+            np.array([False]),
+            np.array([False]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.zeros((1, 2), dtype=np.float32),
+        )
+        assert not bool(info1["premature_king"][0, 0])
+        assert float(r1[0, 0]) == pytest.approx(0.0)
+
+        # Simulated premature King damage while both Princess towers stand -> penalized once
+        obs_dmg = vb.observations.copy()
+        obs_dmg[0, 0, s.header["enemy_king_hp"][0]] -= 100
+        _, info2 = shaper.step(
+            obs_dmg,
+            np.zeros((1, 2), dtype=np.float32),
+            np.array([False]),
+            np.array([False]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.array([[1.0, 0.0]], dtype=np.float32),
+        )
+        assert bool(info2["premature_king"][0, 0])
+        assert float(info2["shaping"][0, 0]) < 0.0
+
+        # Second step with already-damaged King must NOT re-penalize
+        _, info3 = shaper.step(
+            obs_dmg,
+            np.zeros((1, 2), dtype=np.float32),
+            np.array([False]),
+            np.array([False]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.zeros((1, 2), dtype=np.float32),
+        )
+        assert not bool(info3["premature_king"][0, 0])
+
+        # Truncated / reset frames yield zero shaping
+        _, info_trunc = shaper.step(
+            obs_dmg,
+            np.ones((1, 2), dtype=np.float32),
+            np.array([True]),
+            np.array([True]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.ones((1, 2), dtype=np.float32),
+        )
+        assert float(info_trunc["shaping"][0, 0]) == 0.0
+
+        # Annealing check & tower_hp_potential bounds
+        assert shaper.linear_anneal_alpha(50, 0, 100) == pytest.approx(0.5)
+        assert shaper.linear_anneal_alpha(100, 0, 100) == pytest.approx(0.0)
+        phi = tower_hp_potential(s, obs_dmg[:, 0])
+        assert -1.0 <= float(phi[0]) <= 1.0
+
+
+def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "train"),
+        sync_local_dir=str(tmp_path / "remote"),
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=32,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=2,
+        update_epochs=1,
+        save_every_updates=1,
+        sync_interval_minutes=0.01,
+        model=DilatedResNetGRUConfig.smoke(),
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        hist = learner.train()
+        assert len(hist) == 2
+        assert (tmp_path / "train" / "latest.pt").is_file()
+        assert (tmp_path / "remote" / "manifest.json").is_file()
+        ckpt = torch.load(tmp_path / "train" / "latest.pt", map_location="cpu")
+        assert ckpt["update"] == 2
+        assert ckpt["env_steps"] > 0
+
+    # Delete local checkpoint and verify remote CheckpointSyncer resume works cleanly
+    (tmp_path / "train" / "latest.pt").unlink()
+    cfg2 = PPOConfig(
+        out_dir=str(tmp_path / "train"),
+        sync_local_dir=str(tmp_path / "remote"),
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=32,
+        seq_len=8,
+        total_updates=3,
+        num_minibatches=2,
+        update_epochs=1,
+        model=DilatedResNetGRUConfig.smoke(),
+    )
+    with RecurrentPPOLearner(cfg2) as learner2:
+        assert learner2.try_resume() is True
+        assert learner2.update_step == 2
+        hist2 = learner2.train()
+        assert len(hist2) == 1
+        assert learner2.update_step == 3

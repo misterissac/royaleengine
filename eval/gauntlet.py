@@ -1,0 +1,422 @@
+"""Automated evaluation gauntlet, unified policy wrappers, and anchored Elo tracker."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from crforge_env import LadderConfig, SideSetup, VectorBattle
+
+from features.card_stats import CardStatsTable
+from features.encoder import ObsEncoder
+from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
+from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+
+ANCHOR_RATINGS: dict[str, float] = {
+    "wait": 600.0,
+    "random": 800.0,
+    "scripted": 1100.0,
+    "search_d0": 1250.0,
+    "search_d1": 1450.0,
+    "everlight": 1800.0,
+}
+
+
+class PolicyWrapper:
+    """Unified `policy(obs, mask, rng) -> int` wrapper for PyTorch, ONNX, and callable bots."""
+
+    def __init__(
+        self,
+        backend: str,
+        *,
+        model: DilatedResNetGRU | None = None,
+        ckpt_path: str | Path | None = None,
+        onnx_path: str | Path | None = None,
+        callable_fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int] | None = None,
+        device: str | torch.device = "cpu",
+        deterministic: bool = True,
+        tables_dir: str | Path | None = None,
+    ) -> None:
+        self.backend = backend
+        self.device = torch.device(device)
+        self.deterministic = bool(deterministic)
+        self.tables_dir = tables_dir
+        self._model = model
+        self._ckpt_path = Path(ckpt_path).expanduser().resolve() if ckpt_path else None
+        self._onnx_path = Path(onnx_path).expanduser().resolve() if onnx_path else None
+        self._callable = callable_fn
+
+        self._ort_session = None
+        self._encoder: ObsEncoder | None = None
+        self._hx_torch: torch.Tensor | None = None
+        self._hx_np: np.ndarray | None = None
+        self.last_v_obs: float | None = None
+
+        if self.backend == "onnx":
+            try:
+                import onnxruntime as ort
+            except ImportError as exc:
+                raise RuntimeError("onnxruntime is required for ONNX evaluation") from exc
+            if self._onnx_path is None or not self._onnx_path.is_file():
+                raise FileNotFoundError(f"ONNX file not found: {self._onnx_path}")
+            self._ort_session = ort.InferenceSession(
+                str(self._onnx_path), providers=["CPUExecutionProvider"]
+            )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt_path: str | Path,
+        *,
+        device: str = "cpu",
+        deterministic: bool = True,
+    ) -> PolicyWrapper:
+        return cls("torch", ckpt_path=ckpt_path, device=device, deterministic=deterministic)
+
+    @classmethod
+    def from_onnx(
+        cls,
+        onnx_path: str | Path,
+        *,
+        deterministic: bool = True,
+    ) -> PolicyWrapper:
+        return cls("onnx", onnx_path=onnx_path, deterministic=deterministic)
+
+    @classmethod
+    def from_model(
+        cls,
+        model: DilatedResNetGRU,
+        *,
+        device: str = "cpu",
+        deterministic: bool = True,
+    ) -> PolicyWrapper:
+        return cls("torch", model=model, device=device, deterministic=deterministic)
+
+    @classmethod
+    def from_callable(
+        cls, fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int]
+    ) -> PolicyWrapper:
+        return cls("callable", callable_fn=fn)
+
+    def bind(self, vb: VectorBattle) -> PolicyWrapper:
+        """Bind to a `VectorBattle` (loading encoder & checkpoint weights if needed)."""
+        if self.backend == "callable":
+            bind_fn = getattr(self._callable, "bind", None)
+            if callable(bind_fn):
+                bind_fn(vb)
+            return self
+
+        _, tbl = resolve_crforge_paths(tables=self.tables_dir)
+        stats = CardStatsTable(tbl)
+        self._encoder = ObsEncoder(vb.schema, vb.vocabulary, stats)
+
+        if self.backend == "torch":
+            if self._model is None:
+                if self._ckpt_path is None:
+                    raise ValueError("torch PolicyWrapper requires either `model` or `ckpt_path`")
+                ckpt = torch.load(self._ckpt_path, map_location=self.device)
+                mcfg = DilatedResNetGRUConfig.from_dict(ckpt["model_config"])
+                self._model = DilatedResNetGRU(
+                    self._encoder.card_stats_matrix, mcfg
+                ).to(self.device)
+                self._model.load_state_dict(ckpt["model_state"])
+            self._model.eval()
+        self.reset_state()
+        return self
+
+    def reset_state(self) -> None:
+        """Reset recurrent hidden state at the start of an episode."""
+        self.last_v_obs = None
+        if self.backend == "torch" and self._model is not None:
+            self._hx_torch = self._model.init_hidden(1, self.device)
+        elif self.backend == "onnx" and self._ort_session is not None:
+            hx_in = next(i for i in self._ort_session.get_inputs() if i.name == "hx")
+            gru_dim = int(hx_in.shape[-1])
+            self._hx_np = np.zeros((1, 1, gru_dim), dtype=np.float32)
+
+    def __call__(
+        self,
+        observation: np.ndarray,
+        mask: np.ndarray,
+        rng: np.random.Generator,
+    ) -> int:
+        if self.backend == "callable":
+            assert self._callable is not None
+            return int(self._callable(observation, mask, rng))
+
+        if self._encoder is None:
+            raise RuntimeError("PolicyWrapper must be bound via `bind(vector)` before calling")
+
+        batch = self._encoder.encode_batch(observation, mask)
+        if self.backend == "torch":
+            assert self._model is not None
+            if self._hx_torch is None:
+                self._hx_torch = self._model.init_hidden(1, self.device)
+            t_batch = batch.to_torch(self.device)
+            with torch.no_grad():
+                dist, v_obs, _, next_hx = self._model.forward_step(
+                    t_batch, self._hx_torch, include_critic_full=False
+                )
+                if self.deterministic:
+                    act = int(self._model.action_head.greedy(dist).item())
+                else:
+                    act_t, _, _ = self._model.action_head.sample(dist)
+                    act = int(act_t.item())
+            self._hx_torch = next_hx
+            self.last_v_obs = float(v_obs.item())
+            return act
+
+        # ONNX Runtime inference
+        assert self._ort_session is not None
+        if self._hx_np is None:
+            self.reset_state()
+        ort_inputs = {
+            "grid_base": batch.grid_base,
+            "grid_friendly_ids": batch.grid_friendly_ids,
+            "grid_enemy_ids": batch.grid_enemy_ids,
+            "global_scalars": batch.global_scalars,
+            "hand_meta": batch.hand_meta,
+            "hand_ids": batch.hand_ids,
+            "next_id": batch.next_id,
+            "queue_ids": batch.queue_ids,
+            "ability_champ_ids": batch.ability_champ_ids,
+            "enemy_seen_ids": batch.enemy_seen_ids,
+            "type_mask": batch.type_mask,
+            "slot_mask": batch.slot_mask,
+            "tile_mask": batch.tile_mask,
+            "hx": self._hx_np,
+        }
+        flat_lp, v_obs, next_hx = self._ort_session.run(None, ort_inputs)
+        self._hx_np = next_hx
+        self.last_v_obs = float(v_obs[0])
+        if self.deterministic:
+            return int(np.argmax(flat_lp[0]))
+        logits = flat_lp[0].astype(np.float64)
+        logits = np.where(mask.astype(bool), logits - logits.max(), -1e9)
+        probs = np.exp(logits)
+        probs = np.where(mask.astype(bool), probs, 0.0)
+        s = probs.sum()
+        if s <= 0.0:
+            return 0
+        probs /= s
+        return int(rng.choice(len(probs), p=probs))
+
+
+@dataclass
+class MatchupStats:
+    """Win/loss/draw totals against one opponent."""
+
+    opponent: str
+    episodes: int = 0
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    truncated: int = 0
+    faults: int = 0
+    illegal: int = 0
+
+    @property
+    def score_rate(self) -> float:
+        """Expected score `(wins + 0.5 * draws) / max(1, episodes - truncated)`."""
+        decided = max(1, self.episodes - self.truncated)
+        return (self.wins + 0.5 * self.draws) / float(decided)
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / float(max(1, self.episodes))
+
+
+@dataclass
+class GauntletReport:
+    """Aggregate gauntlet metrics + estimated anchored Elo."""
+
+    elo: float
+    overall_win_rate: float
+    overall_score_rate: float
+    total_episodes: int
+    total_faults: int
+    matchups: dict[str, MatchupStats] = field(default_factory=dict)
+    micro_pass_rate: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "elo": round(self.elo, 1),
+            "overall_win_rate": round(self.overall_win_rate, 4),
+            "overall_score_rate": round(self.overall_score_rate, 4),
+            "total_episodes": self.total_episodes,
+            "total_faults": self.total_faults,
+            "micro_pass_rate": self.micro_pass_rate,
+            "matchups": {k: asdict(v) for k, v in self.matchups.items()},
+        }
+
+
+class EloTracker:
+    """Computes logistic MLE Elo against fixed anchor opponents and logs history."""
+
+    def __init__(self, anchors: Mapping[str, float] | None = None) -> None:
+        self.anchors = dict(anchors or ANCHOR_RATINGS)
+
+    def estimate_elo(
+        self,
+        matchups: Mapping[str, MatchupStats],
+        *,
+        prior_elo: float = 1000.0,
+        prior_weight: float = 1.0,
+    ) -> float:
+        """Estimate candidate Elo by maximizing regularized binomial log-likelihood."""
+        observations: list[tuple[float, float, float]] = []
+        for name, st in matchups.items():
+            anchor = self.anchors.get(name)
+            decided = st.wins + st.losses + st.draws
+            if anchor is None or decided <= 0:
+                continue
+            score = st.wins + 0.5 * st.draws
+            observations.append((anchor, float(score), float(decided)))
+
+        if not observations:
+            return prior_elo
+
+        # Grid + Newton/bisection over [-200, 3500]
+        def _grad(r: float) -> float:
+            g = -prior_weight * (r - prior_elo) / (400.0 * 400.0)
+            scale = math.log(10.0) / 400.0
+            for opp_r, s, n in observations:
+                p = 1.0 / (1.0 + 10.0 ** ((opp_r - r) / 400.0))
+                g += scale * (s - n * p)
+            return g
+
+        lo, hi = 0.0, 3200.0
+        for _ in range(50):
+            mid = 0.5 * (lo + hi)
+            if _grad(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    @staticmethod
+    def append_history(history_path: str | Path, record: Mapping[str, Any]) -> None:
+        p = Path(history_path).expanduser().resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dict(record)) + "\n")
+
+
+def run_gauntlet(
+    candidate: Any,
+    opponents: Mapping[str, Any],
+    *,
+    episodes_per_opponent: int = 8,
+    own_deck: DeckSpec = HOG_26_EQ,
+    opp_decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
+    seed: int = 10_000,
+    max_ticks: int = 6000,
+    decision_ticks: int = 5,
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+    elo_tracker: EloTracker | None = None,
+) -> GauntletReport:
+    """Evaluate `candidate` against a dictionary of named opponents across balanced seats."""
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(install, tables)
+    tracker = elo_tracker or EloTracker()
+    matchup_results: dict[str, MatchupStats] = {}
+
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=decision_ticks, max_ticks=max_ticks),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        s = vb.schema
+        cand_bind = getattr(candidate, "bind", None)
+        if callable(cand_bind):
+            cand_bind(vb)
+
+        for opp_idx, (opp_name, opp_pol) in enumerate(opponents.items()):
+            opp_bind = getattr(opp_pol, "bind", None)
+            if callable(opp_bind):
+                opp_bind(vb)
+            stats = MatchupStats(opponent=opp_name)
+
+            for ep in range(episodes_per_opponent):
+                cand_seat = ep % 2
+                opp_deck = opp_decks[ep % len(opp_decks)] if len(opp_decks) > 0 else own_deck
+                ep_seed = seed + opp_idx * 1000 + ep
+                rng0 = np.random.default_rng(ep_seed * 2)
+                rng1 = np.random.default_rng(ep_seed * 2 + 1)
+
+                for p in (candidate, opp_pol):
+                    rst = getattr(p, "reset_state", None)
+                    if callable(rst):
+                        rst()
+
+                if cand_seat == 0:
+                    d0, sl0 = own_deck.cards, own_deck.slots
+                    st0 = SideSetup(towers=own_deck.tower_troop)
+                    d1, sl1 = opp_deck.cards, opp_deck.slots
+                    st1 = SideSetup(towers=opp_deck.tower_troop)
+                else:
+                    d0, sl0 = opp_deck.cards, opp_deck.slots
+                    st0 = SideSetup(towers=opp_deck.tower_troop)
+                    d1, sl1 = own_deck.cards, own_deck.slots
+                    st1 = SideSetup(towers=own_deck.tower_troop)
+
+                vb.reset(
+                    [ep_seed],
+                    list(d0),
+                    list(d1),
+                    slots0=list(sl0),
+                    slots1=list(sl1),
+                    setup0=st0,
+                    setup1=st1,
+                )
+
+                while not vb.dones[0]:
+                    p0 = candidate if cand_seat == 0 else opp_pol
+                    p1 = opp_pol if cand_seat == 0 else candidate
+                    vb.actions[0, 0] = int(p0(vb.observations[0, 0], vb.masks[0, 0], rng0))
+                    vb.actions[0, 1] = int(p1(vb.observations[0, 1], vb.masks[0, 1], rng1))
+                    vb.step()
+
+                info = vb.info(0)
+                stats.episodes += 1
+                stats.illegal += int(info[f"illegal_{cand_seat}"])
+                if int(info["fault"]) != 0:
+                    stats.faults += 1
+                winner = int(info["winner"])
+                if winner == cand_seat:
+                    stats.wins += 1
+                elif winner == (1 - cand_seat):
+                    stats.losses += 1
+                elif winner == s.winner_draw:
+                    stats.draws += 1
+                else:
+                    stats.truncated += 1
+
+            matchup_results[opp_name] = stats
+
+    tot_ep = sum(m.episodes for m in matchup_results.values())
+    tot_w = sum(m.wins for m in matchup_results.values())
+    tot_d = sum(m.draws for m in matchup_results.values())
+    tot_tr = sum(m.truncated for m in matchup_results.values())
+    tot_f = sum(m.faults for m in matchup_results.values())
+    elo = tracker.estimate_elo(matchup_results)
+    return GauntletReport(
+        elo=elo,
+        overall_win_rate=tot_w / float(max(1, tot_ep)),
+        overall_score_rate=(tot_w + 0.5 * tot_d) / float(max(1, tot_ep - tot_tr)),
+        total_episodes=tot_ep,
+        total_faults=tot_f,
+        matchups=matchup_results,
+    )

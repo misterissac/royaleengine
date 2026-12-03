@@ -1,0 +1,109 @@
+"""Tests for clean-room SearchTeacher (depths 0, 1, 2, multi-deck, dual abilities)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from crforge_env import LadderConfig, SideSetup, VectorBattle, random_opponent
+
+from features.card_stats import CardStatsTable
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, SLOT_EVOLUTION, SLOT_HERO, DeckSpec
+from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+from teachers.search_teacher import SearchTeacher
+
+
+@pytest.fixture(scope="module")
+def crforge_paths():
+    ensure_java_home()
+    return resolve_crforge_paths()
+
+
+def test_search_teacher_depths_and_dual_ability_decks(crforge_paths) -> None:
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    dual_deck = DeckSpec(
+        name="dual_champ_hero",
+        archetype="cycle",
+        cards=(
+            "HogRider",
+            "Firecracker",
+            "Cannon",
+            "Skeletons",
+            "ElectroSpirit",
+            "Earthquake",
+            "Knight",
+            "MightyMiner",
+        ),
+        slots=(0, SLOT_EVOLUTION, SLOT_EVOLUTION, 0, 0, 0, SLOT_HERO, 0),
+    )
+
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        rng = np.random.default_rng(101)
+        for opp in (META_OPPONENT_DECKS[0], META_OPPONENT_DECKS[4], META_OPPONENT_DECKS[6]):
+            vb.reset(
+                [55],
+                list(dual_deck.cards),
+                list(opp.cards),
+                slots0=list(dual_deck.slots),
+                slots1=list(opp.slots),
+                setup0=SideSetup(towers=dual_deck.tower_troop),
+                setup1=SideSetup(towers=opp.tower_troop),
+            )
+            for _ in range(30):
+                vb.actions[0, 0] = vb.schema.wait
+                vb.actions[0, 1] = vb.schema.wait
+                vb.step()
+
+            for depth in (0, 1, 2):
+                teacher = SearchTeacher(
+                    depth=depth, card_stats=stats, install=inst, tables=tbl
+                ).bind(vb)
+                act = teacher.act(vb, 0, 0, rng)
+                assert vb.masks[0, 0, act], f"Illegal action {act} at depth {depth}"
+                assert vb.fault(0) is None
+                teacher.close()
+
+
+def test_search_teacher_d0_beats_random(crforge_paths) -> None:
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    rng = np.random.default_rng(77)
+    wins = 0
+    episodes = 4
+
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        teacher = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl).bind(vb)
+        for ep in range(episodes):
+            opp = META_OPPONENT_DECKS[ep % 4]
+            vb.reset(
+                [1000 + ep],
+                list(HOG_26_EQ.cards),
+                list(opp.cards),
+                slots0=list(HOG_26_EQ.slots),
+                slots1=list(opp.slots),
+            )
+            while not vb.dones[0]:
+                vb.actions[0, 0] = teacher(vb.observations[0, 0], vb.masks[0, 0], rng)
+                vb.actions[0, 1] = random_opponent(vb.observations[0, 1], vb.masks[0, 1], rng)
+                vb.step()
+                assert vb.fault(0) is None
+            if int(vb.infos[0, vb.schema.info["winner"]]) == 0:
+                wins += 1
+        teacher.close()
+
+    assert wins >= 3, f"Expected SearchTeacher(depth=0) to dominate random, won {wins}/{episodes}"

@@ -1,0 +1,274 @@
+"""Autoregressive 3-stage factorized action heads with strict per-slot legality masking."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.distributions import Categorical
+from torch.nn import functional as nn_f
+
+from sim.action_space import (
+    ACTION_ABILITY_0,
+    ACTION_ABILITY_1,
+    ACTION_PLAY_CARD,
+    ACTION_WAIT,
+    ARENA_COLS,
+    ARENA_ROWS,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_ACTION_TYPES,
+    NUM_TILES,
+)
+
+
+def _masked_log_softmax(
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute numerically safe log-softmax over `mask`, avoiding NaNs on all-False slices."""
+    m = mask.bool()
+    has_any = m.any(dim=dim, keepdim=True)
+    safe_mask = torch.where(has_any, m, torch.ones_like(m))
+    masked_logits = logits.masked_fill(~safe_mask, -1e9)
+    log_probs = nn_f.log_softmax(masked_logits, dim=dim)
+    log_probs = torch.where(m, log_probs, torch.full_like(log_probs, -1e9))
+    return log_probs, has_any.squeeze(dim)
+
+
+def _masked_entropy(log_probs: torch.Tensor, mask: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Compute Shannon entropy over masked distribution with zero NaN risk."""
+    m = mask.bool()
+    has_any = m.any(dim=dim)
+    safe_lp = torch.where(m, log_probs, torch.zeros_like(log_probs))
+    probs = torch.where(m, log_probs.exp(), torch.zeros_like(log_probs))
+    ent = -(probs * safe_lp).sum(dim=dim)
+    return torch.where(has_any, ent, torch.zeros_like(ent))
+
+
+@dataclass
+class ActionDist:
+    """Factorized action distribution tensors for one batch `(B, ...)`."""
+
+    type_logits: torch.Tensor  # (B, 4)
+    slot_logits: torch.Tensor  # (B, 4)
+    tile_logits: torch.Tensor  # (B, 4, 576)
+    type_mask: torch.Tensor  # (B, 4) bool
+    slot_mask: torch.Tensor  # (B, 4) bool
+    tile_mask: torch.Tensor  # (B, 4, 576) bool
+
+
+class FactorizedActionHead(nn.Module):
+    """3-stage autoregressive policy head: ActionType(4) -> CardSlot(4) -> FiLM Spatial(18x32)."""
+
+    def __init__(
+        self,
+        gru_dim: int,
+        spatial_channels: int,
+        *,
+        card_feat_dim: int = 40,
+        hand_meta_dim: int = 6,
+        tile_hidden: int = 32,
+        wait_bias: float = 2.0,
+    ) -> None:
+        super().__init__()
+        self.gru_dim = gru_dim
+        self.spatial_channels = spatial_channels
+        self.card_feat_dim = card_feat_dim
+        self.hand_meta_dim = hand_meta_dim
+        self.tile_hidden = tile_hidden
+
+        cond_dim = gru_dim + card_feat_dim + hand_meta_dim
+
+        # Stage 1: Action type (WAIT, PLAY_CARD, CHAMP_ABILITY_0, CHAMP_ABILITY_1)
+        self.type_head = nn.Linear(gru_dim, NUM_ACTION_TYPES)
+        nn.init.orthogonal_(self.type_head.weight, gain=0.01)
+        nn.init.zeros_(self.type_head.bias)
+        with torch.no_grad():
+            self.type_head.bias[ACTION_WAIT] = float(wait_bias)
+
+        # Stage 2: Card slot (0..3), conditioned on GRU state + slot card features + slot meta
+        self.slot_head = nn.Sequential(
+            nn.Linear(cond_dim, 96),
+            nn.SiLU(),
+            nn.Linear(96, 1),
+        )
+        nn.init.orthogonal_(self.slot_head[-1].weight, gain=0.01)
+        nn.init.zeros_(self.slot_head[-1].bias)
+
+        # Stage 3: FiLM-conditioned spatial placement head over (32, 18) tiles
+        self.spatial_proj = nn.Conv2d(spatial_channels, tile_hidden, kernel_size=1)
+        self.slot_film = nn.Linear(cond_dim, 2 * tile_hidden)
+        self.tile_conv = nn.Sequential(
+            nn.SiLU(),
+            nn.Conv2d(tile_hidden, tile_hidden, kernel_size=3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(tile_hidden, 1, kernel_size=1),
+        )
+        nn.init.orthogonal_(self.tile_conv[-1].weight, gain=0.01)
+        nn.init.zeros_(self.tile_conv[-1].bias)
+
+    def forward(
+        self,
+        gru_out: torch.Tensor,
+        spatial_map: torch.Tensor,
+        hand_card_feats: torch.Tensor,
+        hand_meta: torch.Tensor,
+        type_mask: torch.Tensor,
+        slot_mask: torch.Tensor,
+        tile_mask: torch.Tensor,
+    ) -> ActionDist:
+        """Compute factorized masked logits for all three stages."""
+        bsz = gru_out.shape[0]
+        type_logits = self.type_head(gru_out)
+
+        gru_exp = gru_out.unsqueeze(1).expand(-1, HAND_SLOTS, -1)
+        slot_cond = torch.cat([gru_exp, hand_card_feats, hand_meta], dim=-1)  # (B, 4, cond_dim)
+        slot_logits = self.slot_head(slot_cond).squeeze(-1)  # (B, 4)
+
+        # FiLM modulate spatial feature map separately per hand slot in parallel: (B*4, C, 32, 18)
+        base_feat = self.spatial_proj(spatial_map)  # (B, tile_hidden, 32, 18)
+        base_exp = (
+            base_feat.unsqueeze(1)
+            .expand(-1, HAND_SLOTS, -1, -1, -1)
+            .reshape(bsz * HAND_SLOTS, self.tile_hidden, ARENA_ROWS, ARENA_COLS)
+        )
+        gamma_beta = self.slot_film(slot_cond).reshape(
+            bsz * HAND_SLOTS, 2 * self.tile_hidden, 1, 1
+        )
+        gamma, beta = gamma_beta.chunk(2, dim=1)
+        modulated = (1.0 + gamma) * base_exp + beta
+        tile_logits = self.tile_conv(modulated).reshape(bsz, HAND_SLOTS, NUM_TILES)
+
+        return ActionDist(
+            type_logits=type_logits,
+            slot_logits=slot_logits,
+            tile_logits=tile_logits,
+            type_mask=type_mask.bool(),
+            slot_mask=slot_mask.bool(),
+            tile_mask=tile_mask.bool(),
+        )
+
+    def _log_probs(
+        self, dist: ActionDist
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        lp_type, _ = _masked_log_softmax(dist.type_logits, dist.type_mask, dim=-1)
+        lp_slot, _ = _masked_log_softmax(dist.slot_logits, dist.slot_mask, dim=-1)
+        lp_tile, _ = _masked_log_softmax(dist.tile_logits, dist.tile_mask, dim=-1)
+        return lp_type, lp_slot, lp_tile
+
+    def flat_log_probs(self, dist: ActionDist) -> torch.Tensor:
+        """Return exact joint log-probabilities over all 2,307 flat crforge actions."""
+        lp_type, lp_slot, lp_tile = self._log_probs(dist)
+        bsz = lp_type.shape[0]
+        lp_wait = lp_type[:, ACTION_WAIT : ACTION_WAIT + 1]
+        lp_play_tiles = (
+            lp_type[:, ACTION_PLAY_CARD : ACTION_PLAY_CARD + 1, None]
+            + lp_slot[:, :, None]
+            + lp_tile
+        ).reshape(bsz, HAND_SLOTS * NUM_TILES)
+        lp_ab0 = lp_type[:, ACTION_ABILITY_0 : ACTION_ABILITY_0 + 1]
+        lp_ab1 = lp_type[:, ACTION_ABILITY_1 : ACTION_ABILITY_1 + 1]
+        flat = torch.cat([lp_wait, lp_play_tiles, lp_ab0, lp_ab1], dim=-1)
+        return torch.clamp(flat, min=-1e9)
+
+    def hierarchical_entropy(
+        self,
+        lp_type: torch.Tensor,
+        lp_slot: torch.Tensor,
+        lp_tile: torch.Tensor,
+        dist: ActionDist,
+    ) -> torch.Tensor:
+        """Compute exact hierarchical policy entropy H(a_type) + p(PLAY)*[H(slot) + E[H(tile)]]."""
+        h_type = _masked_entropy(lp_type, dist.type_mask, dim=-1)
+        h_slot = _masked_entropy(lp_slot, dist.slot_mask, dim=-1)
+        h_tile = _masked_entropy(lp_tile, dist.tile_mask, dim=-1)  # (B, 4)
+        p_slot = torch.where(dist.slot_mask, lp_slot.exp(), torch.zeros_like(lp_slot))
+        p_play = torch.where(
+            dist.type_mask[:, ACTION_PLAY_CARD],
+            lp_type[:, ACTION_PLAY_CARD].exp(),
+            torch.zeros_like(h_type),
+        )
+        return h_type + p_play * (h_slot + (p_slot * h_tile).sum(dim=-1))
+
+    def sample(self, dist: ActionDist) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample legal flat actions `(B,)` and return `(actions, log_probs, entropy)`."""
+        lp_type, lp_slot, lp_tile = self._log_probs(dist)
+        bsz = lp_type.shape[0]
+        b_idx = torch.arange(bsz, device=lp_type.device)
+
+        a_type = Categorical(logits=lp_type).sample()
+        # Safe sampling on slot & tile even when PLAY_CARD is masked out
+        safe_slot_lp = torch.where(
+            dist.slot_mask.any(dim=-1, keepdim=True),
+            lp_slot,
+            torch.zeros_like(lp_slot),
+        )
+        slot = Categorical(logits=safe_slot_lp).sample()
+
+        chosen_tile_lp = lp_tile[b_idx, slot]
+        chosen_tile_mask = dist.tile_mask[b_idx, slot]
+        safe_tile_lp = torch.where(
+            chosen_tile_mask.any(dim=-1, keepdim=True),
+            chosen_tile_lp,
+            torch.zeros_like(chosen_tile_lp),
+        )
+        tile = Categorical(logits=safe_tile_lp).sample()
+
+        raw_action = torch.zeros(bsz, dtype=torch.long, device=lp_type.device)
+        is_play = a_type == ACTION_PLAY_CARD
+        raw_action = torch.where(is_play, 1 + slot * NUM_TILES + tile, raw_action)
+        raw_action = torch.where(
+            a_type == ACTION_ABILITY_0,
+            torch.full_like(raw_action, FIRST_ABILITY_ACTION),
+            raw_action,
+        )
+        raw_action = torch.where(
+            a_type == ACTION_ABILITY_1,
+            torch.full_like(raw_action, FIRST_ABILITY_ACTION + 1),
+            raw_action,
+        )
+
+        log_prob = lp_type[b_idx, a_type]
+        play_lp = lp_slot[b_idx, slot] + chosen_tile_lp[b_idx, tile]
+        log_prob = torch.where(is_play, log_prob + play_lp, log_prob)
+        entropy = self.hierarchical_entropy(lp_type, lp_slot, lp_tile, dist)
+        return raw_action, log_prob, entropy
+
+    def greedy(self, dist: ActionDist) -> torch.Tensor:
+        """Select MAP legal flat crforge action `(B,)`."""
+        return self.flat_log_probs(dist).argmax(dim=-1)
+
+    def evaluate_actions(
+        self, dist: ActionDist, raw_actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate exact factorized log-prob and entropy for previously sampled `raw_actions`."""
+        lp_type, lp_slot, lp_tile = self._log_probs(dist)
+        bsz = raw_actions.shape[0]
+        b_idx = torch.arange(bsz, device=raw_actions.device)
+
+        acts = raw_actions.long()
+        is_play = (acts >= 1) & (acts < FIRST_ABILITY_ACTION)
+        is_ab0 = acts == FIRST_ABILITY_ACTION
+        is_ab1 = acts == (FIRST_ABILITY_ACTION + 1)
+
+        a_type = torch.where(
+            is_ab0,
+            torch.full_like(acts, ACTION_ABILITY_0),
+            torch.where(
+                is_ab1,
+                torch.full_like(acts, ACTION_ABILITY_1),
+                torch.where(is_play, torch.full_like(acts, ACTION_PLAY_CARD), 0),
+            ),
+        )
+        rel = (acts - 1).clamp(min=0, max=HAND_SLOTS * NUM_TILES - 1)
+        slot = rel // NUM_TILES
+        tile = rel % NUM_TILES
+
+        log_prob = lp_type[b_idx, a_type]
+        play_lp = lp_slot[b_idx, slot] + lp_tile[b_idx, slot, tile]
+        log_prob = torch.where(is_play, log_prob + play_lp, log_prob)
+        entropy = self.hierarchical_entropy(lp_type, lp_slot, lp_tile, dist)
+        return log_prob, entropy

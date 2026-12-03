@@ -1,0 +1,386 @@
+"""Backbone A: Dilated ResNet + FiLM Conditioning + Temporal GRU (~1.8M-2.5M params)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+import numpy as np
+import torch
+from torch import nn
+
+from features.card_stats import NUM_CARD_STATS
+from features.encoder import (
+    GLOBAL_SCALAR_DIM,
+    GRID_BASE_CHANNELS,
+    HAND_META_DIM,
+    PRIV_SCALAR_DIM,
+)
+
+from .action_heads import ActionDist, FactorizedActionHead
+from .critic import DualCriticHead
+
+
+class CardDualEncoder(nn.Module):
+    """Combines fixed 24-dim table stats with learned 16-dim ID embeddings (+ ID dropout)."""
+
+    def __init__(
+        self,
+        card_stats_matrix: np.ndarray,
+        *,
+        id_emb_dim: int = 16,
+        id_dropout_p: float = 0.25,
+    ) -> None:
+        super().__init__()
+        stats = torch.as_tensor(card_stats_matrix, dtype=torch.float32)
+        if stats.ndim != 2 or stats.shape[1] != NUM_CARD_STATS:
+            raise ValueError(f"Expected card_stats_matrix (V+1, 24), got {tuple(stats.shape)}")
+        self.vocab_plus_one = stats.shape[0]
+        self.id_emb_dim = int(id_emb_dim)
+        self.id_dropout_p = float(id_dropout_p)
+        self.out_dim = NUM_CARD_STATS + self.id_emb_dim
+
+        self.register_buffer("card_stats", stats, persistent=True)
+        self.id_embedding = nn.Embedding(self.vocab_plus_one, self.id_emb_dim, padding_idx=0)
+        nn.init.normal_(self.id_embedding.weight, mean=0.0, std=0.05)
+        with torch.no_grad():
+            self.id_embedding.weight[0].zero_()
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        """Encode integer IDs `(...,)` (0=none, vocab_id+1 otherwise) to `(..., 40)`."""
+        clamped = ids.long().clamp(0, self.vocab_plus_one - 1)
+        stats = self.card_stats[clamped]
+        emb = self.id_embedding(clamped)
+        if self.training and self.id_dropout_p > 0.0:
+            # Drop the entire learned ID vector so policy relies on 24 physical stat features
+            keep_shape = (*emb.shape[:-1], 1)
+            keep = (torch.rand(keep_shape, device=emb.device) >= self.id_dropout_p).to(emb.dtype)
+            emb = emb * keep
+        return torch.cat([stats, emb], dim=-1)
+
+
+class DilatedFiLMResBlock(nn.Module):
+    """Residual 2D conv block with dilated receptive field and global FiLM modulation."""
+
+    def __init__(self, channels: int, global_dim: int, dilation: int) -> None:
+        super().__init__()
+        groups = 8 if channels % 8 == 0 else 4
+        self.conv1 = nn.Conv2d(
+            channels, channels, kernel_size=3, padding=dilation, dilation=dilation
+        )
+        self.norm1 = nn.GroupNorm(groups, channels)
+        self.film = nn.Linear(global_dim, 2 * channels)
+        self.act = nn.SiLU()
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.norm2 = nn.GroupNorm(groups, channels)
+
+    def forward(self, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(self.conv1(x))
+        gamma, beta = self.film(g).unsqueeze(-1).unsqueeze(-1).chunk(2, dim=1)
+        h = self.act((1.0 + gamma) * h + beta)
+        h = self.norm2(self.conv2(h))
+        return self.act(x + h)
+
+
+@dataclass
+class DilatedResNetGRUConfig:
+    """Hyperparameters for `DilatedResNetGRU` (~2.3M default, ~0.4M smoke)."""
+
+    channels: int = 96
+    num_blocks: int = 6
+    dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4)
+    global_dim: int = 192
+    gru_dim: int = 256
+    id_emb_dim: int = 16
+    id_dropout_p: float = 0.25
+    tile_hidden: int = 32
+    critic_hidden: int = 128
+    wait_bias: float = 2.0
+    pool_channels: int = 32
+
+    @classmethod
+    def smoke(cls) -> DilatedResNetGRUConfig:
+        """Compact preset for fast M1 Air local tests and <1h smoke verification."""
+        return cls(
+            channels=48,
+            num_blocks=3,
+            dilations=(1, 2, 4),
+            global_dim=96,
+            gru_dim=128,
+            id_emb_dim=16,
+            id_dropout_p=0.25,
+            tile_hidden=24,
+            critic_hidden=64,
+            wait_bias=1.8,
+            pool_channels=24,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        d = asdict(self)
+        d["dilations"] = list(self.dilations)
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> DilatedResNetGRUConfig:
+        d = dict(data)
+        if "dilations" in d:
+            d["dilations"] = tuple(int(x) for x in d["dilations"])  # type: ignore[arg-type]
+        return cls(**d)  # type: ignore[arg-type]
+
+
+class _OnnxExportWrapper(nn.Module):
+    """Stateless-tensor wrapper exporting greedy/policy log-probs + V_obs + next_hx to ONNX."""
+
+    def __init__(self, model: DilatedResNetGRU) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        grid_base: torch.Tensor,
+        grid_friendly_ids: torch.Tensor,
+        grid_enemy_ids: torch.Tensor,
+        global_scalars: torch.Tensor,
+        hand_meta: torch.Tensor,
+        hand_ids: torch.Tensor,
+        next_id: torch.Tensor,
+        queue_ids: torch.Tensor,
+        ability_champ_ids: torch.Tensor,
+        enemy_seen_ids: torch.Tensor,
+        type_mask: torch.Tensor,
+        slot_mask: torch.Tensor,
+        tile_mask: torch.Tensor,
+        hx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch = {
+            "grid_base": grid_base,
+            "grid_friendly_ids": grid_friendly_ids,
+            "grid_enemy_ids": grid_enemy_ids,
+            "global_scalars": global_scalars,
+            "hand_meta": hand_meta,
+            "hand_ids": hand_ids,
+            "next_id": next_id,
+            "queue_ids": queue_ids,
+            "ability_champ_ids": ability_champ_ids,
+            "enemy_seen_ids": enemy_seen_ids,
+            "type_mask": type_mask,
+            "slot_mask": slot_mask,
+            "tile_mask": tile_mask,
+        }
+        dist, v_obs, _, next_hx = self.model.forward_step(batch, hx, include_critic_full=False)
+        flat_lp = self.model.action_head.flat_log_probs(dist)
+        return flat_lp, v_obs, next_hx
+
+
+class DilatedResNetGRU(nn.Module):
+    """Default Backbone A: dilated 18x32 spatial ResNet + FiLM + GRU + dual CTDE critics."""
+
+    def __init__(
+        self,
+        card_stats_matrix: np.ndarray,
+        config: DilatedResNetGRUConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config or DilatedResNetGRUConfig()
+        c = self.config
+
+        self.card_encoder = CardDualEncoder(
+            card_stats_matrix,
+            id_emb_dim=c.id_emb_dim,
+            id_dropout_p=c.id_dropout_p,
+        )
+        d_card = self.card_encoder.out_dim  # 40
+
+        # Spatial input: 24 base + 40 friendly + 40 enemy = 104
+        in_spatial = GRID_BASE_CHANNELS + 2 * d_card
+        self.spatial_stem = nn.Sequential(
+            nn.Conv2d(in_spatial, c.channels, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv2d(c.channels, c.channels, kernel_size=3, padding=1),
+            nn.SiLU(),
+        )
+
+        # Global input: 126 scalars + hand(4*40) + next(40) + queue_mean(40) + ab(2*40) + seen(40)
+        in_global = GLOBAL_SCALAR_DIM + 9 * d_card
+        self.global_encoder = nn.Sequential(
+            nn.LayerNorm(in_global),
+            nn.Linear(in_global, c.global_dim),
+            nn.SiLU(),
+            nn.Linear(c.global_dim, c.global_dim),
+            nn.SiLU(),
+        )
+
+        dilations = c.dilations
+        if len(dilations) < c.num_blocks:
+            dilations = tuple(dilations[i % len(dilations)] for i in range(c.num_blocks))
+        self.blocks = nn.ModuleList(
+            [
+                DilatedFiLMResBlock(c.channels, c.global_dim, dilations[i])
+                for i in range(c.num_blocks)
+            ]
+        )
+
+        # Compact spatial summary for GRU: mean/max (2*C) + 4x2 downsampled pool (8*pool_channels)
+        self.pool_proj = nn.Conv2d(c.channels, c.pool_channels, kernel_size=1)
+        self.macro_pool = nn.AdaptiveAvgPool2d((4, 2))
+        gru_in = 2 * c.channels + 8 * c.pool_channels + c.global_dim
+        self.gru = nn.GRU(gru_in, c.gru_dim, batch_first=False)
+
+        self.action_head = FactorizedActionHead(
+            c.gru_dim,
+            c.channels,
+            card_feat_dim=d_card,
+            hand_meta_dim=HAND_META_DIM,
+            tile_hidden=c.tile_hidden,
+            wait_bias=c.wait_bias,
+        )
+        self.critic_head = DualCriticHead(
+            c.gru_dim,
+            card_feat_dim=d_card,
+            priv_scalar_dim=PRIV_SCALAR_DIM,
+            hidden_dim=c.critic_hidden,
+        )
+
+    def count_parameters(self, trainable_only: bool = True) -> int:
+        """Total trainable (or all) scalar parameters."""
+        if trainable_only:
+            return sum(p.numel() for p in self.parameters() if p.requires_grad)
+        return sum(p.numel() for p in self.parameters())
+
+    def init_hidden(self, batch_size: int, device: torch.device | str) -> torch.Tensor:
+        """Return zero GRU initial hidden state `(1, B, gru_dim)`."""
+        return torch.zeros(1, batch_size, self.config.gru_dim, dtype=torch.float32, device=device)
+
+    def _mean_card_set(self, ids: torch.Tensor) -> torch.Tensor:
+        present = (ids > 0).to(torch.float32).unsqueeze(-1)
+        feats = self.card_encoder(ids)
+        return (feats * present).sum(dim=-2) / present.sum(dim=-2).clamp(min=1.0)
+
+    def _encode_trunk(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode Actor observations `(N, ...)` into `(gru_in, spatial_map, hand_card_feats)`."""
+        friendly_grid = self.card_encoder(batch["grid_friendly_ids"]).permute(0, 3, 1, 2)
+        enemy_grid = self.card_encoder(batch["grid_enemy_ids"]).permute(0, 3, 1, 2)
+        spatial_in = torch.cat([batch["grid_base"], friendly_grid, enemy_grid], dim=1)
+        spatial = self.spatial_stem(spatial_in)
+
+        hand_feats = self.card_encoder(batch["hand_ids"])  # (N, 4, 40)
+        next_feat = self.card_encoder(batch["next_id"])  # (N, 40)
+        queue_mean = self._mean_card_set(batch["queue_ids"])  # (N, 40)
+        ab_feats = self.card_encoder(batch["ability_champ_ids"]).flatten(1)  # (N, 80)
+        seen_mean = self._mean_card_set(batch["enemy_seen_ids"])  # (N, 40)
+
+        global_in = torch.cat(
+            [
+                batch["global_scalars"],
+                hand_feats.flatten(1),
+                next_feat,
+                queue_mean,
+                ab_feats,
+                seen_mean,
+            ],
+            dim=-1,
+        )
+        g = self.global_encoder(global_in)
+
+        for block in self.blocks:
+            spatial = block(spatial, g)
+
+        sp_mean = spatial.mean(dim=(2, 3))
+        sp_max = spatial.amax(dim=(2, 3))
+        sp_macro = self.macro_pool(self.pool_proj(spatial)).flatten(1)
+        gru_in = torch.cat([sp_mean, sp_max, sp_macro, g], dim=-1)
+        return gru_in, spatial, hand_feats
+
+    def _encode_priv_cards(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        priv_hand = self.card_encoder(batch["priv_hand_ids"]).flatten(1)  # (N, 160)
+        priv_next = self.card_encoder(batch["priv_next_id"])  # (N, 40)
+        priv_queue = self._mean_card_set(batch["priv_queue_ids"])  # (N, 40)
+        priv_deck = self._mean_card_set(batch["priv_deck_ids"])  # (N, 40)
+        priv_ab = self.card_encoder(batch["priv_ability_ids"]).flatten(1)  # (N, 80)
+        return torch.cat([priv_hand, priv_next, priv_queue, priv_deck, priv_ab], dim=-1)
+
+    def forward_step(
+        self,
+        batch: dict[str, torch.Tensor],
+        hx: torch.Tensor,
+        *,
+        include_critic_full: bool = False,
+    ) -> tuple[ActionDist, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Single-step forward `(B, ...)` with GRU state `(1, B, gru_dim)`."""
+        gru_in, spatial, hand_feats = self._encode_trunk(batch)
+        gru_out_seq, next_hx = self.gru(gru_in.unsqueeze(0), hx)
+        gru_out = gru_out_seq.squeeze(0)
+
+        dist = self.action_head(
+            gru_out,
+            spatial,
+            hand_feats,
+            batch["hand_meta"],
+            batch["type_mask"],
+            batch["slot_mask"],
+            batch["tile_mask"],
+        )
+        if include_critic_full and "priv_scalars" in batch:
+            priv_cards = self._encode_priv_cards(batch)
+            v_full, v_obs = self.critic_head.forward_full(
+                gru_out, batch["priv_scalars"], priv_cards
+            )
+        else:
+            v_obs = self.critic_head.forward_obs(gru_out)
+            v_full = None
+        return dist, v_obs, v_full, next_hx
+
+    def forward_sequence(
+        self,
+        seq_batch: dict[str, torch.Tensor],
+        hx0: torch.Tensor,
+        dones_seq: torch.Tensor,
+        *,
+        include_critic_full: bool = True,
+    ) -> tuple[ActionDist, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Sequence forward over `(T, B, ...)` tensors, resetting GRU state on `dones_seq`.
+
+        Args:
+            seq_batch: dict of tensors with leading dimensions `(T, B, ...)`.
+            hx0: initial hidden state `(1, B, gru_dim)` at `t = 0`.
+            dones_seq: `(T, B)` float/bool; `dones_seq[t, b] == 1` resets `hx` AFTER step `t`
+                (so step `t+1` receives zero hidden state).
+        """
+        t_len, bsz = dones_seq.shape[:2]
+        flat_batch = {k: v.reshape(t_len * bsz, *v.shape[2:]) for k, v in seq_batch.items()}
+        gru_in_flat, spatial_flat, hand_feats_flat = self._encode_trunk(flat_batch)
+        gru_in_seq = gru_in_flat.reshape(t_len, bsz, -1)
+
+        hx = hx0
+        gru_outs = []
+        done_f = dones_seq.to(gru_in_seq.dtype)
+        for t in range(t_len):
+            out_t, hx = self.gru(gru_in_seq[t : t + 1], hx)
+            gru_outs.append(out_t.squeeze(0))
+            reset_mask = (1.0 - done_f[t]).view(1, bsz, 1)
+            hx = hx * reset_mask
+
+        gru_out_flat = torch.cat(gru_outs, dim=0)  # (T*B, gru_dim)
+        dist = self.action_head(
+            gru_out_flat,
+            spatial_flat,
+            hand_feats_flat,
+            flat_batch["hand_meta"],
+            flat_batch["type_mask"],
+            flat_batch["slot_mask"],
+            flat_batch["tile_mask"],
+        )
+        if include_critic_full and "priv_scalars" in flat_batch:
+            priv_cards = self._encode_priv_cards(flat_batch)
+            v_full, v_obs = self.critic_head.forward_full(
+                gru_out_flat, flat_batch["priv_scalars"], priv_cards
+            )
+        else:
+            v_obs = self.critic_head.forward_obs(gru_out_flat)
+            v_full = None
+        return dist, v_obs, v_full, hx
+
+    def export_onnx_wrapper(self) -> nn.Module:
+        """Return a pure-tensor wrapper suitable for `torch.onnx.export`."""
+        return _OnnxExportWrapper(self)
