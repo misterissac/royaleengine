@@ -183,9 +183,10 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         (-h_ev_lp.mean() - 0.01 * h_ev_ent.mean()).backward()
         assert torch.isfinite(half_dist.type_logits.grad).all()
 
-        # Verify hierarchical greedy() vs flat_log_probs argmax bug + ONNX parity
+        # Verify hierarchical greedy() vs flat_log_probs argmax bug + ONNX parity + CoordConv/prior
         from eval.gauntlet import _hierarchical_greedy_from_flat_lp
 
+        assert model.action_head.coord_grid.shape == (1, 4, 32, 18)
         model.eval()
         with torch.no_grad():
             model.action_head.type_head.weight.zero_()
@@ -195,6 +196,8 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
             model.action_head.slot_head[-1].bias.zero_()
             model.action_head.tile_conv[-1].weight.zero_()
             model.action_head.tile_conv[-1].bias.zero_()
+            model.action_head.tile_prior_proj.weight.zero_()
+            model.action_head.tile_prior_proj.bias.zero_()
             dist_g, _, _, _ = model.forward_step(batch_a.to_torch("cpu"), hx)
             greedy_act = int(model.action_head.greedy(dist_g).item())
             assert 1 <= greedy_act < 2305
@@ -203,6 +206,17 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
                 flat_lp_np, batch_a.type_mask[0], batch_a.slot_mask[0], batch_a.tile_mask[0]
             )
             assert 1 <= onnx_greedy < 2305
+
+        # Verify sample_with_parts & evaluate_actions_parts exact log-prob decomposition
+        s_act, s_jlp, s_lpt, s_lps, s_lptl = model.action_head.sample_with_parts(dist_a)
+        e_jlp, e_lpt, e_lps, e_lptl, _, _, _ = model.action_head.evaluate_actions_parts(
+            dist_a, s_act
+        )
+        assert torch.allclose(s_jlp, s_lpt + s_lps + s_lptl, atol=1e-5)
+        assert torch.allclose(s_jlp, e_jlp, atol=1e-5)
+        assert torch.allclose(s_lpt, e_lpt, atol=1e-5)
+        assert torch.allclose(s_lps, e_lps, atol=1e-5)
+        assert torch.allclose(s_lptl, e_lptl, atol=1e-5)
 
         # Non-tied logits: PyTorch greedy() and ONNX hierarchical greedy agree bit-for-bit
         nt_dist = ActionDist(

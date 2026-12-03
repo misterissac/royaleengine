@@ -85,6 +85,7 @@ class FactorizedActionHead(nn.Module):
         cond_dim = gru_dim + card_feat_dim + hand_meta_dim
 
         # Stage 1: Action type (WAIT, PLAY_CARD, CHAMP_ABILITY_0, CHAMP_ABILITY_1)
+        self.type_norm = nn.LayerNorm(gru_dim)
         self.type_head = nn.Linear(gru_dim, NUM_ACTION_TYPES)
         nn.init.orthogonal_(self.type_head.weight, gain=0.01)
         nn.init.zeros_(self.type_head.bias)
@@ -97,11 +98,28 @@ class FactorizedActionHead(nn.Module):
             nn.SiLU(),
             nn.Linear(96, 1),
         )
-        nn.init.orthogonal_(self.slot_head[-1].weight, gain=0.01)
+        nn.init.orthogonal_(self.slot_head[-1].weight, gain=0.1)
         nn.init.zeros_(self.slot_head[-1].bias)
 
-        # Stage 3: FiLM-conditioned spatial placement head over (32, 18) tiles
-        self.spatial_proj = nn.Conv2d(spatial_channels, tile_hidden, kernel_size=1)
+        # Static normalized arena CoordConv grid: (1, 4, 32, 18)
+        ys = (
+            torch.linspace(-1.0, 1.0, ARENA_ROWS).view(ARENA_ROWS, 1).expand(ARENA_ROWS, ARENA_COLS)
+        )
+        xs = (
+            torch.linspace(-1.0, 1.0, ARENA_COLS).view(1, ARENA_COLS).expand(ARENA_ROWS, ARENA_COLS)
+        )
+        abs_x = xs.abs()
+        rows_f = torch.arange(ARENA_ROWS, dtype=torch.float32)
+        river_prox = (
+            (1.0 - (rows_f - 15.5).abs() / 15.5)
+            .view(ARENA_ROWS, 1)
+            .expand(ARENA_ROWS, ARENA_COLS)
+        )
+        coord_grid = torch.stack([ys, xs, abs_x, river_prox], dim=0).unsqueeze(0)
+        self.register_buffer("coord_grid", coord_grid, persistent=False)
+
+        # Stage 3: FiLM-conditioned spatial head + factorized rank-16 spatial prior
+        self.spatial_proj = nn.Conv2d(spatial_channels + 4, tile_hidden, kernel_size=1)
         self.slot_film = nn.Linear(cond_dim, 2 * tile_hidden)
         self.tile_conv = nn.Sequential(
             nn.SiLU(),
@@ -109,8 +127,15 @@ class FactorizedActionHead(nn.Module):
             nn.SiLU(),
             nn.Conv2d(tile_hidden, 1, kernel_size=1),
         )
-        nn.init.orthogonal_(self.tile_conv[-1].weight, gain=0.01)
+        nn.init.orthogonal_(self.tile_conv[-1].weight, gain=0.1)
         nn.init.zeros_(self.tile_conv[-1].bias)
+
+        self.tile_prior_rank = 16
+        self.tile_prior_proj = nn.Linear(cond_dim, self.tile_prior_rank)
+        nn.init.orthogonal_(self.tile_prior_proj.weight, gain=0.1)
+        nn.init.zeros_(self.tile_prior_proj.bias)
+        self.tile_prior_basis = nn.Parameter(torch.empty(self.tile_prior_rank, NUM_TILES))
+        nn.init.orthogonal_(self.tile_prior_basis, gain=0.2)
 
     def forward(
         self,
@@ -124,14 +149,15 @@ class FactorizedActionHead(nn.Module):
     ) -> ActionDist:
         """Compute factorized masked logits for all three stages."""
         bsz = gru_out.shape[0]
-        type_logits = self.type_head(gru_out)
+        type_logits = self.type_head(self.type_norm(gru_out))
 
         gru_exp = gru_out.unsqueeze(1).expand(-1, HAND_SLOTS, -1)
         slot_cond = torch.cat([gru_exp, hand_card_feats, hand_meta], dim=-1)  # (B, 4, cond_dim)
         slot_logits = self.slot_head(slot_cond).squeeze(-1)  # (B, 4)
 
-        # FiLM modulate spatial feature map separately per hand slot in parallel: (B*4, C, 32, 18)
-        base_feat = self.spatial_proj(spatial_map)  # (B, tile_hidden, 32, 18)
+        # FiLM modulate CoordConv-augmented spatial feature map per hand slot: (B*4, C, 32, 18)
+        coord = self.coord_grid.expand(bsz, -1, -1, -1).to(dtype=spatial_map.dtype)
+        base_feat = self.spatial_proj(torch.cat([spatial_map, coord], dim=1))
         base_exp = (
             base_feat.unsqueeze(1)
             .expand(-1, HAND_SLOTS, -1, -1, -1)
@@ -142,7 +168,9 @@ class FactorizedActionHead(nn.Module):
         )
         gamma, beta = gamma_beta.chunk(2, dim=1)
         modulated = (1.0 + gamma) * base_exp + beta
-        tile_logits = self.tile_conv(modulated).reshape(bsz, HAND_SLOTS, NUM_TILES)
+        conv_logits = self.tile_conv(modulated).reshape(bsz, HAND_SLOTS, NUM_TILES)
+        prior_logits = torch.matmul(self.tile_prior_proj(slot_cond), self.tile_prior_basis)
+        tile_logits = conv_logits + prior_logits.to(dtype=conv_logits.dtype)
 
         return ActionDist(
             type_logits=type_logits,
@@ -214,12 +242,21 @@ class FactorizedActionHead(nn.Module):
         lp_tile: torch.Tensor,
         dist: ActionDist,
     ) -> torch.Tensor:
-        """Compute balanced decoupled policy entropy `H_type + 0.5*H_slot + 0.15*H_tile`."""
+        """Compute balanced decoupled policy entropy `H_type + 0.15*H_slot + 0.015*H_tile`."""
         h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
-        return h_type + 0.5 * h_slot + 0.15 * h_tile
+        return h_type + 0.15 * h_slot + 0.015 * h_tile
 
-    def sample(self, dist: ActionDist) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample legal flat actions `(B,)` and return `(actions, log_probs, entropy)`."""
+    def _sample_core(
+        self, dist: ActionDist
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         lp_type, lp_slot, lp_tile = self._log_probs(dist)
         bsz = lp_type.shape[0]
         b_idx = torch.arange(bsz, device=lp_type.device)
@@ -256,11 +293,23 @@ class FactorizedActionHead(nn.Module):
             raw_action,
         )
 
-        log_prob = lp_type[b_idx, a_type]
-        play_lp = lp_slot[b_idx, slot] + chosen_tile_lp[b_idx, tile]
-        log_prob = torch.where(is_play, log_prob + play_lp, log_prob)
+        lp_t_ch = lp_type[b_idx, a_type]
+        lp_s_ch = torch.where(is_play, lp_slot[b_idx, slot], torch.zeros_like(lp_t_ch))
+        lp_tl_ch = torch.where(is_play, chosen_tile_lp[b_idx, tile], torch.zeros_like(lp_t_ch))
+        return raw_action, lp_t_ch, lp_s_ch, lp_tl_ch, lp_type, lp_slot, lp_tile
+
+    def sample(self, dist: ActionDist) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample legal flat actions `(B,)` and return `(actions, log_probs, entropy)`."""
+        raw_action, lp_t, lp_s, lp_tl, lp_type, lp_slot, lp_tile = self._sample_core(dist)
         entropy = self.hierarchical_entropy(lp_type, lp_slot, lp_tile, dist)
-        return raw_action, log_prob, entropy
+        return raw_action, lp_t + lp_s + lp_tl, entropy
+
+    def sample_with_parts(
+        self, dist: ActionDist
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample legal actions returning `(action, joint_lp, lp_type, lp_slot, lp_tile)`."""
+        raw_action, lp_t, lp_s, lp_tl, _, _, _ = self._sample_core(dist)
+        return raw_action, lp_t + lp_s + lp_tl, lp_t, lp_s, lp_tl
 
     def greedy(self, dist: ActionDist) -> torch.Tensor:
         """Select legal flat action via hierarchical argmax (`type -> slot -> tile`)."""
@@ -288,10 +337,18 @@ class FactorizedActionHead(nn.Module):
         )
         return raw_action
 
-    def evaluate_actions_detailed(
+    def evaluate_actions_parts(
         self, dist: ActionDist, raw_actions: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate log-probs and decoupled entropy components `(lp, h_type, h_slot, h_tile)`."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Return `(joint_lp, lp_type, lp_slot, lp_tile, h_type, h_slot, h_tile)`."""
         lp_type, lp_slot, lp_tile = self._log_probs(dist)
         bsz = raw_actions.shape[0]
         b_idx = torch.arange(bsz, device=raw_actions.device)
@@ -314,15 +371,22 @@ class FactorizedActionHead(nn.Module):
         slot = rel // NUM_TILES
         tile = rel % NUM_TILES
 
-        log_prob = lp_type[b_idx, a_type]
-        play_lp = lp_slot[b_idx, slot] + lp_tile[b_idx, slot, tile]
-        log_prob = torch.where(is_play, log_prob + play_lp, log_prob)
+        lp_t_ch = lp_type[b_idx, a_type]
+        lp_s_ch = torch.where(is_play, lp_slot[b_idx, slot], torch.zeros_like(lp_t_ch))
+        lp_tl_ch = torch.where(is_play, lp_tile[b_idx, slot, tile], torch.zeros_like(lp_t_ch))
         h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
-        return log_prob, h_type, h_slot, h_tile
+        return lp_t_ch + lp_s_ch + lp_tl_ch, lp_t_ch, lp_s_ch, lp_tl_ch, h_type, h_slot, h_tile
+
+    def evaluate_actions_detailed(
+        self, dist: ActionDist, raw_actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate log-probs and decoupled entropy components `(lp, h_type, h_slot, h_tile)`."""
+        joint_lp, _, _, _, h_type, h_slot, h_tile = self.evaluate_actions_parts(dist, raw_actions)
+        return joint_lp, h_type, h_slot, h_tile
 
     def evaluate_actions(
         self, dist: ActionDist, raw_actions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate exact factorized log-prob and balanced entropy for `raw_actions`."""
         log_prob, h_type, h_slot, h_tile = self.evaluate_actions_detailed(dist, raw_actions)
-        return log_prob, h_type + 0.5 * h_slot + 0.15 * h_tile
+        return log_prob, h_type + 0.15 * h_slot + 0.015 * h_tile

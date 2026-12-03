@@ -1,0 +1,18 @@
+{
+  "id": "izyghk/notebookf4964cd2cc",
+  "title": "notebookf4964cd2cc",
+  "code_file": "notebookf4964cd2cc.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "izyghk/crforge-prebuilt-17456"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

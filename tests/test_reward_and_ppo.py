@@ -129,6 +129,7 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
                 "win_rate_100",
                 "explained_variance",
                 "approx_kl",
+                "kl_tile",
                 "clip_frac",
                 "p_play",
                 "h_type",

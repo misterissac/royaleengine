@@ -24,7 +24,7 @@ from features.encoder import (
 )
 from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
-from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT
+from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.delay_wrapper import DelayWrapperConfig
@@ -102,12 +102,16 @@ class PPOConfig:
     value_clip_coef: float = 0.0
     vf_coef: float = 0.5
     v_obs_coef: float = 0.25
-    entropy_coef_start: float = 0.015
-    entropy_coef_end: float = 0.003
-    ent_slot_weight: float = 0.5
-    ent_tile_weight: float = 0.15
+    entropy_coef_start: float = 0.01
+    entropy_coef_end: float = 0.002
+    ent_slot_weight: float = 0.15
+    ent_tile_weight: float = 0.015
+    pg_type_weight: float = 0.5
+    pg_slot_weight: float = 1.0
+    pg_tile_weight: float = 1.5
+    target_kl: float = 0.02
     weight_decay: float = 0.0
-    max_grad_norm: float = 0.5
+    max_grad_norm: float = 1.0
     update_epochs: int = 3
     num_minibatches: int = 4
     use_amp: bool = False
@@ -159,6 +163,40 @@ def resolve_device(requested: str) -> torch.device:
     return torch.device(req)
 
 
+def _masked_norm(adv: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Center and std-normalize `adv` strictly over `mask > 0.5` without stream sync."""
+    denom = mask.sum()
+    denom_safe = denom.clamp(min=1.0)
+    mean = (adv * mask).sum() / denom_safe
+    diff = (adv - mean) * mask
+    var = (diff.pow(2) * mask).sum() / denom_safe
+    normed = diff / (var.sqrt() + 1e-8)
+    return torch.where(denom >= 2.0, normed, adv * mask)
+
+
+def _masked_clipped_pg(
+    new_lp: torch.Tensor,
+    old_lp: torch.Tensor,
+    adv: torch.Tensor,
+    mask: torch.Tensor,
+    clip_coef: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute masked clipped PPO surrogate, approx KL, and clip fraction for one stage."""
+    denom = mask.sum()
+    active = (denom >= 1.0).to(new_lp.dtype)
+    denom_safe = denom.clamp(min=1.0)
+    dlp = new_lp - old_lp
+    ratio = torch.exp(dlp.clamp(-20.0, 20.0))
+    adv_n = _masked_norm(adv, mask)
+    pg1 = -adv_n * ratio
+    pg2 = -adv_n * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+    pg = active * ((torch.maximum(pg1, pg2) * mask).sum() / denom_safe)
+    with torch.no_grad():
+        kl = active * ((((ratio - 1.0) - dlp) * mask).sum() / denom_safe)
+        clip_f = active * ((((ratio - 1.0).abs() > clip_coef).float() * mask).sum() / denom_safe)
+    return pg, kl, clip_f
+
+
 class _RolloutStorage:
     """Variable-length per-seat rollout buffer supporting fast-chain SMDP transitions."""
 
@@ -176,6 +214,9 @@ class _RolloutStorage:
         self._hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
         self._actions: list[list[int]] = [[] for _ in range(self.num_seats)]
         self._log_probs: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._lp_type: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._lp_slot: list[list[float]] = [[] for _ in range(self.num_seats)]
+        self._lp_tile: list[list[float]] = [[] for _ in range(self.num_seats)]
         self._values_full: list[list[float]] = [[] for _ in range(self.num_seats)]
         self._values_obs: list[list[float]] = [[] for _ in range(self.num_seats)]
         self._rewards: list[list[float]] = [[] for _ in range(self.num_seats)]
@@ -196,6 +237,9 @@ class _RolloutStorage:
         v_obs: float,
         *,
         valid: bool = True,
+        lp_type: float = 0.0,
+        lp_slot: float = 0.0,
+        lp_tile: float = 0.0,
     ) -> int:
         """Append one decision transition for `seat_idx` and return its transition index."""
         obs_lists = self._obs[seat_idx]
@@ -205,6 +249,9 @@ class _RolloutStorage:
         self._hx_init[seat_idx].append(hx_before)
         self._actions[seat_idx].append(int(action))
         self._log_probs[seat_idx].append(float(log_prob))
+        self._lp_type[seat_idx].append(float(lp_type))
+        self._lp_slot[seat_idx].append(float(lp_slot))
+        self._lp_tile[seat_idx].append(float(lp_tile))
         self._values_full[seat_idx].append(float(v_full))
         self._values_obs[seat_idx].append(float(v_obs))
         self._rewards[seat_idx].append(0.0)
@@ -245,6 +292,9 @@ class _RolloutStorage:
         chunk_obs: dict[str, list[np.ndarray]] = {k: [] for k in _ENCODER_KEYS}
         chunk_actions: list[np.ndarray] = []
         chunk_old_lp: list[np.ndarray] = []
+        chunk_old_lpt: list[np.ndarray] = []
+        chunk_old_lps: list[np.ndarray] = []
+        chunk_old_lptl: list[np.ndarray] = []
         chunk_old_vf: list[np.ndarray] = []
         chunk_adv: list[np.ndarray] = []
         chunk_ret: list[np.ndarray] = []
@@ -294,6 +344,9 @@ class _RolloutStorage:
 
             act_arr = np.asarray(self._actions[s], dtype=np.int64)
             lp_arr = np.asarray(self._log_probs[s], dtype=np.float32)
+            lpt_arr = np.asarray(self._lp_type[s], dtype=np.float32)
+            lps_arr = np.asarray(self._lp_slot[s], dtype=np.float32)
+            lptl_arr = np.asarray(self._lp_tile[s], dtype=np.float32)
             d_gru_arr = ((dones_arr > 0.5) | (~valid_arr)).astype(np.float32)
             v_f_arr = valid_arr.astype(np.float32)
 
@@ -323,6 +376,9 @@ class _RolloutStorage:
 
             chunk_actions.append(_pad_and_chunk(act_arr, 0))
             chunk_old_lp.append(_pad_and_chunk(lp_arr, 0.0))
+            chunk_old_lpt.append(_pad_and_chunk(lpt_arr, 0.0))
+            chunk_old_lps.append(_pad_and_chunk(lps_arr, 0.0))
+            chunk_old_lptl.append(_pad_and_chunk(lptl_arr, 0.0))
             chunk_old_vf.append(_pad_and_chunk(vf_arr, 0.0))
             chunk_adv.append(_pad_and_chunk(adv_arr, 0.0))
             chunk_ret.append(_pad_and_chunk(ret_arr, 0.0))
@@ -338,6 +394,9 @@ class _RolloutStorage:
         }
         out["actions"] = np.concatenate(chunk_actions, axis=0)
         out["old_log_probs"] = np.concatenate(chunk_old_lp, axis=0)
+        out["old_lp_type"] = np.concatenate(chunk_old_lpt, axis=0)
+        out["old_lp_slot"] = np.concatenate(chunk_old_lps, axis=0)
+        out["old_lp_tile"] = np.concatenate(chunk_old_lptl, axis=0)
         out["old_values_full"] = np.concatenate(chunk_old_vf, axis=0)
         out["advantages"] = np.concatenate(chunk_adv, axis=0)
         out["returns"] = np.concatenate(chunk_ret, axis=0)
@@ -619,10 +678,15 @@ class RecurrentPPOLearner:
                         dist, v_obs, v_full, next_hx = self.model.forward_step(
                             t_batch, self.hx, include_critic_full=True
                         )
-                    acts_t, lp_t, _ = self.model.action_head.sample(dist)
+                    acts_t, lp_t, lpt_t, lps_t, lptl_t = (
+                        self.model.action_head.sample_with_parts(dist)
+                    )
 
                 acts_np = acts_t.cpu().numpy().astype(np.int32)
                 lp_np = lp_t.float().cpu().numpy()
+                lpt_np = lpt_t.float().cpu().numpy()
+                lps_np = lps_t.float().cpu().numpy()
+                lptl_np = lptl_t.float().cpu().numpy()
                 vf_np = v_full.float().cpu().numpy()
                 vo_np = v_obs.float().cpu().numpy()
 
@@ -639,6 +703,9 @@ class RecurrentPPOLearner:
                         float(vf_np[s]),
                         float(vo_np[s]),
                         valid=is_v,
+                        lp_type=float(lpt_np[s]),
+                        lp_slot=float(lps_np[s]),
+                        lp_tile=float(lptl_np[s]),
                     )
                     if is_v:
                         decisions_collected += 1
@@ -745,10 +812,15 @@ class RecurrentPPOLearner:
                                 dist_s, vo_s, vf_s, next_hx_s = self.model.forward_step(
                                     t_sub, hx_sub_in, include_critic_full=True
                                 )
-                            acts_s_t, lp_s_t, _ = self.model.action_head.sample(dist_s)
+                            acts_s_t, lp_s_t, lpt_s_t, lps_s_t, lptl_s_t = (
+                                self.model.action_head.sample_with_parts(dist_s)
+                            )
 
                         acts_s_np = acts_s_t.cpu().numpy().astype(np.int32)
                         lp_s_np = lp_s_t.float().cpu().numpy()
+                        lpt_s_np = lpt_s_t.float().cpu().numpy()
+                        lps_s_np = lps_s_t.float().cpu().numpy()
+                        lptl_s_np = lptl_s_t.float().cpu().numpy()
                         vf_s_np = vf_s.float().cpu().numpy()
                         vo_s_np = vo_s.float().cpu().numpy()
 
@@ -769,6 +841,9 @@ class RecurrentPPOLearner:
                                 float(vf_s_np[j]),
                                 float(vo_s_np[j]),
                                 valid=True,
+                                lp_type=float(lpt_s_np[j]),
+                                lp_slot=float(lps_s_np[j]),
+                                lp_tile=float(lptl_s_np[j]),
                             )
                             full_actions[env_i, seat_i] = act_j
                             decisions_collected += 1
@@ -852,15 +927,6 @@ class RecurrentPPOLearner:
             n_seq = seq_data["actions"].shape[0]
             mb_size = max(1, n_seq // max(1, self.config.num_minibatches))
 
-            # Normalize advantages strictly over valid choice steps (exclude forced-WAIT frames)
-            choice_valid = (seq_data["valid"] > 0.5) & (seq_data["type_mask"].sum(axis=-1) > 1)
-            norm_mask = choice_valid if np.any(choice_valid) else (seq_data["valid"] > 0.5)
-            if np.any(norm_mask):
-                c_adv = seq_data["advantages"][norm_mask]
-                seq_data["advantages"] = (seq_data["advantages"] - c_adv.mean()) / (
-                    c_adv.std() + 1e-8
-                )
-
             # Upload rollout tensors to target device once per update (saves 12x host-device copies)
             gpu_seq: dict[str, torch.Tensor] = {}
             for k, arr in seq_data.items():
@@ -869,13 +935,14 @@ class RecurrentPPOLearner:
                     t_arr = t_arr.half()
                 gpu_seq[k] = t_arr
 
-            # 2. PPO Recurrent Optimization
+            # 2. PPO Recurrent Optimization (stage-balanced surrogate + target_kl early stop)
             self.model.train()
             pg_losses: list[float] = []
             vf_losses: list[float] = []
             vo_losses: list[float] = []
             entropies: list[float] = []
             kls: list[float] = []
+            kl_tiles: list[float] = []
             clip_fracs: list[float] = []
             p_plays: list[float] = []
             h_types: list[float] = []
@@ -884,6 +951,7 @@ class RecurrentPPOLearner:
 
             for _ in range(self.config.update_epochs):
                 perm = self.rng.permutation(n_seq)
+                epoch_kls: list[float] = []
                 for start_idx in range(0, n_seq, mb_size):
                     idx = perm[start_idx : start_idx + mb_size]
                     if len(idx) == 0:
@@ -894,7 +962,9 @@ class RecurrentPPOLearner:
                         k: gpu_seq[k][idx_t].transpose(0, 1).contiguous() for k in _ENCODER_KEYS
                     }
                     mb_actions = gpu_seq["actions"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_old_lp = gpu_seq["old_log_probs"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_old_lpt = gpu_seq["old_lp_type"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_old_lps = gpu_seq["old_lp_slot"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_old_lptl = gpu_seq["old_lp_tile"][idx_t].transpose(0, 1).reshape(-1)
                     mb_old_vf = gpu_seq["old_values_full"][idx_t].transpose(0, 1).reshape(-1)
                     mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
                     mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
@@ -908,25 +978,35 @@ class RecurrentPPOLearner:
                             mb_batch, mb_hx0, mb_dones_gru, include_critic_full=True
                         )
 
-                    # Compute log-probs, decoupled entropies, and PPO losses strictly in FP32
-                    new_lp, h_type, h_slot, h_tile = (
-                        self.model.action_head.evaluate_actions_detailed(dist, mb_actions)
+                    # Compute stage log-probs, decoupled entropies, and balanced PPO losses in FP32
+                    _, lp_t, lp_s, lp_tl, h_type, h_slot, h_tile = (
+                        self.model.action_head.evaluate_actions_parts(dist, mb_actions)
                     )
                     v_full_f = v_full.float()
                     v_obs_f = v_obs.float()
 
+                    is_play = ((mb_actions >= 1) & (mb_actions < FIRST_ABILITY_ACTION)).float()
                     policy_mask = mb_valid * (dist.type_mask.sum(dim=-1) > 1).float()
                     policy_denom = policy_mask.sum().clamp(min=1.0)
+                    slot_act_mask = mb_valid * is_play * (dist.slot_mask.sum(dim=-1) > 1).float()
+                    tile_act_mask = mb_valid * is_play
                     play_legal_mask = mb_valid * dist.type_mask[:, ACTION_PLAY_CARD].float()
                     play_legal_denom = play_legal_mask.sum().clamp(min=1.0)
 
-                    dlp = new_lp - mb_old_lp
-                    ratio = torch.exp(dlp.clamp(-20.0, 20.0))
-                    pg1 = -mb_adv * ratio
-                    pg2 = -mb_adv * torch.clamp(
-                        ratio, 1.0 - self.config.clip_coef, 1.0 + self.config.clip_coef
+                    pg_type, kl_type_t, clip_t = _masked_clipped_pg(
+                        lp_t, mb_old_lpt, mb_adv, policy_mask, self.config.clip_coef
                     )
-                    pg_loss = (torch.maximum(pg1, pg2) * policy_mask).sum() / policy_denom
+                    pg_slot, _, _ = _masked_clipped_pg(
+                        lp_s, mb_old_lps, mb_adv, slot_act_mask, self.config.clip_coef
+                    )
+                    pg_tile, kl_tile_t, _ = _masked_clipped_pg(
+                        lp_tl, mb_old_lptl, mb_adv, tile_act_mask, self.config.clip_coef
+                    )
+                    pg_loss = (
+                        self.config.pg_type_weight * pg_type
+                        + self.config.pg_slot_weight * pg_slot
+                        + self.config.pg_tile_weight * pg_tile
+                    )
 
                     if self.config.value_clip_coef > 0.0:
                         v_clipped = mb_old_vf + torch.clamp(
@@ -970,25 +1050,32 @@ class RecurrentPPOLearner:
                     self.grad_scaler.update()
 
                     with torch.no_grad():
-                        lp_type, _, _ = self.model.action_head._log_probs(dist)
+                        lp_type_all, _, _ = self.model.action_head._log_probs(dist)
                         p_play_t = (
-                            lp_type[:, ACTION_PLAY_CARD].exp() * play_legal_mask
+                            lp_type_all[:, ACTION_PLAY_CARD].exp() * play_legal_mask
                         ).sum() / play_legal_denom
-                        kl_t = (((ratio - 1.0) - dlp) * policy_mask).sum() / policy_denom
-                        clip_t = (
-                            ((ratio - 1.0).abs() > self.config.clip_coef).float() * policy_mask
-                        ).sum() / policy_denom
 
+                    kl_val = float(kl_type_t.item())
+                    epoch_kls.append(kl_val)
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     vo_losses.append(float(v_obs_loss.item()))
                     entropies.append(float(ent_loss.item()))
-                    kls.append(float(kl_t.item()))
+                    kls.append(kl_val)
+                    if float(tile_act_mask.sum().item()) >= 1.0:
+                        kl_tiles.append(float(kl_tile_t.item()))
                     clip_fracs.append(float(clip_t.item()))
                     p_plays.append(float(p_play_t.item()))
                     h_types.append(float(h_type_m.item()))
                     h_slots.append(float(h_slot_m.item()))
                     h_tiles.append(float(h_tile_m.item()))
+
+                if (
+                    self.config.target_kl > 0.0
+                    and epoch_kls
+                    and float(np.mean(epoch_kls)) > self.config.target_kl
+                ):
+                    break
 
             del gpu_seq
             elapsed = time.time() - t_start
@@ -1022,6 +1109,7 @@ class RecurrentPPOLearner:
                 "h_slot": round(float(np.mean(h_slots)), 4),
                 "h_tile": round(float(np.mean(h_tiles)), 4),
                 "approx_kl": round(float(np.mean(kls)), 5),
+                "kl_tile": round(float(np.mean(kl_tiles)) if kl_tiles else 0.0, 5),
                 "clip_frac": round(float(np.mean(clip_fracs)), 4),
                 "p_play": round(float(np.mean(p_plays)), 4),
                 "chain_plays": float(chain_plays),
@@ -1051,7 +1139,8 @@ class RecurrentPPOLearner:
                 f"({steps_per_sec:5.0f}/s) ep={ep_total:3d} wr={win_rate:.2f} wr100={wr100:.2f} "
                 f"pg={row['policy_loss']:+.4f} vf={row['value_loss']:.4f} "
                 f"ev={row['explained_variance']:+.2f} "
-                f"kl={row['approx_kl']:.4f} clip={row['clip_frac']:.2f} pP={row['p_play']:.2f} "
+                f"kl=({row['approx_kl']:.4f},{row['kl_tile']:.4f}) clip={row['clip_frac']:.2f} "
+                f"pP={row['p_play']:.2f} "
                 f"H=({row['h_type']:.2f},{row['h_slot']:.2f},{row['h_tile']:.2f}) "
                 f"ch={chain_plays}/{chain_opps} t={elapsed:.1f}s",
                 flush=True,

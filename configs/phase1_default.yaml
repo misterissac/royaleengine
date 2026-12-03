@@ -55,12 +55,16 @@ ppo:
   value_clip_coef: 0.0
   vf_coef: 0.5
   v_obs_coef: 0.25
-  entropy_coef_start: 0.015
-  entropy_coef_end: 0.003
-  ent_slot_weight: 0.5
-  ent_tile_weight: 0.15
+  entropy_coef_start: 0.01
+  entropy_coef_end: 0.002
+  ent_slot_weight: 0.15
+  ent_tile_weight: 0.015
+  pg_type_weight: 0.5
+  pg_slot_weight: 1.0
+  pg_tile_weight: 1.5
+  target_kl: 0.02
   weight_decay: 0.0
-  max_grad_norm: 0.5
+  max_grad_norm: 1.0
   update_epochs: 3
   num_minibatches: 4
   use_amp: true

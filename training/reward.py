@@ -115,11 +115,15 @@ class RewardShaper:
         self.set_alpha(alpha)
         return self.alpha_stage
 
-    def _enemy_king_awake_flags(self, obs: np.ndarray) -> np.ndarray:
+    def _enemy_king_awake_flags(
+        self, obs: np.ndarray, active_mask: np.ndarray | None = None
+    ) -> np.ndarray:
         """Return `(N, 2)` bool indicating whether enemy King is awake (False at tick==0)."""
         out = np.zeros((self.num_envs, 2), dtype=bool)
         for i in range(self.num_envs):
             for seat in (0, 1):
+                if active_mask is not None and not bool(active_mask[i, seat]):
+                    continue
                 tick = int(obs[i, seat, self._tick_idx])
                 if tick <= 0:
                     continue
@@ -129,13 +133,18 @@ class RewardShaper:
                 rows = obs[
                     i, seat, self._ent_start : self._ent_start + n_ent * self._ent_ints
                 ].reshape(n_ent, self._ent_ints)
-                mask = (
-                    (rows[:, self._e_kind] == self._kind_tower)
-                    & (rows[:, self._e_side] == 1)
-                    & ((rows[:, self._e_flags] & self._flag_king) != 0)
-                )
-                if np.any(mask):
-                    out[i, seat] = bool(rows[mask, self._e_flags][0] & self._flag_awake)
+                # Towers are emitted at the head of entity rows; scan head first, fallback to rest
+                head_n = min(n_ent, 8)
+                chunks = (rows[:head_n], rows[head_n:]) if n_ent > head_n else (rows,)
+                for chunk in chunks:
+                    mask = (
+                        (chunk[:, self._e_kind] == self._kind_tower)
+                        & (chunk[:, self._e_side] == 1)
+                        & ((chunk[:, self._e_flags] & self._flag_king) != 0)
+                    )
+                    if np.any(mask):
+                        out[i, seat] = bool(chunk[mask, self._e_flags][0] & self._flag_awake)
+                        break
         return out
 
     def reset(self, obs: np.ndarray) -> None:
@@ -157,7 +166,6 @@ class RewardShaper:
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Compute shaped rewards `(N, 2)` float32 and diagnostic components."""
         cur_phi = tower_hp_potential(self.schema, next_obs)
-        cur_en_king_awake = self._enemy_king_awake_flags(next_obs)
 
         invalid = (
             np.asarray(reset_flags, dtype=bool)
@@ -176,6 +184,14 @@ class RewardShaper:
         )
         king_damaged = (
             next_obs[:, :, self._en_king_hp_idx] < next_obs[:, :, self._en_king_max_idx]
+        )
+        active_mask = (
+            valid_2 & (ticks > 0) & (~self._king_penalized) & both_princess_up & (~king_damaged)
+        )
+        cur_en_king_awake = (
+            self._enemy_king_awake_flags(next_obs, active_mask)
+            if np.any(active_mask)
+            else np.zeros((self.num_envs, 2), dtype=bool)
         )
         king_awoken = (~self._prev_en_king_awake) & cur_en_king_awake
         premature_king = (
