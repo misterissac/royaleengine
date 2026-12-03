@@ -324,6 +324,8 @@ class RecurrentPPOLearner:
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(), lr=config.lr, eps=1e-5, weight_decay=1e-4
         )
+        self.use_amp = bool(config.use_amp and self.device.type == "cuda")
+        self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
         self.reward_shaper = RewardShaper(self.env.schema, self.env.num_envs, config.reward)
 
         self.self_play = config.opponent == "self"
@@ -666,50 +668,55 @@ class RecurrentPPOLearner:
                     )
 
                     valid_denom = mb_valid.sum().clamp(min=1.0)
-                    use_amp = self.config.use_amp and self.device.type == "cuda"
-                    with torch.autocast(device_type=self.device.type, enabled=use_amp):
+                    with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
                         dist, v_obs, v_full, _ = self.model.forward_sequence(
                             mb_batch, mb_hx0, mb_dones_gru, include_critic_full=True
                         )
-                        new_lp, ent = self.model.action_head.evaluate_actions(dist, mb_actions)
 
-                        ratio = torch.exp((new_lp - mb_old_lp).clamp(-20.0, 20.0))
-                        pg1 = -mb_adv * ratio
-                        pg2 = -mb_adv * torch.clamp(
-                            ratio, 1.0 - self.config.clip_coef, 1.0 + self.config.clip_coef
-                        )
-                        pg_loss = (torch.maximum(pg1, pg2) * mb_valid).sum() / valid_denom
+                    # Compute log-probs, entropy, and PPO losses strictly in FP32
+                    new_lp, ent = self.model.action_head.evaluate_actions(dist, mb_actions)
+                    v_full_f = v_full.float()
+                    v_obs_f = v_obs.float()
 
-                        # Clipped value loss for V_full
-                        v_clipped = mb_old_vf + torch.clamp(
-                            v_full - mb_old_vf,
-                            -self.config.value_clip_coef,
-                            self.config.value_clip_coef,
-                        )
-                        vf_loss1 = (v_full - mb_ret).pow(2)
-                        vf_loss2 = (v_clipped - mb_ret).pow(2)
-                        vf_loss = (
-                            0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
-                        )
+                    ratio = torch.exp((new_lp - mb_old_lp).clamp(-20.0, 20.0))
+                    pg1 = -mb_adv * ratio
+                    pg2 = -mb_adv * torch.clamp(
+                        ratio, 1.0 - self.config.clip_coef, 1.0 + self.config.clip_coef
+                    )
+                    pg_loss = (torch.maximum(pg1, pg2) * mb_valid).sum() / valid_denom
 
-                        # Observable value head regression against bounded returns [-1, 1]
-                        ret_obs_target = mb_ret.clamp(-1.0, 1.0)
-                        v_obs_loss = (
-                            0.5 * ((v_obs - ret_obs_target).pow(2) * mb_valid).sum() / valid_denom
-                        )
+                    # Clipped value loss for V_full
+                    v_clipped = mb_old_vf + torch.clamp(
+                        v_full_f - mb_old_vf,
+                        -self.config.value_clip_coef,
+                        self.config.value_clip_coef,
+                    )
+                    vf_loss1 = (v_full_f - mb_ret).pow(2)
+                    vf_loss2 = (v_clipped - mb_ret).pow(2)
+                    vf_loss = (
+                        0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
+                    )
 
-                        ent_loss = (ent * mb_valid).sum() / valid_denom
-                        loss = (
-                            pg_loss
-                            + self.config.vf_coef * vf_loss
-                            + self.config.v_obs_coef * v_obs_loss
-                            - ent_coef * ent_loss
-                        )
+                    # Observable value head regression against bounded returns [-1, 1]
+                    ret_obs_target = mb_ret.clamp(-1.0, 1.0)
+                    v_obs_loss = (
+                        0.5 * ((v_obs_f - ret_obs_target).pow(2) * mb_valid).sum() / valid_denom
+                    )
+
+                    ent_loss = (ent * mb_valid).sum() / valid_denom
+                    loss = (
+                        pg_loss
+                        + self.config.vf_coef * vf_loss
+                        + self.config.v_obs_coef * v_obs_loss
+                        - ent_coef * ent_loss
+                    )
 
                     self.optimizer.zero_grad()
-                    loss.backward()
+                    self.grad_scaler.scale(loss).backward()
+                    self.grad_scaler.unscale_(self.optimizer)
                     nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-                    self.optimizer.step()
+                    self.grad_scaler.step(self.optimizer)
+                    self.grad_scaler.update()
 
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))

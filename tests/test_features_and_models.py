@@ -152,3 +152,24 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         for p in model.parameters():
             if p.grad is not None:
                 assert torch.isfinite(p.grad).all()
+
+        # Verify FP16 (AMP) logits do not overflow masked_fill(-1e9)
+        from models.action_heads import ActionDist
+
+        half_dist = ActionDist(
+            type_logits=dist_a.type_logits.detach().half().requires_grad_(True),
+            slot_logits=dist_a.slot_logits.detach().half().requires_grad_(True),
+            tile_logits=dist_a.tile_logits.detach().half().requires_grad_(True),
+            type_mask=dist_a.type_mask,
+            slot_mask=dist_a.slot_mask,
+            tile_mask=dist_a.tile_mask,
+        )
+        h_act, h_lp, h_ent = model.action_head.sample(half_dist)
+        h_ev_lp, h_ev_ent = model.action_head.evaluate_actions(half_dist, h_act)
+        h_flat = model.action_head.flat_log_probs(half_dist)
+        assert h_lp.dtype == torch.float32 and torch.isfinite(h_lp).all()
+        assert h_ev_lp.dtype == torch.float32 and torch.isfinite(h_ev_lp).all()
+        assert h_ev_ent.dtype == torch.float32 and torch.isfinite(h_ev_ent).all()
+        assert h_flat.dtype == torch.float32 and torch.isfinite(h_flat).all()
+        (-h_ev_lp.mean() - 0.01 * h_ev_ent.mean()).backward()
+        assert torch.isfinite(half_dist.type_logits.grad).all()

@@ -28,22 +28,24 @@ def _masked_log_softmax(
     mask: torch.Tensor,
     dim: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute numerically safe log-softmax over `mask`, avoiding NaNs on all-False slices."""
+    """Compute numerically safe FP32 log-softmax over `mask`, avoiding FP16 overflow & NaNs."""
+    logits_f = logits.float()
     m = mask.bool()
     has_any = m.any(dim=dim, keepdim=True)
     safe_mask = torch.where(has_any, m, torch.ones_like(m))
-    masked_logits = logits.masked_fill(~safe_mask, -1e9)
+    masked_logits = logits_f.masked_fill(~safe_mask, -1e9)
     log_probs = nn_f.log_softmax(masked_logits, dim=dim)
     log_probs = torch.where(m, log_probs, torch.full_like(log_probs, -1e9))
     return log_probs, has_any.squeeze(dim)
 
 
 def _masked_entropy(log_probs: torch.Tensor, mask: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Compute Shannon entropy over masked distribution with zero NaN risk."""
+    """Compute Shannon entropy in FP32 over masked distribution with zero NaN risk."""
+    lp = log_probs.float()
     m = mask.bool()
     has_any = m.any(dim=dim)
-    safe_lp = torch.where(m, log_probs, torch.zeros_like(log_probs))
-    probs = torch.where(m, log_probs.exp(), torch.zeros_like(log_probs))
+    safe_lp = torch.where(m, lp, torch.zeros_like(lp))
+    probs = torch.where(m, lp.exp(), torch.zeros_like(lp))
     ent = -(probs * safe_lp).sum(dim=dim)
     return torch.where(has_any, ent, torch.zeros_like(ent))
 
