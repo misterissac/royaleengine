@@ -118,14 +118,14 @@ class RewardShaper:
     def _enemy_king_awake_flags(
         self, obs: np.ndarray, active_mask: np.ndarray | None = None
     ) -> np.ndarray:
-        """Return `(N, 2)` bool indicating whether enemy King is awake (False at tick==0)."""
+        """Return `(N, 2)` bool indicating whether enemy King is awake (False at tick < 2)."""
         out = np.zeros((self.num_envs, 2), dtype=bool)
         for i in range(self.num_envs):
             for seat in (0, 1):
                 if active_mask is not None and not bool(active_mask[i, seat]):
                     continue
                 tick = int(obs[i, seat, self._tick_idx])
-                if tick <= 0:
+                if tick < 2:
                     continue
                 n_ent = min(int(obs[i, seat, self._ent_count_idx]), self._max_ent)
                 if n_ent <= 0:
@@ -186,7 +186,7 @@ class RewardShaper:
             next_obs[:, :, self._en_king_hp_idx] < next_obs[:, :, self._en_king_max_idx]
         )
         active_mask = (
-            valid_2 & (ticks > 0) & (~self._king_penalized) & both_princess_up & (~king_damaged)
+            valid_2 & (ticks >= 2) & (~self._king_penalized) & both_princess_up & (~king_damaged)
         )
         cur_en_king_awake = (
             self._enemy_king_awake_flags(next_obs, active_mask)
@@ -196,7 +196,7 @@ class RewardShaper:
         king_awoken = (~self._prev_en_king_awake) & cur_en_king_awake
         premature_king = (
             valid_2
-            & (ticks > 0)
+            & (ticks >= 2)
             & (~self._king_penalized)
             & both_princess_up
             & (king_damaged | king_awoken)

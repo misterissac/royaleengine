@@ -169,11 +169,16 @@ class FactorizedActionSpace:
 
         slot_mask = tile_mask.any(axis=-1)
         type_mask = np.zeros((*prefix, NUM_ACTION_TYPES), dtype=bool)
-        type_mask[..., ACTION_WAIT] = masks[..., 0] | True
         type_mask[..., ACTION_PLAY_CARD] = slot_mask.any(axis=-1)
         type_mask[..., ACTION_ABILITY_0] = masks[..., self.first_ability]
         if self.ability_slots >= 2:
             type_mask[..., ACTION_ABILITY_1] = masks[..., self.first_ability + 1]
+        has_non_wait = (
+            type_mask[..., ACTION_PLAY_CARD]
+            | type_mask[..., ACTION_ABILITY_0]
+            | type_mask[..., ACTION_ABILITY_1]
+        )
+        type_mask[..., ACTION_WAIT] = masks[..., 0] | (~has_non_wait)
         return FactorizedMasks(type_mask=type_mask, slot_mask=slot_mask, tile_mask=tile_mask)
 
     def format_action(self, action_id: int) -> str:

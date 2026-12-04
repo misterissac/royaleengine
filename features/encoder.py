@@ -463,9 +463,10 @@ class ObsEncoder:
             row_vocab = rows[:, e["row"]]
 
             # Tower IDs (to detect targeting_tower flag) and King awake state
+            # crforge initializes King FLAG_AWAKE at tick 0 and tick 1; suppress until tick >= 2
             is_tower = kinds == self._kind_tower
             tower_id_set = set(e_ids[is_tower].tolist())
-            if ticks[b] > 0:
+            if ticks[b] >= 2:
                 king_rows = is_tower & ((flags & self._flag_king) != 0)
                 own_king = king_rows & (sides == 0)
                 enemy_king = king_rows & (sides == 1)

@@ -380,7 +380,7 @@ def run_gauntlet(
     own_deck: DeckSpec = HOG_26_EQ,
     opp_decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
     seed: int = 10_000,
-    max_ticks: int = 6000,
+    max_ticks: int | None = None,
     decision_ticks: int = 5,
     fast_chain_ticks: int = 1,
     max_fast_chain: int = 3,
@@ -400,13 +400,14 @@ def run_gauntlet(
     vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
     sub_steps = max(1, int(decision_ticks) // vb_ticks)
     max_ch = min(max(1, int(max_fast_chain)), sub_steps)
+    ladder_max_ticks = 0 if (max_ticks is None or int(max_ticks) <= 0) else int(max_ticks)
 
     with VectorBattle(
         1,
         1,
         install=inst,
         tables=tbl,
-        config=LadderConfig(decision_ticks=vb_ticks, max_ticks=max_ticks),
+        config=LadderConfig(decision_ticks=vb_ticks, max_ticks=ladder_max_ticks),
         jvm_args=default_jvm_args(),
     ) as vb:
         vb.set_autoreset(False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -14,16 +15,77 @@ def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None 
     subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, check=True)
 
 
-def _setup_secrets() -> tuple[str, str, str]:
-    from kaggle_secrets import UserSecretsClient
+_SECRETS_DATASET_CANDIDATES = (
+    Path("/kaggle/input/royaleengine-secrets"),
+    Path("/kaggle/input/datasets/izyghk/royaleengine-secrets"),
+)
+_REQUIRED_SECRET_KEYS = ("HF_TOKEN", "HF_REPO_ID")
 
-    secrets = UserSecretsClient()
-    hf_token = secrets.get_secret("HF_TOKEN")
-    hf_repo_id = secrets.get_secret("HF_REPO_ID")
-    gh_pat = secrets.get_secret("GH_PAT")
+
+def _load_secrets_from_dataset(
+    candidates: tuple[Path, ...] | list[Path] | None = None,
+) -> dict[str, str]:
+    search_paths = _SECRETS_DATASET_CANDIDATES if candidates is None else candidates
+    dataset_dir = next((p for p in search_paths if p.exists()), None)
+    if dataset_dir is None:
+        searched = ", ".join(str(p) for p in search_paths)
+        raise RuntimeError(
+            "Unable to load Kaggle secrets via UserSecretsClient and secrets dataset was not "
+            f"found under {searched}. Upload private dataset 'izyghk/royaleengine-secrets' first."
+        )
+
+    json_path = dataset_dir / "secrets.json"
+    if json_path.is_file():
+        loaded = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Expected JSON object in {json_path}")
+        values = {str(k): str(v).strip() for k, v in loaded.items() if v is not None}
+    else:
+        env_path = dataset_dir / ".env"
+        if not env_path.is_file():
+            raise RuntimeError(
+                f"Neither 'secrets.json' nor '.env' found inside mounted dataset {dataset_dir}."
+            )
+        values = {}
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            values[key] = val
+
+    missing = [k for k in _REQUIRED_SECRET_KEYS if not values.get(k)]
+    if missing:
+        raise RuntimeError(
+            f"Missing required secret key(s) in {dataset_dir}: {', '.join(missing)}"
+        )
+    return values
+
+
+def _setup_secrets() -> tuple[str, str]:
+    values: dict[str, str] | None = None
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        secrets = UserSecretsClient()
+        candidate = {k: secrets.get_secret(k) for k in _REQUIRED_SECRET_KEYS}
+        if all(candidate.values()):
+            values = {k: str(v).strip() for k, v in candidate.items()}
+    except Exception:
+        values = None
+
+    if values is None:
+        values = _load_secrets_from_dataset()
+
+    hf_token = values["HF_TOKEN"]
+    hf_repo_id = values["HF_REPO_ID"]
     os.environ["HF_TOKEN"] = hf_token
     os.environ["HF_REPO_ID"] = hf_repo_id
-    return hf_token, hf_repo_id, gh_pat
+    return hf_token, hf_repo_id
 
 
 def _locate_prebuilt_crforge() -> Path:
@@ -60,7 +122,7 @@ def _ensure_java_21() -> None:
 
 
 def main() -> int:
-    _, hf_repo_id, gh_pat = _setup_secrets()
+    _, hf_repo_id = _setup_secrets()
 
     prebuilt_root = _locate_prebuilt_crforge()
     os.environ["CRFORGE_INSTALL"] = str(prebuilt_root / "env")
@@ -72,7 +134,7 @@ def main() -> int:
     _ensure_java_21()
 
     workdir = Path("/kaggle/working/royaleengine")
-    repo_url = f"https://misterissac:{gh_pat}@github.com/misterissac/royaleengine.git"
+    repo_url = "https://github.com/misterissac/royaleengine.git"
     if not (workdir / ".git").is_dir():
         _run(["git", "clone", "--depth", "1", repo_url, str(workdir)])
     else:
@@ -99,8 +161,8 @@ def main() -> int:
     import yaml
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v3")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v3")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v4")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v4")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
 

@@ -16,7 +16,7 @@ from features.encoder import (
     PRIV_SCALAR_DIM,
 )
 
-from .action_heads import ActionDist, FactorizedActionHead
+from .action_heads import TYPE_GLOBAL_CTX_DIM, ActionDist, FactorizedActionHead
 from .critic import DualCriticHead
 
 
@@ -324,6 +324,7 @@ class DilatedResNetGRU(nn.Module):
             batch["type_mask"],
             batch["slot_mask"],
             batch["tile_mask"],
+            global_ctx=batch["global_scalars"][:, :TYPE_GLOBAL_CTX_DIM],
         )
         if include_critic_full and "priv_scalars" in batch:
             priv_cards = self._encode_priv_cards(batch)
@@ -409,6 +410,7 @@ class DilatedResNetGRU(nn.Module):
             flat_batch["type_mask"],
             flat_batch["slot_mask"],
             flat_batch["tile_mask"],
+            global_ctx=flat_batch["global_scalars"][:, :TYPE_GLOBAL_CTX_DIM],
         )
         if include_critic_full and "priv_scalars" in flat_batch:
             priv_cards = self._encode_priv_cards(flat_batch)

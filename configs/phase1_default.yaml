@@ -14,9 +14,12 @@ env:
   max_fast_chain: 3
   level: 11
   tower_level: 11
-  max_ticks: 6000
+  max_ticks: null
   inactivity_limit_seconds: 15.0
-  inactivity_mode: "penalty"
+  inactivity_mode: "none"
+  force_opening_play: true
+  opening_trigger_elixir: 9.5
+  opening_cycle_max_cost: 3
   extra_delay_enabled: false
   extra_delay_min_ticks: 3
   extra_delay_max_ticks: 7
@@ -36,10 +39,10 @@ model:
   pool_channels: 32
 
 reward:
-  beta_hp: 0.50
+  beta_hp: 0.20
   lambda_leak: 0.005
   lambda_king: 0.15
-  lambda_stall: 0.02
+  lambda_stall: 0.0
   draw_tiebreak_coef: 0.05
   alpha_stage: 1.0
 
@@ -54,14 +57,14 @@ ppo:
   clip_coef: 0.2
   value_clip_coef: 0.0
   vf_coef: 0.5
-  v_obs_coef: 0.25
-  entropy_coef_start: 0.01
-  entropy_coef_end: 0.002
-  ent_slot_weight: 0.15
-  ent_tile_weight: 0.015
-  pg_type_weight: 0.5
+  v_obs_coef: 0.50
+  entropy_coef_start: 0.015
+  entropy_coef_end: 0.005
+  ent_slot_weight: 0.40
+  ent_tile_weight: 0.03
+  pg_type_weight: 0.75
   pg_slot_weight: 1.0
-  pg_tile_weight: 1.5
+  pg_tile_weight: 1.0
   target_kl: 0.02
   weight_decay: 0.0
   max_grad_norm: 1.0

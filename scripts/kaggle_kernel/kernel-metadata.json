@@ -9,7 +9,8 @@
   "enable_tpu": false,
   "enable_internet": true,
   "dataset_sources": [
-    "izyghk/crforge-prebuilt-17456"
+    "izyghk/crforge-prebuilt-17456",
+    "izyghk/royaleengine-secrets"
   ],
   "competition_sources": [],
   "kernel_sources": [],

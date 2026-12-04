@@ -10,7 +10,16 @@ import numpy as np
 from crforge_env import LadderConfig, SideSetup, VectorBattle
 from crforge_env.schema import Schema
 
-from .action_space import ACTION_WAIT, FactorizedActionSpace
+from features.card_stats import CardStatsTable
+
+from .action_space import (
+    ACTION_WAIT,
+    ARENA_COLS,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_TILES,
+    FactorizedActionSpace,
+)
 from .crforge_snapshot import default_arena
 from .deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
 from .delay_wrapper import DelayWrapperConfig, ExtraDelayBuffer
@@ -28,11 +37,14 @@ class EnvConfig:
     max_fast_chain: int = 3
     level: int = 11
     tower_level: int = 11
-    max_ticks: int = 6000
+    max_ticks: int | None = None
     arena: str | None = None
     fields: bool = False
     inactivity_limit_seconds: float = 15.0
     inactivity_mode: str = "penalty"  # "none" | "penalty" | "force_action" | "both"
+    force_opening_play: bool = False
+    opening_trigger_elixir: float = 9.5
+    opening_cycle_max_cost: int = 3
     delay: DelayWrapperConfig = field(default_factory=DelayWrapperConfig)
     jvm_heap: str = "2g"
     seed: int = 42
@@ -80,6 +92,11 @@ class CrforgeVecEnv:
         )
         self.fast_chain_enabled = self.vb_decision_ticks < int(self.config.decision_ticks)
 
+        ladder_max_ticks = (
+            0
+            if (self.config.max_ticks is None or int(self.config.max_ticks) <= 0)
+            else int(self.config.max_ticks)
+        )
         self.vb = VectorBattle(
             self.config.num_envs,
             self.config.threads,
@@ -89,7 +106,7 @@ class CrforgeVecEnv:
                 decision_ticks=self.vb_decision_ticks,
                 level=self.config.level,
                 tower_level=self.config.tower_level,
-                max_ticks=self.config.max_ticks,
+                max_ticks=ladder_max_ticks,
                 arena=arena,
             ),
             fields=self.config.fields,
@@ -113,10 +130,26 @@ class CrforgeVecEnv:
         )
 
         self._elixir_scale = float(self.schema.scales.get("elixir_scale", 10_000))
+        self._tile_units = float(self.schema.scales.get("tile_units", 1000))
+        self._tick_idx = self.schema.header["tick"][0]
         self._elixir_idx = self.schema.header["elixir"][0]
         self._pending_count_idx = self.schema.header["pending_count"][0]
         self._full_bar_ms_idx = self.schema.header["full_bar_ms"][0]
         self._play_open_idx = self.schema.header["play_open_in_ticks"][0]
+        self._hand_card_idx = self.schema.header["hand_card"][0]
+        self._hand_cost_idx = self.schema.header["hand_cost"][0]
+        self._hand_pending_idx = self.schema.header["hand_pending"][0]
+        self._tower_hp_pairs = tuple(
+            (self.schema.header[hp_k][0], self.schema.header[max_k][0])
+            for hp_k, max_k in (
+                ("own_left_hp", "own_left_max_hp"),
+                ("own_right_hp", "own_right_max_hp"),
+                ("own_king_hp", "own_king_max_hp"),
+                ("enemy_left_hp", "enemy_left_max_hp"),
+                ("enemy_right_hp", "enemy_right_max_hp"),
+                ("enemy_king_hp", "enemy_king_max_hp"),
+            )
+        )
         self._winner_idx = self.schema.info["winner"]
         self._fault_idx = self.schema.info["fault"]
         self._reset_idx = self.schema.info["reset"]
@@ -128,6 +161,15 @@ class CrforgeVecEnv:
         self._prev_full_bar_ms = np.full((self.num_envs, 2), 28_000.0, dtype=np.float32)
         self._prev_play_open = np.zeros((self.num_envs, 2), dtype=np.int32)
         self._closed = False
+
+        self._episode_counter = np.zeros(self.num_envs, dtype=np.int64)
+        self._opening_starter = np.zeros(self.num_envs, dtype=np.int32)
+        self._opening_done = np.ones(self.num_envs, dtype=bool)
+        self._using_effective_masks = False
+        self._effective_masks = np.zeros(
+            (self.num_envs, 2, self.action_space.total_actions), dtype=np.uint8
+        )
+        self._build_opening_metadata()
 
         decisions_per_sec = 20.0 / float(max(1, self.vb_decision_ticks))
         self._stall_threshold = max(
@@ -148,11 +190,200 @@ class CrforgeVecEnv:
 
     @property
     def masks(self) -> np.ndarray:
-        return self.vb.masks
+        return self._effective_masks if self._using_effective_masks else self.vb.masks
 
     @property
     def resetting(self) -> np.ndarray:
         return self._resetting
+
+    @property
+    def opening_starter(self) -> np.ndarray:
+        return self._opening_starter
+
+    @property
+    def opening_done(self) -> np.ndarray:
+        return self._opening_done
+
+    def _build_opening_metadata(self) -> None:
+        """Precompute card classifications and tower-aimed spell masks for forced openings."""
+        vocab = self.vb.vocabulary
+        n_vocab = len(vocab)
+        card_types = self.vb.card_types()
+        unit_facts = self.vb.unit_facts()
+        spell_facts = self.vb.spell_facts()
+        card_stats = CardStatsTable(self.tables_dir)
+
+        self._opening_threat_vocab = np.zeros(n_vocab, dtype=bool)
+        self._opening_blocked_vocab = np.zeros(n_vocab, dtype=bool)
+        self._opening_spell_tile_masks: dict[int, tuple[np.ndarray, bool]] = {}
+
+        grid_r, grid_c = np.divmod(np.arange(NUM_TILES, dtype=np.float32), ARENA_COLS)
+        dist_l = np.hypot(grid_r - 25.5, grid_c - 3.5)
+        dist_r = np.hypot(grid_r - 25.5, grid_c - 14.5)
+        dist_k = np.hypot(grid_r - 29.0, grid_c - 9.0)
+        roll_mask = ((grid_r >= 13.0) & (grid_r <= 15.0)) & (
+            ((grid_c >= 1.0) & (grid_c <= 6.0)) | ((grid_c >= 11.0) & (grid_c <= 16.0))
+        )
+        enemy_spell_mask = ((dist_l <= 3.5) | (dist_r <= 3.5)) & (dist_k > 3.0)
+
+        for cid, name in enumerate(vocab):
+            ct = card_types.get(cid, "")
+            u = unit_facts.get(cid)
+            sp = spell_facts.get(cid)
+            if ct == "spell":
+                if name in ("Clone", "Mirror"):
+                    self._opening_blocked_vocab[cid] = True
+                    continue
+                self._opening_threat_vocab[cid] = True
+                if sp is not None and sp.roll > 0:
+                    self._opening_spell_tile_masks[cid] = (roll_mask, True)
+                elif sp is not None:
+                    r_tiles = max(1.5, float(sp.radius) / self._tile_units)
+                    hits_princess = (dist_l <= r_tiles) | (dist_r <= r_tiles)
+                    safe_king = dist_k > (r_tiles + 1.5)
+                    t_mask = hits_princess & safe_king
+                    if not np.any(t_mask):
+                        t_mask = hits_princess
+                    if np.any(t_mask):
+                        self._opening_spell_tile_masks[cid] = (t_mask, False)
+                else:
+                    self._opening_spell_tile_masks[cid] = (enemy_spell_mask, False)
+            elif ct == "building":
+                is_off = u is not None and (not u.building or u.range >= 10_500)
+                self._opening_threat_vocab[cid] = is_off
+                self._opening_blocked_vocab[cid] = not is_off
+            elif ct == "troop":
+                spawn_count = int(round(float(card_stats.stats_for_name(name)[22]) * 10.0))
+                is_threat = (
+                    u is None
+                    or u.hitpoints >= 220
+                    or u.range >= 4000
+                    or (u.hitpoints >= 200 and spawn_count >= 2)
+                )
+                self._opening_threat_vocab[cid] = is_threat
+
+    def _init_opening_envs(self, env_mask: np.ndarray | None = None) -> None:
+        indices = range(self.num_envs) if env_mask is None else np.flatnonzero(env_mask)
+        for i in indices:
+            self._opening_starter[i] = int(((i // 2) + int(self._episode_counter[i])) % 2)
+            self._episode_counter[i] += 1
+            self._opening_done[i] = not self.config.force_opening_play
+
+    def _refresh_effective_masks(self) -> None:
+        if not self.config.force_opening_play or not bool(
+            np.any((~self._opening_done) & (~self._resetting))
+        ):
+            self._using_effective_masks = False
+            return
+
+        self._effective_masks[:] = self.vb.masks
+        self._using_effective_masks = True
+        obs = self.vb.observations
+        n_vocab = len(self._opening_threat_vocab)
+        enemy_half_start = 17 * ARENA_COLS
+
+        for i in range(self.num_envs):
+            if self._opening_done[i] or self._resetting[i]:
+                continue
+            obs_i = obs[i]
+            tick_i = int(obs_i[0, self._tick_idx])
+            tower_damaged = any(
+                int(obs_i[0, hp_idx]) < int(obs_i[0, max_idx])
+                for hp_idx, max_idx in self._tower_hp_pairs
+            )
+            if tick_i >= 1200 or tower_damaged:
+                self._opening_done[i] = True
+                continue
+
+            s = int(self._opening_starter[i])
+            ns = 1 - s
+            elix_ns = float(obs_i[ns, self._elixir_idx]) / self._elixir_scale
+            if elix_ns < 9.8:
+                self._effective_masks[i, ns, 1:] = 0
+                self._effective_masks[i, ns, 0] = 1
+
+            if int(obs_i[s, self._play_open_idx]) > 0:
+                continue
+
+            elix_s = float(obs_i[s, self._elixir_idx]) / self._elixir_scale
+            can_force = (
+                elix_s >= float(self.config.opening_trigger_elixir)
+                and int(obs_i[s, self._pending_count_idx]) == 0
+                and int(obs_i[s, self._play_open_idx]) == 0
+            )
+
+            cids = [int(obs_i[s, self._hand_card_idx + sl]) for sl in range(HAND_SLOTS)]
+            costs = [int(obs_i[s, self._hand_cost_idx + sl]) for sl in range(HAND_SLOTS)]
+            pends = [int(obs_i[s, self._hand_pending_idx + sl]) for sl in range(HAND_SLOTS)]
+
+            is_threat = [
+                (0 <= cids[sl] < n_vocab) and bool(self._opening_threat_vocab[cids[sl]])
+                for sl in range(HAND_SLOTS)
+            ]
+            is_blocked = [
+                (0 <= cids[sl] < n_vocab) and bool(self._opening_blocked_vocab[cids[sl]])
+                for sl in range(HAND_SLOTS)
+            ]
+
+            slot_tiles: list[np.ndarray] = []
+            for sl in range(HAND_SLOTS):
+                raw_sl = self.vb.masks[i, s, 1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES].astype(
+                    bool
+                )
+                if is_threat[sl] and np.any(raw_sl) and cids[sl] in self._opening_spell_tile_masks:
+                    sp_mask, is_roll = self._opening_spell_tile_masks[cids[sl]]
+                    if is_roll or bool(np.any(raw_sl[enemy_half_start:])):
+                        restricted = raw_sl & sp_mask
+                        if np.any(restricted):
+                            raw_sl = restricted
+                slot_tiles.append(raw_sl)
+
+            legal_raw = [np.any(slot_tiles[sl]) and pends[sl] == 0 for sl in range(HAND_SLOTS)]
+            legal_threats = [sl for sl in range(HAND_SLOTS) if is_threat[sl] and legal_raw[sl]]
+            any_threat_hand = any(is_threat)
+
+            eff_s = np.zeros(self.action_space.total_actions, dtype=np.uint8)
+            if can_force:
+                chosen: list[int] = legal_threats
+                if not chosen:
+                    non_blocked_legal = [
+                        sl for sl in range(HAND_SLOTS) if legal_raw[sl] and not is_blocked[sl]
+                    ]
+                    pool = non_blocked_legal or [sl for sl in range(HAND_SLOTS) if legal_raw[sl]]
+                    if pool:
+                        min_cost = min(costs[sl] for sl in pool)
+                        chosen = [sl for sl in pool if costs[sl] == min_cost]
+                if chosen:
+                    for sl in chosen:
+                        eff_s[1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES] = slot_tiles[sl]
+                    eff_s[0] = 0
+                else:
+                    eff_s[0] = 1
+            else:
+                eff_s[0] = 1
+                cycle_cap = min(2, int(self.config.opening_cycle_max_cost))
+                if not any_threat_hand:
+                    cycle_cap = int(self.config.opening_cycle_max_cost)
+                for sl in range(HAND_SLOTS):
+                    if not legal_raw[sl] or is_blocked[sl]:
+                        continue
+                    if is_threat[sl] or costs[sl] <= cycle_cap:
+                        eff_s[1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES] = slot_tiles[sl]
+                if not any_threat_hand and not np.any(eff_s[1:]):
+                    non_blocked_legal = [
+                        sl for sl in range(HAND_SLOTS) if legal_raw[sl] and not is_blocked[sl]
+                    ]
+                    if non_blocked_legal:
+                        min_cost = min(costs[sl] for sl in non_blocked_legal)
+                        for sl in non_blocked_legal:
+                            if costs[sl] == min_cost:
+                                eff_s[1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES] = slot_tiles[
+                                    sl
+                                ]
+
+            self._effective_masks[i, s] = eff_s
+
+        self._using_effective_masks = bool(np.any((~self._opening_done) & (~self._resetting)))
 
     def _sync_prev_state(self, env_mask: np.ndarray | None = None) -> None:
         obs = self.vb.observations
@@ -190,7 +421,9 @@ class CrforgeVecEnv:
         self._stall_decisions.fill(0)
         self.delay_buffer.reset_all()
         self._sync_prev_state()
-        return self.vb.observations, self.vb.masks
+        self._init_opening_envs(None)
+        self._refresh_effective_masks()
+        return self.vb.observations, self.masks
 
     def reset_from_pool(
         self,
@@ -247,10 +480,35 @@ class CrforgeVecEnv:
         valid_mask = ~self._resetting
         obs_before = self.vb.observations
         masks_before = self.vb.masks
+        eff_masks_before = self.masks
 
-        # 1. Inactivity safeguard check & optional forced action
+        # 1. Forced opening enforcement & optional inactivity safeguard
         inactivity_stall = np.zeros((self.num_envs, 2), dtype=bool)
         forced_action = np.zeros((self.num_envs, 2), dtype=bool)
+
+        if self.config.force_opening_play:
+            force_elix_thr = min(9.90, float(self.config.opening_trigger_elixir) + 0.30)
+            for i in np.flatnonzero(valid_mask & (~self._opening_done)):
+                for seat in (0, 1):
+                    eff = eff_masks_before[i, seat]
+                    act_is = int(raw_actions[i, seat])
+                    elix_s = float(obs_before[i, seat, self._elixir_idx]) / self._elixir_scale
+                    if act_is == ACTION_WAIT:
+                        if eff[ACTION_WAIT] == 0 and elix_s >= force_elix_thr:
+                            legal = np.flatnonzero(eff)
+                            if len(legal) > 0:
+                                raw_actions[i, seat] = int(self.rng.choice(legal))
+                                forced_action[i, seat] = True
+                    elif not (0 <= act_is < len(eff) and eff[act_is] > 0):
+                        if eff[ACTION_WAIT] > 0:
+                            raw_actions[i, seat] = ACTION_WAIT
+                        else:
+                            legal = np.flatnonzero(eff)
+                            raw_actions[i, seat] = (
+                                int(self.rng.choice(legal)) if len(legal) > 0 else ACTION_WAIT
+                            )
+                        forced_action[i, seat] = True
+
         at_max_elixir = (
             (obs_before[:, :, self._elixir_idx] >= 99_500)
             & (obs_before[:, :, self._pending_count_idx] == 0)
@@ -268,7 +526,7 @@ class CrforgeVecEnv:
                 inactivity_stall
             ):
                 for i, seat in zip(*np.nonzero(inactivity_stall), strict=True):
-                    legal_non_wait = np.flatnonzero(masks_before[i, seat, 1:]) + 1
+                    legal_non_wait = np.flatnonzero(eff_masks_before[i, seat, 1:]) + 1
                     if len(legal_non_wait) > 0:
                         raw_actions[i, seat] = int(self.rng.choice(legal_non_wait))
                         forced_action[i, seat] = True
@@ -279,11 +537,22 @@ class CrforgeVecEnv:
         if np.any(~valid_mask):
             env_actions[~valid_mask] = ACTION_WAIT
 
+        # Mark opening completed once starter emits a qualifying threat card
+        if self.config.force_opening_play:
+            n_vocab = len(self._opening_threat_vocab)
+            for i in np.flatnonzero(valid_mask & (~self._opening_done)):
+                s = int(self._opening_starter[i])
+                act_s = int(env_actions[i, s])
+                if 1 <= act_s < FIRST_ABILITY_ACTION:
+                    sl = (act_s - 1) // NUM_TILES
+                    cid = int(obs_before[i, s, self._hand_card_idx + sl])
+                    if 0 <= cid < n_vocab and bool(self._opening_threat_vocab[cid]):
+                        self._opening_done[i] = True
+
         # 3. Step crforge VectorBattle
         self.vb.step(env_actions)
 
         obs_after = self.vb.observations
-        masks_after = self.vb.masks
         dones = self.vb.dones.astype(bool).copy()
         infos = self.vb.infos
         reset_flags = infos[:, self._reset_idx].astype(bool).copy()
@@ -311,16 +580,18 @@ class CrforgeVecEnv:
             0.0,
         ).astype(np.float32)
 
-        # 5. Reset buffers on fresh episodes and update prev telemetry
+        # 5. Reset buffers on fresh episodes and update prev telemetry & opening masks
         if np.any(reset_flags):
             self.delay_buffer.reset_envs(reset_flags)
             self._stall_decisions[reset_flags] = 0
+            self._init_opening_envs(reset_flags)
         self._sync_prev_state()
         self._resetting = dones
+        self._refresh_effective_masks()
 
         return StepResult(
             observations=obs_after,
-            masks=masks_after,
+            masks=self.masks,
             rewards=self.vb.rewards.copy(),
             dones=dones,
             valid_mask=valid_mask,

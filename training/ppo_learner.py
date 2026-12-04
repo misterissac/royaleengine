@@ -71,9 +71,12 @@ class PPOConfig:
     max_fast_chain: int = 3
     level: int = 11
     tower_level: int = 11
-    max_ticks: int = 6000
+    max_ticks: int | None = None
     inactivity_limit_seconds: float = 15.0
     inactivity_mode: str = "penalty"
+    force_opening_play: bool = False
+    opening_trigger_elixir: float = 9.5
+    opening_cycle_max_cost: int = 3
     extra_delay_enabled: bool = False
     extra_delay_min_ticks: int = 3
     extra_delay_max_ticks: int = 7
@@ -101,14 +104,14 @@ class PPOConfig:
     clip_coef: float = 0.2
     value_clip_coef: float = 0.0
     vf_coef: float = 0.5
-    v_obs_coef: float = 0.25
-    entropy_coef_start: float = 0.01
-    entropy_coef_end: float = 0.002
-    ent_slot_weight: float = 0.15
-    ent_tile_weight: float = 0.015
-    pg_type_weight: float = 0.5
+    v_obs_coef: float = 0.50
+    entropy_coef_start: float = 0.015
+    entropy_coef_end: float = 0.005
+    ent_slot_weight: float = 0.40
+    ent_tile_weight: float = 0.03
+    pg_type_weight: float = 0.75
     pg_slot_weight: float = 1.0
-    pg_tile_weight: float = 1.5
+    pg_tile_weight: float = 1.0
     target_kl: float = 0.02
     weight_decay: float = 0.0
     max_grad_norm: float = 1.0
@@ -438,6 +441,9 @@ class RecurrentPPOLearner:
             max_ticks=config.max_ticks,
             inactivity_limit_seconds=config.inactivity_limit_seconds,
             inactivity_mode=config.inactivity_mode,
+            force_opening_play=config.force_opening_play,
+            opening_trigger_elixir=config.opening_trigger_elixir,
+            opening_cycle_max_cost=config.opening_cycle_max_cost,
             delay=DelayWrapperConfig(
                 enabled=config.extra_delay_enabled,
                 min_ticks=config.extra_delay_min_ticks,
@@ -652,6 +658,7 @@ class RecurrentPPOLearner:
             ep_wins = 0
             ep_losses = 0
             ep_draws = 0
+            ep_truncs = 0
             ep_total = 0
             ep_faults = 0
             ep_reward_sum = 0.0
@@ -776,6 +783,9 @@ class RecurrentPPOLearner:
                             recent_wins.append(0.0)
                         elif winner == self.env.schema.winner_draw:
                             ep_draws += 1
+                            recent_wins.append(0.0)
+                        else:
+                            ep_truncs += 1
                             recent_wins.append(0.0)
 
                 # Sub-steps k = 1 .. sub_steps - 1: fast-chain 50 ms card sequencing
@@ -906,6 +916,9 @@ class RecurrentPPOLearner:
                             elif winner == self.env.schema.winner_draw:
                                 ep_draws += 1
                                 recent_wins.append(0.0)
+                            else:
+                                ep_truncs += 1
+                                recent_wins.append(0.0)
 
             # Bootstrap value at end of rollout
             with torch.no_grad():
@@ -942,8 +955,10 @@ class RecurrentPPOLearner:
             vo_losses: list[float] = []
             entropies: list[float] = []
             kls: list[float] = []
+            kl_slots: list[float] = []
             kl_tiles: list[float] = []
             clip_fracs: list[float] = []
+            clip_tiles: list[float] = []
             p_plays: list[float] = []
             h_types: list[float] = []
             h_slots: list[float] = []
@@ -951,7 +966,9 @@ class RecurrentPPOLearner:
 
             for _ in range(self.config.update_epochs):
                 perm = self.rng.permutation(n_seq)
-                epoch_kls: list[float] = []
+                epoch_kl_type: list[float] = []
+                epoch_kl_slot: list[float] = []
+                epoch_kl_tile: list[float] = []
                 for start_idx in range(0, n_seq, mb_size):
                     idx = perm[start_idx : start_idx + mb_size]
                     if len(idx) == 0:
@@ -996,10 +1013,10 @@ class RecurrentPPOLearner:
                     pg_type, kl_type_t, clip_t = _masked_clipped_pg(
                         lp_t, mb_old_lpt, mb_adv, policy_mask, self.config.clip_coef
                     )
-                    pg_slot, _, _ = _masked_clipped_pg(
+                    pg_slot, kl_slot_t, _ = _masked_clipped_pg(
                         lp_s, mb_old_lps, mb_adv, slot_act_mask, self.config.clip_coef
                     )
-                    pg_tile, kl_tile_t, _ = _masked_clipped_pg(
+                    pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
                         lp_tl, mb_old_lptl, mb_adv, tile_act_mask, self.config.clip_coef
                     )
                     pg_loss = (
@@ -1056,25 +1073,33 @@ class RecurrentPPOLearner:
                         ).sum() / play_legal_denom
 
                     kl_val = float(kl_type_t.item())
-                    epoch_kls.append(kl_val)
+                    epoch_kl_type.append(kl_val)
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     vo_losses.append(float(v_obs_loss.item()))
                     entropies.append(float(ent_loss.item()))
                     kls.append(kl_val)
+                    if float(slot_act_mask.sum().item()) >= 1.0:
+                        kl_slot_val = float(kl_slot_t.item())
+                        kl_slots.append(kl_slot_val)
+                        epoch_kl_slot.append(kl_slot_val)
                     if float(tile_act_mask.sum().item()) >= 1.0:
-                        kl_tiles.append(float(kl_tile_t.item()))
+                        kl_tile_val = float(kl_tile_t.item())
+                        kl_tiles.append(kl_tile_val)
+                        epoch_kl_tile.append(kl_tile_val)
+                        clip_tiles.append(float(clip_tile_t.item()))
                     clip_fracs.append(float(clip_t.item()))
                     p_plays.append(float(p_play_t.item()))
                     h_types.append(float(h_type_m.item()))
                     h_slots.append(float(h_slot_m.item()))
                     h_tiles.append(float(h_tile_m.item()))
 
-                if (
-                    self.config.target_kl > 0.0
-                    and epoch_kls
-                    and float(np.mean(epoch_kls)) > self.config.target_kl
-                ):
+                max_epoch_kl = max(
+                    float(np.mean(epoch_kl_type)) if epoch_kl_type else 0.0,
+                    float(np.mean(epoch_kl_slot)) if epoch_kl_slot else 0.0,
+                    float(np.mean(epoch_kl_tile)) if epoch_kl_tile else 0.0,
+                )
+                if self.config.target_kl > 0.0 and max_epoch_kl > self.config.target_kl:
                     break
 
             del gpu_seq
@@ -1082,6 +1107,10 @@ class RecurrentPPOLearner:
             upd_dt = max(1e-6, time.time() - upd_t0)
             steps_per_sec = float(decisions_collected) / upd_dt
             win_rate = float(ep_wins) / float(max(1, ep_total)) if not self.self_play else 0.5
+            decided_total = ep_wins + ep_losses + ep_draws
+            decided_wr = (
+                float(ep_wins) / float(max(1, decided_total)) if not self.self_play else 0.5
+            )
             wr100 = (
                 float(sum(recent_wins)) / float(len(recent_wins))
                 if (recent_wins and not self.self_play)
@@ -1096,7 +1125,9 @@ class RecurrentPPOLearner:
                 "wins": float(ep_wins),
                 "losses": float(ep_losses),
                 "draws": float(ep_draws),
+                "truncated": float(ep_truncs),
                 "win_rate": round(win_rate, 4),
+                "decided_win_rate": round(decided_wr, 4),
                 "win_rate_100": round(wr100, 4),
                 "faults": float(ep_faults),
                 "mean_step_reward": round(ep_reward_sum / float(max(1, decisions_collected)), 5),
@@ -1109,8 +1140,10 @@ class RecurrentPPOLearner:
                 "h_slot": round(float(np.mean(h_slots)), 4),
                 "h_tile": round(float(np.mean(h_tiles)), 4),
                 "approx_kl": round(float(np.mean(kls)), 5),
+                "kl_slot": round(float(np.mean(kl_slots)) if kl_slots else 0.0, 5),
                 "kl_tile": round(float(np.mean(kl_tiles)) if kl_tiles else 0.0, 5),
                 "clip_frac": round(float(np.mean(clip_fracs)), 4),
+                "clip_tile": round(float(np.mean(clip_tiles)) if clip_tiles else 0.0, 4),
                 "p_play": round(float(np.mean(p_plays)), 4),
                 "chain_plays": float(chain_plays),
                 "chain_opps": float(chain_opps),
@@ -1139,7 +1172,8 @@ class RecurrentPPOLearner:
                 f"({steps_per_sec:5.0f}/s) ep={ep_total:3d} wr={win_rate:.2f} wr100={wr100:.2f} "
                 f"pg={row['policy_loss']:+.4f} vf={row['value_loss']:.4f} "
                 f"ev={row['explained_variance']:+.2f} "
-                f"kl=({row['approx_kl']:.4f},{row['kl_tile']:.4f}) clip={row['clip_frac']:.2f} "
+                f"kl=({row['approx_kl']:.4f},{row['kl_slot']:.4f},{row['kl_tile']:.4f}) "
+                f"clip={row['clip_frac']:.2f} "
                 f"pP={row['p_play']:.2f} "
                 f"H=({row['h_type']:.2f},{row['h_slot']:.2f},{row['h_tile']:.2f}) "
                 f"ch={chain_plays}/{chain_opps} t={elapsed:.1f}s",

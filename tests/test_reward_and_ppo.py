@@ -7,6 +7,8 @@ import pytest
 import torch
 from crforge_env import LadderConfig, VectorBattle
 
+from features.card_stats import CardStatsTable
+from features.encoder import ObsEncoder
 from models.dilated_resnet_gru import DilatedResNetGRUConfig
 from sim.deck_pool import HOG_26_EQ
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
@@ -103,6 +105,66 @@ def test_reward_shaper_king_tick0_and_annealing(crforge_paths) -> None:
         assert -1.0 <= float(phi[0]) <= 1.0
 
 
+def test_reward_shaper_and_encoder_tick1_fast_chain_king_guard(crforge_paths) -> None:
+    """Under fast_chain_ticks=1, tick=1 still carries crforge FLAG_AWAKE; must not penalize."""
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=1, max_ticks=0),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        s = vb.schema
+        enc = ObsEncoder(s, vb.vocabulary, stats)
+        vb.reset(
+            [42],
+            list(HOG_26_EQ.cards),
+            list(HOG_26_EQ.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(HOG_26_EQ.slots),
+        )
+        shaper = RewardShaper(s, num_envs=1, config=RewardConfig())
+        shaper.reset(vb.observations)
+
+        for expected_tick in (1, 2, 3, 4):
+            vb.actions[0, 0] = s.wait
+            vb.actions[0, 1] = s.wait
+            vb.step()
+            cur_tick = int(s.field(vb.observations[0, 0], "tick"))
+            assert cur_tick == expected_tick
+            r, info = shaper.step(
+                vb.observations,
+                vb.rewards,
+                vb.dones,
+                np.array([False]),
+                np.array([0], dtype=np.int32),
+                np.array([False]),
+                np.zeros((1, 2), dtype=np.float32),
+            )
+            assert not bool(info["premature_king"][0, 0])
+            assert not bool(info["premature_king"][0, 1])
+            assert float(r[0, 0]) == pytest.approx(0.0)
+            batch = enc.encode_batch(vb.observations[0, 0], vb.masks[0, 0])
+            assert float(batch.global_scalars[0, 18]) == 0.0
+
+        # Real King damage at tick >= 2 still triggers premature_king once
+        obs_dmg = vb.observations.copy()
+        obs_dmg[0, 0, s.header["enemy_king_hp"][0]] -= 100
+        _, info_dmg = shaper.step(
+            obs_dmg,
+            np.zeros((1, 2), dtype=np.float32),
+            np.array([False]),
+            np.array([False]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.zeros((1, 2), dtype=np.float32),
+        )
+        assert bool(info_dmg["premature_king"][0, 0])
+
+
 def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
     cfg = PPOConfig(
         out_dir=str(tmp_path / "train"),
@@ -114,6 +176,10 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
         seq_len=8,
         fast_chain_ticks=1,
         max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        reward=RewardConfig(lambda_stall=0.0, beta_hp=0.20),
         total_updates=2,
         num_minibatches=2,
         update_epochs=1,
@@ -126,11 +192,15 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
         assert len(hist) == 2
         for row in hist:
             for key in (
+                "truncated",
+                "decided_win_rate",
                 "win_rate_100",
                 "explained_variance",
                 "approx_kl",
+                "kl_slot",
                 "kl_tile",
                 "clip_frac",
+                "clip_tile",
                 "p_play",
                 "h_type",
                 "h_slot",

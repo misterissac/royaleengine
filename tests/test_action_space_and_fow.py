@@ -72,6 +72,16 @@ def test_factorized_action_roundtrip_and_dual_abilities(crforge_paths) -> None:
         assert list(fm.slot_mask[0]) == [False, False, True, False]
         assert not fm.slot_mask[1].any()
 
+        # When raw[..., 0] == 0 and a non-wait action is legal, ACTION_WAIT must be False;
+        # when all non-wait actions are blocked, ACTION_WAIT falls back to True.
+        raw_force = np.zeros((2, TOTAL_ACTIONS), dtype=np.uint8)
+        raw_force[0, s.play(1, 3, 14)] = 1
+        fm_force = space.factorize_masks(raw_force)
+        assert not bool(fm_force.type_mask[0, ACTION_WAIT])
+        assert bool(fm_force.type_mask[0, ACTION_PLAY_CARD])
+        assert bool(fm_force.type_mask[1, ACTION_WAIT])
+        assert not bool(fm_force.type_mask[1, ACTION_PLAY_CARD])
+
 
 def test_fow_four_card_cycle_with_live_mighty_miner(crforge_paths) -> None:
     """Verify OpponentBeliefTracker enforces universal 4-card cycle (post-Sept 2025, no 3-cycle)
@@ -357,3 +367,132 @@ def test_reset_from_pool_covers_all_meta_decks() -> None:
             opp_decks_seen.add(cards_set)
         expected = {frozenset(d.cards) for d in META_OPPONENT_DECKS}
         assert opp_decks_seen == expected
+
+
+def test_force_opening_play_alternates_and_tiebreaker_finishes_without_truncation() -> None:
+    """Verify alternating forced openings (threat + cycle fallback) and native OT tiebreaker."""
+    env_cfg = EnvConfig(
+        num_envs=2,
+        threads=1,
+        decision_ticks=5,
+        fast_chain_ticks=0,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opening_trigger_elixir=9.5,
+        opening_cycle_max_cost=3,
+    )
+    cycle_first_deck = [
+        "Skeletons",
+        "ElectroSpirit",
+        "IceSpirits",
+        "Bats",
+        "Cannon",
+        "Clone",
+        "Mirror",
+        "HogRider",
+    ]
+    with CrforgeVecEnv(env_cfg) as env:
+        s = env.schema
+        name_to_id = {n: i for i, n in enumerate(env.vocab_names)}
+        cannon_id = name_to_id["Cannon"]
+        hog_id = name_to_id["HogRider"]
+        eq_id = name_to_id["Earthquake"]
+
+        # 1. Starter balances (own_seat=i%2, starter=(i//2)%2) and flips every reset
+        obs, masks = env.reset([3, 3], cycle_first_deck, list(HOG_26_EQ.cards))
+        s0_ep0 = env.opening_starter.copy()
+        assert list(s0_ep0) == [0, 0]
+        assert not np.any(env.opening_done)
+        # Non-starter has only WAIT legal at start
+        for i in range(2):
+            ns = 1 - int(s0_ep0[i])
+            assert masks[i, ns, 0] == 1 and not np.any(masks[i, ns, 1:])
+
+        # Seed 3 puts Cannon in initial hand with no HogRider -> must cycle cheap cards toward Hog
+        hand0 = [int(obs[0, 0, s.header["hand_card"][0] + sl]) for sl in range(4)]
+        assert cannon_id in hand0 and hog_id not in hand0
+        saw_cycle = False
+        for _ in range(5):
+            while (
+                float(obs[0, 0, s.header["elixir"][0]]) / 10_000.0 < 9.5
+                or int(obs[0, 0, s.header["pending_count"][0]]) > 0
+                or int(obs[0, 0, s.header["play_open_in_ticks"][0]]) > 0
+            ):
+                res = env.step(np.zeros((2, 2), dtype=np.int32))
+                obs, masks = res.observations, res.masks
+            assert masks[0, 0, 0] == 0  # WAIT disabled once >= 9.5 elixir
+            if not saw_cycle:
+                # Within [9.50, 9.79] buffer, passing ACTION_WAIT must NOT hijack/force
+                assert float(obs[0, 0, s.header["elixir"][0]]) / 10_000.0 < 9.75
+                res_wait = env.step(np.zeros((2, 2), dtype=np.int32))
+                obs, masks = res_wait.observations, res_wait.masks
+                assert not bool(res_wait.forced_action[0, 0])
+                assert not bool(env.opening_done[0])
+                assert masks[0, 0, 0] == 0
+            cur_hand = [int(obs[0, 0, s.header["hand_card"][0] + sl]) for sl in range(4)]
+            if cannon_id in cur_hand:
+                cannon_sl = cur_hand.index(cannon_id)
+                assert not np.any(masks[0, 0, 1 + cannon_sl * 576 : 1 + (cannon_sl + 1) * 576])
+            if hog_id in cur_hand:
+                hog_sl = cur_hand.index(hog_id)
+                hog_tiles = np.flatnonzero(masks[0, 0, 1 + hog_sl * 576 : 1 + (hog_sl + 1) * 576])
+                act_open = int(1 + hog_sl * 576 + hog_tiles[0])
+                res_open = env.step(np.array([[act_open, 0], [0, 0]], dtype=np.int32))
+                assert not bool(res_open.forced_action[0, 0])
+                assert bool(env.opening_done[0])
+                assert np.any(res_open.masks[0, 1, 1:])  # Non-starter unlocked after opening threat
+                break
+            cycle_act = int(np.flatnonzero(masks[0, 0])[0])
+            res_cyc = env.step(np.array([[cycle_act, 0], [0, 0]], dtype=np.int32))
+            obs, masks = res_cyc.observations, res_cyc.masks
+            assert not bool(res_cyc.forced_action[0, 0])
+            assert not bool(env.opening_done[0])
+            saw_cycle = True
+        assert saw_cycle and bool(env.opening_done[0])
+
+        # Second reset flips starters ([1, 1]); verify wait-ignoring bot gets forced at >= 9.80
+        obs2, masks2 = env.reset([11, 11], list(HOG_26_EQ.cards), list(HOG_26_EQ.cards))
+        assert list(env.opening_starter) == [1, 1]
+        saw_bot_forced = False
+        for _ in range(80):
+            res2 = env.step(np.zeros((2, 2), dtype=np.int32))
+            if bool(res2.forced_action[0, 1]):
+                saw_bot_forced = True
+                assert bool(env.opening_done[0])
+                break
+            elix01 = float(res2.observations[0, 1, s.header["elixir"][0]]) / 10_000.0
+            assert elix01 < 9.95
+        assert saw_bot_forced
+
+        # 2. Verify max_ticks=None + Earthquake runs past tick 6000 to native tiebreaker win
+        obs, masks = env.reset([1, 1], list(HOG_26_EQ.cards), list(HOG_26_EQ.cards))
+        assert list(env.opening_starter) == [0, 0]
+        # Env 1 has starter=0 (eq_first): verify Earthquake tiles hit Princess, not King
+        hand_eq = [int(obs[1, 0, s.header["hand_card"][0] + sl]) for sl in range(4)]
+        eq_sl = hand_eq.index(eq_id)
+        while int(s.field(obs[1, 0], "play_open_in_ticks")) > 0:
+            res = env.step(np.zeros((2, 2), dtype=np.int32))
+            obs, masks = res.observations, res.masks
+        eq_tiles = np.flatnonzero(masks[1, 0, 1 + eq_sl * 576 : 1 + (eq_sl + 1) * 576])
+        assert len(eq_tiles) > 0
+        for tl in eq_tiles:
+            r_tl, _ = divmod(int(tl), 18)
+            assert 22 <= r_tl <= 29
+        act_eq = int(1 + eq_sl * 576 + eq_tiles[0])
+        res = env.step(np.array([[0, 0], [act_eq, 0]], dtype=np.int32))
+        assert bool(env.opening_done[1])
+
+        # Wait through regulation + OT until env 1 finishes via tiebreaker (no 6000-tick truncation)
+        done_res = None
+        for _ in range(1400):
+            res = env.step(np.zeros((2, 2), dtype=np.int32))
+            if bool(res.dones[1]):
+                done_res = res
+                break
+        assert done_res is not None
+        assert not bool(done_res.truncated[1])
+        assert int(done_res.infos[1, s.info["winner"]]) == 0
+        assert float(done_res.rewards[1, 0]) == pytest.approx(1.0)
+        assert float(done_res.rewards[1, 1]) == pytest.approx(-1.0)
+        assert int(s.field(done_res.observations[1, 0], "tick")) > 6000

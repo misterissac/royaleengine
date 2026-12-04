@@ -279,3 +279,29 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
                 assert torch.allclose(vf_seq2, torch.cat(step_vf, dim=0), atol=1e-5)
                 assert torch.allclose(hx_seq2, step_hx, atol=1e-5)
                 assert torch.isfinite(dist_seq2.tile_logits).all()
+
+        # Verify strict left-right spatial symmetry of CoordConv and rank-16 tile_prior_basis,
+        # and verify type_head sensitivity to elixir & hand_meta inputs on a fresh unzeroed model
+        model_sens = DilatedResNetGRU(enc.card_stats_matrix, DilatedResNetGRUConfig.smoke()).eval()
+        cg = model_sens.action_head.coord_grid
+        assert torch.allclose(cg, cg.flip(-1), atol=1e-6)
+
+        t_in = batch_a.to_torch("cpu")
+        t_in_low = {k: v.clone() for k, v in t_in.items()}
+        t_in_low["global_scalars"][:, 7] = 0.1
+        t_in_low["hand_meta"][:, :, 0] = 0.8
+        t_in_high = {k: v.clone() for k, v in t_in.items()}
+        t_in_high["global_scalars"][:, 7] = 0.95
+        t_in_high["hand_meta"][:, :, 0] = 0.1
+        with torch.no_grad():
+            d_low, _, _, _ = model_sens.forward_step(t_in_low, model_sens.init_hidden(1, "cpu"))
+            d_high, _, _, _ = model_sens.forward_step(t_in_high, model_sens.init_hidden(1, "cpu"))
+            assert not torch.allclose(d_low.type_logits, d_high.type_logits)
+
+            # With tile_conv zeroed out, static spatial prior is strictly symmetric across lanes
+            model_sens.action_head.tile_conv[-1].weight.zero_()
+            model_sens.action_head.tile_conv[-1].bias.zero_()
+            torch.nn.init.normal_(model_sens.action_head.tile_prior_proj.weight, std=0.2)
+            d_sym, _, _, _ = model_sens.forward_step(t_in, model_sens.init_hidden(1, "cpu"))
+            tl_2d = d_sym.tile_logits.reshape(1, 4, 32, 18)
+            assert torch.allclose(tl_2d, tl_2d.flip(-1), atol=1e-6)
