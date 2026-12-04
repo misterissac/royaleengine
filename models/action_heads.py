@@ -41,6 +41,13 @@ def _masked_log_softmax(
     return log_probs, has_any.squeeze(dim)
 
 
+def _scale_grad(x: torch.Tensor, scale: float, training: bool) -> torch.Tensor:
+    """Multiply backward gradient wrt `x` by `scale` during training without changing forward."""
+    if not training or scale == 1.0:
+        return x
+    return x * scale + x.detach() * (1.0 - scale)
+
+
 def _masked_entropy(log_probs: torch.Tensor, mask: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Compute Shannon entropy in FP32 over masked distribution with zero NaN risk."""
     lp = log_probs.float()
@@ -75,6 +82,8 @@ class FactorizedActionHead(nn.Module):
         card_feat_dim: int = 40,
         hand_meta_dim: int = 6,
         tile_hidden: int = 32,
+        tile_prior_rank: int = 4,
+        spatial_grad_scale: float = 0.15,
         wait_bias: float = 1.0,
     ) -> None:
         super().__init__()
@@ -83,6 +92,7 @@ class FactorizedActionHead(nn.Module):
         self.card_feat_dim = card_feat_dim
         self.hand_meta_dim = hand_meta_dim
         self.tile_hidden = tile_hidden
+        self.spatial_grad_scale = float(spatial_grad_scale)
 
         cond_dim = gru_dim + card_feat_dim + hand_meta_dim
 
@@ -131,6 +141,8 @@ class FactorizedActionHead(nn.Module):
         # Stage 3: FiLM-conditioned spatial head + strictly symmetric rank-16 spatial prior
         self.spatial_proj = nn.Conv2d(spatial_channels + 4, tile_hidden, kernel_size=1)
         self.slot_film = nn.Linear(cond_dim, 2 * tile_hidden)
+        nn.init.orthogonal_(self.slot_film.weight, gain=0.1)
+        nn.init.zeros_(self.slot_film.bias)
         gn_groups = 4 if tile_hidden % 4 == 0 else (2 if tile_hidden % 2 == 0 else 1)
         self.tile_conv = nn.Sequential(
             nn.GroupNorm(gn_groups, tile_hidden),
@@ -145,14 +157,18 @@ class FactorizedActionHead(nn.Module):
         nn.init.orthogonal_(self.tile_conv[-1].weight, gain=0.1)
         nn.init.zeros_(self.tile_conv[-1].bias)
 
-        self.tile_prior_rank = 16
-        self.tile_prior_proj = nn.Linear(cond_dim, self.tile_prior_rank)
-        nn.init.orthogonal_(self.tile_prior_proj.weight, gain=0.05)
-        nn.init.zeros_(self.tile_prior_proj.bias)
-        self.tile_prior_basis = nn.Parameter(
-            torch.empty(self.tile_prior_rank, ARENA_ROWS, ARENA_COLS // 2)
-        )
-        nn.init.orthogonal_(self.tile_prior_basis.view(self.tile_prior_rank, -1), gain=0.1)
+        self.tile_prior_rank = int(tile_prior_rank)
+        if self.tile_prior_rank > 0:
+            self.tile_prior_proj = nn.Linear(cond_dim, self.tile_prior_rank)
+            nn.init.orthogonal_(self.tile_prior_proj.weight, gain=0.05)
+            nn.init.zeros_(self.tile_prior_proj.bias)
+            self.tile_prior_basis = nn.Parameter(
+                torch.empty(self.tile_prior_rank, ARENA_ROWS, ARENA_COLS // 2)
+            )
+            nn.init.orthogonal_(self.tile_prior_basis.view(self.tile_prior_rank, -1), gain=0.1)
+        else:
+            self.tile_prior_proj = None
+            self.tile_prior_basis = None
         self.register_buffer(
             "_prior_mirror_cols",
             torch.arange(ARENA_COLS // 2 - 1, -1, -1, dtype=torch.long),
@@ -192,25 +208,30 @@ class FactorizedActionHead(nn.Module):
         slot_logits = self.slot_head(slot_cond).squeeze(-1)  # (B, 4)
 
         # FiLM modulate CoordConv-augmented spatial feature map per hand slot: (B*4, C, 32, 18)
+        spatial_tile = _scale_grad(spatial_map, self.spatial_grad_scale, self.training)
+        slot_cond_tile = _scale_grad(slot_cond, self.spatial_grad_scale, self.training)
         coord = self.coord_grid.expand(bsz, -1, -1, -1).to(dtype=spatial_map.dtype)
-        base_feat = self.spatial_proj(torch.cat([spatial_map, coord], dim=1))
+        base_feat = self.spatial_proj(torch.cat([spatial_tile, coord], dim=1))
         base_exp = (
             base_feat.unsqueeze(1)
             .expand(-1, HAND_SLOTS, -1, -1, -1)
             .reshape(bsz * HAND_SLOTS, self.tile_hidden, ARENA_ROWS, ARENA_COLS)
         )
-        gamma_beta = self.slot_film(slot_cond).reshape(
+        gamma_beta = self.slot_film(slot_cond_tile).reshape(
             bsz * HAND_SLOTS, 2 * self.tile_hidden, 1, 1
         )
         gamma, beta = gamma_beta.chunk(2, dim=1)
         modulated = (1.0 + gamma) * base_exp + beta
         conv_logits = self.tile_conv(modulated).reshape(bsz, HAND_SLOTS, NUM_TILES)
-        full_basis = torch.cat(
-            [self.tile_prior_basis, self.tile_prior_basis[:, :, self._prior_mirror_cols]],
-            dim=-1,
-        ).reshape(self.tile_prior_rank, NUM_TILES)
-        prior_logits = torch.matmul(self.tile_prior_proj(slot_cond), full_basis)
-        tile_logits = conv_logits + prior_logits.to(dtype=conv_logits.dtype)
+        if self.tile_prior_proj is not None and self.tile_prior_basis is not None:
+            full_basis = torch.cat(
+                [self.tile_prior_basis, self.tile_prior_basis[:, :, self._prior_mirror_cols]],
+                dim=-1,
+            ).reshape(self.tile_prior_rank, NUM_TILES)
+            prior_logits = torch.matmul(self.tile_prior_proj(slot_cond_tile), full_basis)
+            tile_logits = conv_logits + prior_logits.to(dtype=conv_logits.dtype)
+        else:
+            tile_logits = conv_logits
 
         return ActionDist(
             type_logits=type_logits,
@@ -282,9 +303,9 @@ class FactorizedActionHead(nn.Module):
         lp_tile: torch.Tensor,
         dist: ActionDist,
     ) -> torch.Tensor:
-        """Compute balanced decoupled policy entropy `H_type + 0.40*H_slot + 0.03*H_tile`."""
+        """Compute balanced decoupled policy entropy `H_type + 0.15*H_slot + 0.015*H_tile`."""
         h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
-        return h_type + 0.40 * h_slot + 0.03 * h_tile
+        return h_type + 0.15 * h_slot + 0.015 * h_tile
 
     def _sample_core(
         self, dist: ActionDist
@@ -429,4 +450,4 @@ class FactorizedActionHead(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate exact factorized log-prob and balanced entropy for `raw_actions`."""
         log_prob, h_type, h_slot, h_tile = self.evaluate_actions_detailed(dist, raw_actions)
-        return log_prob, h_type + 0.40 * h_slot + 0.03 * h_tile
+        return log_prob, h_type + 0.15 * h_slot + 0.015 * h_tile

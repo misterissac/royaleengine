@@ -12,6 +12,7 @@ from features.encoder import ObsEncoder
 from models.dilated_resnet_gru import DilatedResNetGRUConfig
 from sim.deck_pool import HOG_26_EQ
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+from training.bc_warmstart import BCWarmstartConfig
 from training.ppo_learner import PPOConfig, RecurrentPPOLearner
 from training.reward import RewardConfig, RewardShaper, tower_hp_potential
 
@@ -240,3 +241,56 @@ def test_ppo_learner_train_sync_and_resume(tmp_path) -> None:
         hist2 = learner2.train()
         assert len(hist2) == 1
         assert learner2.update_step == 3
+
+
+def test_bc_warmstart_and_kl_anchored_mixed_ppo(tmp_path) -> None:
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "bc_ppo"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=4,
+        threads=2,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opponent="mixed",
+        opponent_mix={"random": 0.5, "scripted": 0.5},
+        mirror_augment=True,
+        bc_warmstart=BCWarmstartConfig(
+            enabled=True,
+            episodes=2,
+            epochs=2,
+            batch_episodes=4,
+            seq_len=32,
+            lr=5e-4,
+            mirror_augment=True,
+            opponent_mix={"random": 0.5, "scripted": 0.5},
+        ),
+        bc_kl_coef_start=0.05,
+        bc_kl_coef_end=0.005,
+        bc_kl_anneal_updates=4,
+        reward=RewardConfig(lambda_stall=0.0, beta_hp=0.30, lambda_leak=0.03),
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=2,
+        update_epochs=2,
+        save_every_updates=2,
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        hist = learner.train()
+        assert len(hist) == 2
+        assert (tmp_path / "bc_ppo" / "bc_init.pt").is_file()
+        assert (tmp_path / "bc_ppo" / "latest.pt").is_file()
+        assert learner.anchor_model is not None
+        for row in hist:
+            for key in ("bc_kl", "bc_kl_coef", "h_slot_multi", "wr100_random", "wr100_scripted"):
+                assert key in row and np.isfinite(row[key]), f"Missing/non-finite {key}"
+            assert row["bc_kl_coef"] > 0.0
+            assert row["bc_kl"] >= 0.0

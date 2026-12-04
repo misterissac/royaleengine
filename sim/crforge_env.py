@@ -361,13 +361,11 @@ class CrforgeVecEnv:
                     eff_s[0] = 1
             else:
                 eff_s[0] = 1
-                cycle_cap = min(2, int(self.config.opening_cycle_max_cost))
-                if not any_threat_hand:
-                    cycle_cap = int(self.config.opening_cycle_max_cost)
+                cycle_cap = int(self.config.opening_cycle_max_cost)
                 for sl in range(HAND_SLOTS):
                     if not legal_raw[sl] or is_blocked[sl]:
                         continue
-                    if is_threat[sl] or costs[sl] <= cycle_cap:
+                    if is_threat[sl] if any_threat_hand else (costs[sl] <= cycle_cap):
                         eff_s[1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES] = slot_tiles[sl]
                 if not any_threat_hand and not np.any(eff_s[1:]):
                     non_blocked_legal = [

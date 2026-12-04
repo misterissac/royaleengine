@@ -2,14 +2,23 @@
 out_dir: "runs/phase1_default"
 device: "auto"
 seed: 42
-opponent: "random"
+opponent: "mixed"
+opponent_mix:
+  random: 0.70
+  scripted: 0.20
+  wait: 0.10
 mirror_prob: 0.0
+mirror_augment: true
 use_meta_pool: true
+init_checkpoint: ""
+bc_kl_coef_start: 0.05
+bc_kl_coef_end: 0.005
+bc_kl_anneal_updates: 250
 
 env:
   num_envs: 64
   threads: 4
-  decision_ticks: 5
+  decision_ticks: 10
   fast_chain_ticks: 1
   max_fast_chain: 3
   level: 11
@@ -34,13 +43,29 @@ model:
   id_emb_dim: 16
   id_dropout_p: 0.0
   tile_hidden: 32
+  tile_prior_rank: 4
+  spatial_grad_scale: 0.15
   critic_hidden: 128
-  wait_bias: 1.0
+  wait_bias: 0.0
   pool_channels: 32
 
+bc_warmstart:
+  enabled: true
+  episodes: 240
+  epochs: 8
+  lr: 1.0e-3
+  type_play_pos_weight: 1.5
+  weight_decay: 1.0e-4
+  batch_episodes: 16
+  seq_len: 32
+  mirror_augment: true
+  opponent_mix:
+    random: 0.65
+    scripted: 0.35
+
 reward:
-  beta_hp: 0.20
-  lambda_leak: 0.005
+  beta_hp: 0.30
+  lambda_leak: 0.03
   lambda_king: 0.15
   lambda_stall: 0.0
   draw_tiebreak_coef: 0.05
@@ -50,26 +75,27 @@ ppo:
   steps_per_rollout: 128
   seq_len: 32
   total_updates: 1000
-  gamma: 0.999
+  gamma: 0.998
   gae_lambda: 0.97
   lr: 3.0e-4
   lr_end: 1.0e-4
+  tile_prior_lr_scale: 0.20
   clip_coef: 0.2
   value_clip_coef: 0.0
   vf_coef: 0.5
   v_obs_coef: 0.50
   entropy_coef_start: 0.015
   entropy_coef_end: 0.005
-  ent_slot_weight: 0.40
-  ent_tile_weight: 0.03
-  pg_type_weight: 0.75
-  pg_slot_weight: 1.0
-  pg_tile_weight: 1.0
+  ent_slot_weight: 0.15
+  ent_tile_weight: 0.015
+  pg_type_weight: 1.0
+  pg_slot_weight: 1.2
+  pg_tile_weight: 0.15
   target_kl: 0.02
   weight_decay: 0.0
   max_grad_norm: 1.0
   update_epochs: 3
-  num_minibatches: 4
+  num_minibatches: 2
   use_amp: true
   use_cuda_graphs: false
 

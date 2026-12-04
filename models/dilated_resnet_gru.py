@@ -97,6 +97,8 @@ class DilatedResNetGRUConfig:
     id_emb_dim: int = 16
     id_dropout_p: float = 0.0
     tile_hidden: int = 32
+    tile_prior_rank: int = 4
+    spatial_grad_scale: float = 0.15
     critic_hidden: int = 128
     wait_bias: float = 1.0
     pool_channels: int = 32
@@ -113,6 +115,8 @@ class DilatedResNetGRUConfig:
             id_emb_dim=16,
             id_dropout_p=0.0,
             tile_hidden=24,
+            tile_prior_rank=4,
+            spatial_grad_scale=0.15,
             critic_hidden=64,
             wait_bias=1.0,
             pool_channels=24,
@@ -235,6 +239,8 @@ class DilatedResNetGRU(nn.Module):
             card_feat_dim=d_card,
             hand_meta_dim=HAND_META_DIM,
             tile_hidden=c.tile_hidden,
+            tile_prior_rank=c.tile_prior_rank,
+            spatial_grad_scale=c.spatial_grad_scale,
             wait_bias=c.wait_bias,
         )
         self.critic_head = DualCriticHead(

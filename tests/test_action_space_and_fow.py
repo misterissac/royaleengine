@@ -468,12 +468,19 @@ def test_force_opening_play_alternates_and_tiebreaker_finishes_without_truncatio
         # 2. Verify max_ticks=None + Earthquake runs past tick 6000 to native tiebreaker win
         obs, masks = env.reset([1, 1], list(HOG_26_EQ.cards), list(HOG_26_EQ.cards))
         assert list(env.opening_starter) == [0, 0]
-        # Env 1 has starter=0 (eq_first): verify Earthquake tiles hit Princess, not King
+        # Env 1 has starter=0 (eq_first): verify Earthquake tiles hit Princess and ElectroSpirit
+        # stays masked before 9.5 elixir because Earthquake is already a threat in hand
         hand_eq = [int(obs[1, 0, s.header["hand_card"][0] + sl]) for sl in range(4)]
         eq_sl = hand_eq.index(eq_id)
+        es_id = name_to_id["ElectroSpirit"]
         while int(s.field(obs[1, 0], "play_open_in_ticks")) > 0:
             res = env.step(np.zeros((2, 2), dtype=np.int32))
             obs, masks = res.observations, res.masks
+        assert es_id in hand_eq
+        es_sl = hand_eq.index(es_id)
+        assert float(obs[1, 0, s.header["elixir"][0]]) / 10_000.0 < 9.5
+        assert not np.any(masks[1, 0, 1 + es_sl * 576 : 1 + (es_sl + 1) * 576])
+        assert masks[1, 0, 0] == 1
         eq_tiles = np.flatnonzero(masks[1, 0, 1 + eq_sl * 576 : 1 + (eq_sl + 1) * 576])
         assert len(eq_tiles) > 0
         for tl in eq_tiles:

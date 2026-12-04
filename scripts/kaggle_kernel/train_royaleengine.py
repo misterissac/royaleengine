@@ -161,8 +161,8 @@ def main() -> int:
     import yaml
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v4")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v4")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v5")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v5")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
 

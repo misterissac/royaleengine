@@ -9,6 +9,12 @@ from crforge_env import LadderConfig, VectorBattle
 
 from features.card_stats import NUM_CARD_STATS, CardStatsTable
 from features.encoder import GLOBAL_SCALAR_DIM, GRID_BASE_CHANNELS, ObsEncoder
+from features.mirror import (
+    mirror_actions_np,
+    mirror_actions_torch,
+    mirror_dict_np,
+    mirror_encoder_batch_np,
+)
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
@@ -280,7 +286,7 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
                 assert torch.allclose(hx_seq2, step_hx, atol=1e-5)
                 assert torch.isfinite(dist_seq2.tile_logits).all()
 
-        # Verify strict left-right spatial symmetry of CoordConv and rank-16 tile_prior_basis,
+        # Verify strict left-right spatial symmetry of CoordConv and rank-4 tile_prior_basis,
         # and verify type_head sensitivity to elixir & hand_meta inputs on a fresh unzeroed model
         model_sens = DilatedResNetGRU(enc.card_stats_matrix, DilatedResNetGRUConfig.smoke()).eval()
         cg = model_sens.action_head.coord_grid
@@ -305,3 +311,106 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
             d_sym, _, _, _ = model_sens.forward_step(t_in, model_sens.init_hidden(1, "cpu"))
             tl_2d = d_sym.tile_logits.reshape(1, 4, 32, 18)
             assert torch.allclose(tl_2d, tl_2d.flip(-1), atol=1e-6)
+
+
+def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -> None:
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    with VectorBattle(
+        2,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10, level=11, tower_level=11),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.reset(
+            [1, 7],
+            [list(HOG_26_EQ.cards), list(HOG_26_EQ.cards)],
+            [list(META_OPPONENT_DECKS[0].cards), list(META_OPPONENT_DECKS[1].cards)],
+        )
+        # Step to ~6 elixir and make an asymmetric troop placement on col 2
+        for _ in range(12):
+            vb.step(np.zeros((2, 2), dtype=np.int32))
+        acts = np.zeros((2, 2), dtype=np.int32)
+        for i in range(2):
+            legal_play = np.flatnonzero(vb.masks[i, 0, 1:2305])
+            if len(legal_play) > 0:
+                # Pick first legal tile with col < 6 for clear L/R asymmetry
+                cols = (legal_play % 576) % 18
+                left_idx = np.flatnonzero(cols < 6)
+                pick = legal_play[left_idx[0]] if len(left_idx) > 0 else legal_play[0]
+                acts[i, 0] = int(1 + pick)
+        vb.step(acts)
+        vb.step(np.zeros((2, 2), dtype=np.int32))
+
+        enc = ObsEncoder(vb.schema, vb.vocabulary, stats)
+        delay_pend = np.array(
+            [
+                [1.0, 1.0 / 3.0, 2.0 / 3.0, 3.0 / 17.0, 10.0 / 31.0, 0.5],
+                [1.0, 2.0 / 3.0, 0.0, 0.0, 0.0, 0.25],
+            ],
+            dtype=np.float32,
+        )
+        batch = enc.encode_batch(
+            vb.observations[:, 0],
+            vb.masks[:, 0],
+            delay_pending=delay_pend,
+            opp_obs=vb.observations[:, 1],
+        )
+        # Exercise asymmetric tower HP ratios, dx velocity, and ability-unit coordinates
+        batch.global_scalars[:, 12] = 0.85
+        batch.global_scalars[:, 13] = 0.65
+        batch.global_scalars[:, 15] = 0.45
+        batch.global_scalars[:, 16] = 0.95
+        batch.global_scalars[0, 66] = 1.0
+        batch.global_scalars[0, 67] = 0.25
+        batch.grid_base[0, 9, 10, 4] = 0.4
+
+        mir = mirror_encoder_batch_np(batch)
+        inv = mirror_encoder_batch_np(mir)
+
+        assert mir.grid_base.flags["C_CONTIGUOUS"]
+        assert mir.tile_mask.flags["C_CONTIGUOUS"]
+        assert float(mir.global_scalars[0, 12]) == pytest.approx(0.65)
+        assert float(mir.global_scalars[0, 13]) == pytest.approx(0.85)
+        assert float(mir.global_scalars[0, 15]) == pytest.approx(0.95)
+        assert float(mir.global_scalars[0, 16]) == pytest.approx(0.45)
+        assert float(mir.global_scalars[0, 62]) == pytest.approx(14.0 / 17.0)
+        assert float(mir.global_scalars[1, 62]) == pytest.approx(0.0)
+        assert float(mir.global_scalars[0, 67]) == pytest.approx(0.75)
+        assert float(mir.grid_base[0, 9, 10, 13]) == pytest.approx(-0.4)
+
+        for key in ("grid_base", "global_scalars", "priv_scalars"):
+            assert np.allclose(getattr(batch, key), getattr(inv, key), atol=1e-6), (
+                f"Float mismatch on {key}"
+            )
+        for key in ("grid_friendly_ids", "grid_enemy_ids", "tile_mask"):
+            assert np.array_equal(getattr(batch, key), getattr(inv, key)), f"Mismatch on {key}"
+
+        # Partial batch mask flips row 0 only and leaves row 1 intact
+        d_raw = {k: getattr(batch, k) for k in ("grid_base", "global_scalars", "tile_mask")}
+        d_half = mirror_dict_np(d_raw, mask=np.array([True, False]))
+        assert np.array_equal(d_half["grid_base"][0], mir.grid_base[0])
+        assert np.array_equal(d_half["grid_base"][1], batch.grid_base[1])
+        assert np.array_equal(d_half["tile_mask"][0], mir.tile_mask[0])
+        assert np.array_equal(d_half["tile_mask"][1], batch.tile_mask[1])
+
+        # Action bijection and exact legality correspondence
+        assert mirror_actions_np(0) == 0
+        assert mirror_actions_np(2305) == 2305
+        assert mirror_actions_np(2306) == 2306
+        all_acts = np.arange(2307, dtype=np.int64)
+        mir_acts = mirror_actions_np(all_acts)
+        assert np.array_equal(mirror_actions_np(mir_acts), all_acts)
+        mir_acts_t = mirror_actions_torch(torch.from_numpy(all_acts))
+        assert torch.equal(mir_acts_t, torch.from_numpy(mir_acts))
+
+        for sl in range(4):
+            legal_tiles = np.flatnonzero(batch.tile_mask[0, sl])
+            for tl in legal_tiles:
+                act_id = int(1 + sl * 576 + tl)
+                m_act_id = int(mirror_actions_np(act_id))
+                m_tl = (m_act_id - 1) % 576
+                assert bool(mir.tile_mask[0, sl, m_tl])
+                assert int(mirror_actions_np(m_act_id)) == act_id

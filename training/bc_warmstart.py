@@ -1,0 +1,870 @@
+"""Supervised behavioral cloning (BC) warm-start from `SearchTeacher(depth=0)` trajectories."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import math
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from crforge_env import ScriptedBot, random_opponent, wait_opponent
+from torch import nn
+
+from features.card_stats import CardStatsTable
+from features.encoder import ENCODER_VERSION, ObsEncoder
+from features.mirror import mirror_actions_np, mirror_dict_np
+from models.action_heads import ActionDist
+from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION
+from sim.crforge_env import CrforgeVecEnv, EnvConfig
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
+from sim.delay_wrapper import DelayWrapperConfig
+from teachers.search_teacher import SearchTeacher
+
+from .reward import RewardConfig, RewardShaper
+
+_ENCODER_KEYS: tuple[str, ...] = (
+    "grid_base",
+    "grid_friendly_ids",
+    "grid_enemy_ids",
+    "global_scalars",
+    "hand_meta",
+    "hand_ids",
+    "next_id",
+    "queue_ids",
+    "ability_champ_ids",
+    "enemy_seen_ids",
+    "type_mask",
+    "slot_mask",
+    "tile_mask",
+    "priv_scalars",
+    "priv_hand_ids",
+    "priv_next_id",
+    "priv_queue_ids",
+    "priv_deck_ids",
+    "priv_ability_ids",
+)
+
+
+@dataclass
+class BCWarmstartConfig:
+    """Configuration for collecting SearchTeacher episodes and supervised BC pretraining."""
+
+    enabled: bool = False
+    episodes: int = 160
+    epochs: int = 8
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+    batch_episodes: int = 16
+    seq_len: int = 32
+    value_coef: float = 0.5
+    v_obs_coef: float = 0.5
+    type_loss_weight: float = 2.0
+    slot_loss_weight: float = 1.5
+    tile_loss_weight: float = 0.25
+    type_play_pos_weight: float = 1.5
+    max_grad_norm: float = 2.0
+    mirror_augment: bool = True
+    opponent_mix: dict[str, float] = field(
+        default_factory=lambda: {"random": 0.65, "scripted": 0.35}
+    )
+    use_meta_pool: bool = True
+
+    # Environment defaults (overridden by PPOConfig when triggered inside PPO warm-start)
+    num_envs: int = 16
+    threads: int = 4
+    decision_ticks: int = 10
+    fast_chain_ticks: int = 1
+    max_fast_chain: int = 3
+    level: int = 11
+    tower_level: int = 11
+    max_ticks: int | None = None
+    inactivity_limit_seconds: float = 15.0
+    inactivity_mode: str = "penalty"
+    force_opening_play: bool = True
+    opening_trigger_elixir: float = 9.5
+    opening_cycle_max_cost: int = 3
+    extra_delay_enabled: bool = False
+    extra_delay_min_ticks: int = 3
+    extra_delay_max_ticks: int = 7
+    jvm_heap: str = "2g"
+    gamma: float = 0.998
+    seed: int = 42
+    install: str | None = None
+    tables: str | None = None
+    out_path: str = "runs/bc_init.pt"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BCWarmstartConfig:
+        valid = {f.name for f in dataclasses.fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid}
+        if "opponent_mix" in filtered and isinstance(filtered["opponent_mix"], dict):
+            filtered["opponent_mix"] = {
+                str(k): float(v) for k, v in filtered["opponent_mix"].items()
+            }
+        return cls(**filtered)
+
+
+def _normalize_mix(mix: dict[str, float]) -> tuple[list[str], np.ndarray]:
+    items = [(str(k), max(0.0, float(v))) for k, v in mix.items() if float(v) > 0.0]
+    if not items:
+        return ["random"], np.asarray([1.0], dtype=np.float64)
+    names = [k for k, _ in items]
+    probs = np.asarray([v for _, v in items], dtype=np.float64)
+    probs /= probs.sum()
+    return names, probs
+
+
+def _build_opp_callables(vb: Any) -> dict[str, Any]:
+    return {
+        "random": random_opponent,
+        "wait": wait_opponent,
+        "scripted": ScriptedBot().bind(vb),
+    }
+
+
+def _episode_from_buffer(
+    buf: dict[str, Any],
+    *,
+    gamma: float,
+    decision_ticks: int,
+    winner: int,
+    own_seat: int,
+    draw_code: int,
+    opp_kind: str,
+) -> dict[str, Any]:
+    t_len = len(buf["actions"])
+    rew_arr = np.asarray(buf["rewards"], dtype=np.float32)
+    dt_arr = np.asarray(buf["dt_ticks"], dtype=np.int32)
+    done_arr = np.asarray(buf["dones"], dtype=np.float32)
+    forced_arr = np.asarray(buf["forced"], dtype=bool)
+    valid_arr = ~forced_arr
+
+    base_ticks = float(max(1, int(decision_ticks)))
+    returns = np.zeros(t_len, dtype=np.float32)
+    g = 0.0
+    for t in range(t_len - 1, -1, -1):
+        dt_r = float(max(1, int(dt_arr[t]))) / base_ticks
+        g_t = float(gamma) ** dt_r
+        g = float(rew_arr[t]) + g_t * (0.0 if done_arr[t] > 0.5 else g)
+        returns[t] = g
+
+    ep: dict[str, Any] = {k: np.stack(buf[k], axis=0) for k in _ENCODER_KEYS}
+    ep["actions"] = np.asarray(buf["actions"], dtype=np.int64)
+    ep["returns"] = returns
+    ep["dones"] = done_arr
+    ep["valid"] = valid_arr
+    ep["opp_kind"] = opp_kind
+    ep["outcome"] = (
+        "win" if winner == own_seat else ("loss" if winner == (1 - own_seat) else "draw")
+    )
+    ep["won"] = 1.0 if winner == own_seat else 0.0
+    return ep
+
+
+def mirror_episode(ep: dict[str, Any]) -> dict[str, Any]:
+    """Create the exact left-right horizontally mirrored twin of a teacher episode."""
+    mirrored = mirror_dict_np(ep, mask=None)
+    mirrored["actions"] = mirror_actions_np(ep["actions"])
+    mirrored["returns"] = np.array(ep["returns"], copy=True)
+    mirrored["dones"] = np.array(ep["dones"], copy=True)
+    mirrored["valid"] = np.array(ep["valid"], copy=True)
+    mirrored["opp_kind"] = ep["opp_kind"]
+    mirrored["outcome"] = ep["outcome"]
+    mirrored["won"] = ep["won"]
+    return mirrored
+
+
+def augment_episodes_with_mirror(episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Double episode dataset by pairing each episode with its left-right mirrored copy."""
+    augmented: list[dict[str, Any]] = []
+    for ep in episodes:
+        augmented.append(ep)
+        augmented.append(mirror_episode(ep))
+    return augmented
+
+
+def _make_empty_buf() -> dict[str, Any]:
+    buf: dict[str, Any] = {k: [] for k in _ENCODER_KEYS}
+    buf["actions"] = []
+    buf["rewards"] = []
+    buf["dt_ticks"] = []
+    buf["dones"] = []
+    buf["forced"] = []
+    return buf
+
+
+def _append_step(
+    buf: dict[str, Any],
+    enc_batch: Any,
+    row: int,
+    action: int,
+) -> int:
+    for k in _ENCODER_KEYS:
+        buf[k].append(np.array(getattr(enc_batch, k)[row], copy=True))
+    buf["actions"].append(int(action))
+    buf["rewards"].append(0.0)
+    buf["dt_ticks"].append(0)
+    buf["dones"].append(0.0)
+    buf["forced"].append(False)
+    return len(buf["actions"]) - 1
+
+
+def collect_teacher_episodes(
+    cfg: BCWarmstartConfig,
+    *,
+    env: CrforgeVecEnv | None = None,
+    encoder: ObsEncoder | None = None,
+    reward_cfg: RewardConfig | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Collect full-game trajectories using `SearchTeacher(depth=0)` vs mixed opponents."""
+    if cfg.episodes <= 0:
+        return [], {"raw_episodes": 0, "win_rate": 0.0, "play_rate": 0.0}
+
+    t0 = time.time()
+    owns_env = env is None
+    if env is None:
+        env_cfg = EnvConfig(
+            num_envs=cfg.num_envs,
+            threads=cfg.threads,
+            decision_ticks=cfg.decision_ticks,
+            fast_chain_ticks=cfg.fast_chain_ticks,
+            max_fast_chain=cfg.max_fast_chain,
+            level=cfg.level,
+            tower_level=cfg.tower_level,
+            max_ticks=cfg.max_ticks,
+            inactivity_limit_seconds=cfg.inactivity_limit_seconds,
+            inactivity_mode=cfg.inactivity_mode,
+            force_opening_play=cfg.force_opening_play,
+            opening_trigger_elixir=cfg.opening_trigger_elixir,
+            opening_cycle_max_cost=cfg.opening_cycle_max_cost,
+            delay=DelayWrapperConfig(
+                enabled=cfg.extra_delay_enabled,
+                min_ticks=cfg.extra_delay_min_ticks,
+                max_ticks=cfg.extra_delay_max_ticks,
+                decision_ticks=cfg.decision_ticks,
+            ),
+            jvm_heap=cfg.jvm_heap,
+            seed=cfg.seed,
+            install=cfg.install,
+            tables=cfg.tables,
+        )
+        env = CrforgeVecEnv(env_cfg)
+
+    if encoder is None:
+        card_stats = CardStatsTable(env.tables_dir)
+        encoder = ObsEncoder(env.schema, env.vb.vocabulary, card_stats)
+
+    reward_shaper = RewardShaper(env.schema, env.num_envs, reward_cfg or RewardConfig())
+    teacher = SearchTeacher(depth=0, card_stats=encoder.card_stats).bind(env.vb)
+    opp_fns = _build_opp_callables(env.vb)
+    opp_names, opp_probs = _normalize_mix(cfg.opponent_mix)
+
+    opp_pool = META_OPPONENT_DECKS if cfg.use_meta_pool else ()
+    obs0, _, own_seats = env.reset_from_pool(
+        seed=cfg.seed,
+        own_deck=HOG_26_EQ,
+        opp_decks=opp_pool,
+        mirror_prob=0.0,
+        swap_seats_odd=True,
+    )
+    reward_shaper.reset(obs0)
+
+    num_envs = env.num_envs
+    rng = np.random.default_rng(cfg.seed + 777)
+    teacher_rngs = [np.random.default_rng(cfg.seed + 1000 + i) for i in range(num_envs)]
+    opp_rngs = [np.random.default_rng(cfg.seed + 2000 + i) for i in range(num_envs)]
+    env_opp_kind = [str(rng.choice(opp_names, p=opp_probs)) for _ in range(num_envs)]
+
+    vb_ticks = env.vb_decision_ticks
+    macro_ticks = max(1, int(cfg.decision_ticks))
+    sub_steps = max(1, macro_ticks // vb_ticks)
+    max_chain = min(max(1, int(cfg.max_fast_chain)), sub_steps)
+    winner_idx = env.schema.info["winner"]
+
+    ep_bufs = [_make_empty_buf() for _ in range(num_envs)]
+    completed: list[dict[str, Any]] = []
+    total_decisions = 0
+    total_plays = 0
+    total_forced = 0
+
+    delay_feat = env.delay_buffer.pending_features()
+    max_outer_steps = max(500, int(cfg.episodes) * 2000)
+
+    try:
+        for _ in range(max_outer_steps):
+            if len(completed) >= cfg.episodes:
+                break
+
+            open_idx = np.full(num_envs, -1, dtype=np.int32)
+            last_non_wait = np.zeros(num_envs, dtype=bool)
+            window_closed = np.zeros(num_envs, dtype=bool)
+
+            obs_all = env.observations
+            masks_all = env.masks
+            valid_envs = np.flatnonzero(~env.resetting)
+
+            full_actions = np.zeros((num_envs, 2), dtype=np.int32)
+            if len(valid_envs) > 0:
+                seats_v = own_seats[valid_envs]
+                enc_v = encoder.encode_batch(
+                    obs_all[valid_envs, seats_v],
+                    masks_all[valid_envs, seats_v],
+                    delay_pending=delay_feat[valid_envs, seats_v],
+                    opp_obs=obs_all[valid_envs, 1 - seats_v],
+                )
+                for row, env_i in enumerate(valid_envs):
+                    seat_i = int(own_seats[env_i])
+                    opp_s = 1 - seat_i
+                    act_i = int(
+                        teacher(
+                            obs_all[env_i, seat_i],
+                            masks_all[env_i, seat_i],
+                            teacher_rngs[env_i],
+                        )
+                    )
+                    open_idx[env_i] = _append_step(ep_bufs[env_i], enc_v, row, act_i)
+                    full_actions[env_i, seat_i] = act_i
+                    total_decisions += 1
+                    if act_i != ACTION_WAIT:
+                        total_plays += 1
+                    opp_fn = opp_fns[env_opp_kind[env_i]]
+                    full_actions[env_i, opp_s] = int(
+                        opp_fn(obs_all[env_i, opp_s], masks_all[env_i, opp_s], opp_rngs[env_i])
+                    )
+
+            res = env.step(full_actions)
+            delay_feat = res.delay_pending
+            shaped_rewards, _ = reward_shaper.step(
+                res.observations,
+                res.rewards,
+                res.dones,
+                res.truncated,
+                res.faults,
+                res.reset_flags,
+                res.elixir_leaked,
+                res.inactivity_stall,
+            )
+
+            for env_i in range(num_envs):
+                if not bool(res.valid_mask[env_i]) or open_idx[env_i] < 0:
+                    window_closed[env_i] = True
+                    last_non_wait[env_i] = False
+                    continue
+                seat_i = int(own_seats[env_i])
+                idx = int(open_idx[env_i])
+                forced_i = bool(res.forced_action[env_i, seat_i])
+                done_i = bool(res.dones[env_i])
+                ep_bufs[env_i]["rewards"][idx] += float(shaped_rewards[env_i, seat_i])
+                ep_bufs[env_i]["dt_ticks"][idx] += int(res.dt_ticks)
+                if done_i:
+                    ep_bufs[env_i]["dones"][idx] = 1.0
+                if forced_i:
+                    ep_bufs[env_i]["forced"][idx] = True
+                    total_forced += 1
+                if done_i:
+                    window_closed[env_i] = True
+                    last_non_wait[env_i] = False
+                    if (
+                        int(res.faults[env_i]) == 0
+                        and not bool(res.truncated[env_i])
+                        and len(ep_bufs[env_i]["actions"]) > 0
+                    ):
+                        winner = int(res.infos[env_i, winner_idx])
+                        completed.append(
+                            _episode_from_buffer(
+                                ep_bufs[env_i],
+                                gamma=cfg.gamma,
+                                decision_ticks=cfg.decision_ticks,
+                                winner=winner,
+                                own_seat=seat_i,
+                                draw_code=env.schema.winner_draw,
+                                opp_kind=env_opp_kind[env_i],
+                            )
+                        )
+                    ep_bufs[env_i] = _make_empty_buf()
+                    env_opp_kind[env_i] = str(rng.choice(opp_names, p=opp_probs))
+                else:
+                    last_non_wait[env_i] = (full_actions[env_i, seat_i] != ACTION_WAIT) and (
+                        not forced_i
+                    )
+
+            for k in range(1, sub_steps):
+                if len(completed) >= cfg.episodes:
+                    break
+                full_actions = np.zeros((num_envs, 2), dtype=np.int32)
+                if k < max_chain and np.any(last_non_wait & (~window_closed)):
+                    obs_sub = env.observations
+                    masks_sub = env.masks
+                    resetting_now = env.resetting
+                    active_list: list[int] = []
+                    for env_i in np.flatnonzero(last_non_wait & (~window_closed)):
+                        seat_i = int(own_seats[env_i])
+                        if not resetting_now[env_i] and bool(
+                            masks_sub[env_i, seat_i, 1:].any()
+                        ):
+                            active_list.append(int(env_i))
+                    active_envs = np.asarray(active_list, dtype=np.int64)
+                else:
+                    active_envs = np.empty(0, dtype=np.int64)
+
+                next_non_wait = np.zeros(num_envs, dtype=bool)
+                if len(active_envs) > 0:
+                    seats_a = own_seats[active_envs]
+                    enc_sub = encoder.encode_batch(
+                        obs_sub[active_envs, seats_a],
+                        masks_sub[active_envs, seats_a],
+                        delay_pending=delay_feat[active_envs, seats_a],
+                        opp_obs=obs_sub[active_envs, 1 - seats_a],
+                    )
+                    for row, env_i in enumerate(active_envs):
+                        seat_i = int(own_seats[env_i])
+                        act_j = int(
+                            teacher(
+                                obs_sub[env_i, seat_i],
+                                masks_sub[env_i, seat_i],
+                                teacher_rngs[env_i],
+                            )
+                        )
+                        open_idx[env_i] = _append_step(ep_bufs[env_i], enc_sub, row, act_j)
+                        full_actions[env_i, seat_i] = act_j
+                        total_decisions += 1
+                        if act_j != ACTION_WAIT:
+                            total_plays += 1
+                            next_non_wait[env_i] = True
+                last_non_wait = next_non_wait
+
+                res = env.step(full_actions)
+                delay_feat = res.delay_pending
+                shaped_rewards, _ = reward_shaper.step(
+                    res.observations,
+                    res.rewards,
+                    res.dones,
+                    res.truncated,
+                    res.faults,
+                    res.reset_flags,
+                    res.elixir_leaked,
+                    res.inactivity_stall,
+                )
+
+                for env_i in range(num_envs):
+                    if (
+                        window_closed[env_i]
+                        or not bool(res.valid_mask[env_i])
+                        or open_idx[env_i] < 0
+                    ):
+                        last_non_wait[env_i] = False
+                        continue
+                    seat_i = int(own_seats[env_i])
+                    idx = int(open_idx[env_i])
+                    forced_i = bool(res.forced_action[env_i, seat_i])
+                    done_i = bool(res.dones[env_i])
+                    ep_bufs[env_i]["rewards"][idx] += float(shaped_rewards[env_i, seat_i])
+                    ep_bufs[env_i]["dt_ticks"][idx] += int(res.dt_ticks)
+                    if done_i:
+                        ep_bufs[env_i]["dones"][idx] = 1.0
+                    if forced_i:
+                        ep_bufs[env_i]["forced"][idx] = True
+                        total_forced += 1
+                    if done_i:
+                        window_closed[env_i] = True
+                        last_non_wait[env_i] = False
+                        if (
+                            int(res.faults[env_i]) == 0
+                            and not bool(res.truncated[env_i])
+                            and len(ep_bufs[env_i]["actions"]) > 0
+                        ):
+                            winner = int(res.infos[env_i, winner_idx])
+                            completed.append(
+                                _episode_from_buffer(
+                                    ep_bufs[env_i],
+                                    gamma=cfg.gamma,
+                                    decision_ticks=cfg.decision_ticks,
+                                    winner=winner,
+                                    own_seat=seat_i,
+                                    draw_code=env.schema.winner_draw,
+                                    opp_kind=env_opp_kind[env_i],
+                                )
+                            )
+                        ep_bufs[env_i] = _make_empty_buf()
+                        env_opp_kind[env_i] = str(rng.choice(opp_names, p=opp_probs))
+                    elif forced_i:
+                        last_non_wait[env_i] = False
+    finally:
+        if owns_env:
+            env.close()
+
+    completed = completed[: cfg.episodes]
+    wins = sum(1 for e in completed if e["outcome"] == "win")
+    by_opp: dict[str, list[float]] = {}
+    for e in completed:
+        by_opp.setdefault(str(e["opp_kind"]), []).append(float(e["won"]))
+    stats: dict[str, Any] = {
+        "raw_episodes": len(completed),
+        "wins": wins,
+        "win_rate": float(wins / max(1, len(completed))),
+        "play_rate": float(total_plays / max(1, total_decisions)),
+        "forced_rate": float(total_forced / max(1, total_decisions)),
+        "mean_ep_len": float(
+            np.mean([len(e["actions"]) for e in completed]) if completed else 0.0
+        ),
+        "elapsed_s": float(time.time() - t0),
+    }
+    for k, vals in by_opp.items():
+        stats[f"win_rate_{k}"] = float(np.mean(vals))
+        stats[f"episodes_{k}"] = len(vals)
+    return completed, stats
+
+
+def _pack_streams(
+    episodes: list[dict[str, Any]],
+    batch_episodes: int,
+    rng: np.random.Generator,
+) -> tuple[dict[str, np.ndarray], int]:
+    """Pack shuffled episodes into `B` length-balanced streams with exact boundary dones."""
+    bsz = min(max(1, int(batch_episodes)), len(episodes))
+    perm = rng.permutation(len(episodes))
+    stream_eps: list[list[dict[str, Any]]] = [[] for _ in range(bsz)]
+    stream_lens = [0 for _ in range(bsz)]
+    for idx in perm:
+        ep = episodes[int(idx)]
+        b = int(np.argmin(stream_lens))
+        stream_eps[b].append(ep)
+        stream_lens[b] += len(ep["actions"])
+
+    t_max = max(stream_lens)
+    ex = episodes[0]
+    streams: dict[str, np.ndarray] = {}
+    for k in _ENCODER_KEYS:
+        arr = ex[k]
+        streams[k] = np.zeros((t_max, bsz, *arr.shape[1:]), dtype=arr.dtype)
+    # Safe non-empty default masks on padded tail steps
+    streams["type_mask"][..., 0] = True
+    streams["slot_mask"][..., 0] = True
+    streams["tile_mask"][..., 0] = True
+
+    streams["actions"] = np.zeros((t_max, bsz), dtype=np.int64)
+    streams["returns"] = np.zeros((t_max, bsz), dtype=np.float32)
+    streams["dones"] = np.ones((t_max, bsz), dtype=np.float32)
+    streams["valid"] = np.zeros((t_max, bsz), dtype=bool)
+
+    for b in range(bsz):
+        cur = 0
+        for ep in stream_eps[b]:
+            t_ep = len(ep["actions"])
+            sl = slice(cur, cur + t_ep)
+            for k in _ENCODER_KEYS:
+                streams[k][sl, b] = ep[k]
+            streams["actions"][sl, b] = ep["actions"]
+            streams["returns"][sl, b] = ep["returns"]
+            streams["dones"][sl, b] = ep["dones"]
+            streams["valid"][sl, b] = ep["valid"]
+            cur += t_ep
+    return streams, t_max
+
+
+def _dist_fp32(dist: ActionDist) -> ActionDist:
+    return ActionDist(
+        type_logits=dist.type_logits.float(),
+        slot_logits=dist.slot_logits.float(),
+        tile_logits=dist.tile_logits.float(),
+        type_mask=dist.type_mask,
+        slot_mask=dist.slot_mask,
+        tile_mask=dist.tile_mask,
+    )
+
+
+def train_bc_warmstart(
+    cfg: BCWarmstartConfig,
+    *,
+    model: DilatedResNetGRU | None = None,
+    model_config: DilatedResNetGRUConfig | None = None,
+    env: CrforgeVecEnv | None = None,
+    encoder: ObsEncoder | None = None,
+    reward_cfg: RewardConfig | None = None,
+    out_path: str | Path | None = None,
+    device: str | torch.device = "auto",
+) -> dict[str, Any]:
+    """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
+    if device == "auto":
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            dev = torch.device("mps")
+        else:
+            dev = torch.device("cpu")
+    else:
+        dev = torch.device(device)
+
+    owns_env = env is None
+    if env is None:
+        env_cfg = EnvConfig(
+            num_envs=cfg.num_envs,
+            threads=cfg.threads,
+            decision_ticks=cfg.decision_ticks,
+            fast_chain_ticks=cfg.fast_chain_ticks,
+            max_fast_chain=cfg.max_fast_chain,
+            level=cfg.level,
+            tower_level=cfg.tower_level,
+            max_ticks=cfg.max_ticks,
+            inactivity_limit_seconds=cfg.inactivity_limit_seconds,
+            inactivity_mode=cfg.inactivity_mode,
+            force_opening_play=cfg.force_opening_play,
+            opening_trigger_elixir=cfg.opening_trigger_elixir,
+            opening_cycle_max_cost=cfg.opening_cycle_max_cost,
+            delay=DelayWrapperConfig(
+                enabled=cfg.extra_delay_enabled,
+                min_ticks=cfg.extra_delay_min_ticks,
+                max_ticks=cfg.extra_delay_max_ticks,
+                decision_ticks=cfg.decision_ticks,
+            ),
+            jvm_heap=cfg.jvm_heap,
+            seed=cfg.seed,
+            install=cfg.install,
+            tables=cfg.tables,
+        )
+        env = CrforgeVecEnv(env_cfg)
+
+    try:
+        if encoder is None:
+            card_stats = CardStatsTable(env.tables_dir)
+            encoder = ObsEncoder(env.schema, env.vb.vocabulary, card_stats)
+
+        if model is None:
+            mcfg = model_config or DilatedResNetGRUConfig()
+            model = DilatedResNetGRU(encoder.card_stats_matrix, mcfg).to(dev)
+        else:
+            model = model.to(dev)
+
+        raw_episodes, collect_stats = collect_teacher_episodes(
+            cfg, env=env, encoder=encoder, reward_cfg=reward_cfg
+        )
+        if not raw_episodes:
+            raise RuntimeError("collect_teacher_episodes returned 0 completed episodes")
+
+        episodes = (
+            augment_episodes_with_mirror(raw_episodes) if cfg.mirror_augment else list(raw_episodes)
+        )
+        total_steps_approx = sum(len(e["actions"]) for e in episodes)
+        bsz = min(max(1, int(cfg.batch_episodes)), len(episodes))
+        est_chunks_per_epoch = max(
+            1, math.ceil(total_steps_approx / max(1, bsz * int(cfg.seq_len)))
+        )
+        total_optim_steps = max(1, int(cfg.epochs) * est_chunks_per_epoch)
+
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+        )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total_optim_steps, eta_min=0.1 * cfg.lr
+        )
+        rng = np.random.default_rng(cfg.seed + 999)
+        seq_len = max(1, int(cfg.seq_len))
+        optim_step = 0
+
+        print(
+            f"[BC] collected={len(raw_episodes)} eps ({len(episodes)} post-mirror, "
+            f"teacher_wr={collect_stats['win_rate'] * 100:.1f}%, "
+            f"play={collect_stats['play_rate'] * 100:.1f}%, "
+            f"forced={collect_stats['forced_rate'] * 100:.2f}%, "
+            f"{collect_stats['elapsed_s']:.1f}s)",
+            flush=True,
+        )
+
+        epoch_history: list[dict[str, float]] = []
+        for epoch in range(1, max(1, int(cfg.epochs)) + 1):
+            ep_t0 = time.time()
+            model.train()
+            streams, t_max = _pack_streams(episodes, bsz, rng)
+            hx = model.init_hidden(bsz, dev)
+
+            sum_loss = 0.0
+            sum_type = 0.0
+            sum_slot = 0.0
+            sum_tile = 0.0
+            sum_vf = 0.0
+            sum_vo = 0.0
+            n_chunks = 0
+
+            for t0 in range(0, t_max, seq_len):
+                t1 = min(t_max, t0 + seq_len)
+                cur_t = t1 - t0
+                seq_obs = {
+                    k: torch.from_numpy(streams[k][t0:t1]).to(dev) for k in _ENCODER_KEYS
+                }
+                acts_t = torch.from_numpy(streams["actions"][t0:t1]).to(dev)
+                rets_t = torch.from_numpy(streams["returns"][t0:t1]).to(dev)
+                dones_t = torch.from_numpy(streams["dones"][t0:t1]).to(dev)
+                valid_t = torch.from_numpy(streams["valid"][t0:t1]).to(dev)
+
+                dist_raw, v_obs_t, v_full_t, next_hx = model.forward_sequence(
+                    seq_obs, hx, dones_t, include_critic_full=True
+                )
+                hx = next_hx.detach()
+
+                if not bool(valid_t.any()):
+                    continue
+
+                dist = _dist_fp32(dist_raw)
+                acts_flat = acts_t.reshape(cur_t * bsz)
+                valid_flat = valid_t.reshape(cur_t * bsz)
+                rets_flat = rets_t.reshape(cur_t * bsz).float()
+                vo_flat = v_obs_t.reshape(cur_t * bsz).float()
+                assert v_full_t is not None
+                vf_flat = v_full_t.reshape(cur_t * bsz).float()
+
+                _, lp_t_ch, lp_s_ch, lp_tl_ch, _, _, _ = (
+                    model.action_head.evaluate_actions_parts(dist, acts_flat)
+                )
+
+                valid_f = valid_flat.float()
+                valid_cnt = valid_f.sum().clamp_min(1.0)
+                policy_valid = valid_flat & (dist.type_mask.sum(dim=-1) > 1)
+                if bool(policy_valid.any()):
+                    pv_f = policy_valid.float()
+                    pos_w = torch.where(
+                        acts_flat != ACTION_WAIT,
+                        torch.full_like(pv_f, float(cfg.type_play_pos_weight)),
+                        torch.ones_like(pv_f),
+                    )
+                    w_type = pv_f * pos_w
+                    type_nll = (-lp_t_ch * w_type).sum() / w_type.sum().clamp_min(1.0)
+                else:
+                    type_nll = torch.zeros((), device=dev, dtype=torch.float32)
+
+                is_play = valid_flat & (acts_flat >= ACTION_PLAY_CARD) & (
+                    acts_flat < FIRST_ABILITY_ACTION
+                )
+                slot_multi = is_play & (dist.slot_mask.sum(dim=-1) > 1)
+                if bool(slot_multi.any()):
+                    sm_f = slot_multi.float()
+                    slot_nll = (-lp_s_ch * sm_f).sum() / sm_f.sum().clamp_min(1.0)
+                else:
+                    slot_nll = torch.zeros((), device=dev, dtype=torch.float32)
+
+                if bool(is_play.any()):
+                    pl_f = is_play.float()
+                    tile_nll = (-lp_tl_ch * pl_f).sum() / pl_f.sum().clamp_min(1.0)
+                else:
+                    tile_nll = torch.zeros((), device=dev, dtype=torch.float32)
+
+                rets_obs = rets_flat.clamp(-1.0, 1.0)
+                vf_loss = 0.5 * ((vf_flat - rets_flat).pow(2) * valid_f).sum() / valid_cnt
+                vo_loss = 0.5 * ((vo_flat - rets_obs).pow(2) * valid_f).sum() / valid_cnt
+
+                loss = (
+                    cfg.type_loss_weight * type_nll
+                    + cfg.slot_loss_weight * slot_nll
+                    + cfg.tile_loss_weight * tile_nll
+                    + cfg.value_coef * vf_loss
+                    + cfg.v_obs_coef * vo_loss
+                )
+
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+                if optim_step < total_optim_steps:
+                    scheduler.step()
+                    optim_step += 1
+
+                sum_loss += float(loss.item())
+                sum_type += float(type_nll.item())
+                sum_slot += float(slot_nll.item())
+                sum_tile += float(tile_nll.item())
+                sum_vf += float(vf_loss.item())
+                sum_vo += float(vo_loss.item())
+                n_chunks += 1
+
+            denom = max(1, n_chunks)
+            ep_metrics = {
+                "epoch": float(epoch),
+                "loss": sum_loss / denom,
+                "type_nll": sum_type / denom,
+                "slot_nll": sum_slot / denom,
+                "tile_nll": sum_tile / denom,
+                "vf_loss": sum_vf / denom,
+                "vo_loss": sum_vo / denom,
+                "elapsed_s": float(time.time() - ep_t0),
+            }
+            epoch_history.append(ep_metrics)
+            print(
+                f"[BC epoch {epoch}/{cfg.epochs}] "
+                f"loss={ep_metrics['loss']:.4f} "
+                f"type_nll={ep_metrics['type_nll']:.3f} "
+                f"slot_nll={ep_metrics['slot_nll']:.3f} "
+                f"tile_nll={ep_metrics['tile_nll']:.3f} "
+                f"vf={ep_metrics['vf_loss']:.3f} vo={ep_metrics['vo_loss']:.3f} "
+                f"({ep_metrics['elapsed_s']:.1f}s)",
+                flush=True,
+            )
+
+        raw_out = out_path if out_path is not None else cfg.out_path
+        target_ckpt = Path(raw_out).expanduser().resolve()
+        target_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model_state": model.state_dict(),
+            "model_config": model.config.to_dict(),
+            "bc_config": asdict(cfg),
+            "vocab_names": list(env.vocab_names),
+            "metadata": env.vb.metadata,
+            "encoder_version": ENCODER_VERSION,
+            "update": 0,
+            "env_steps": 0,
+            "metrics": {
+                "bc_teacher_wr": float(collect_stats["win_rate"]),
+                "bc_final_loss": float(epoch_history[-1]["loss"]),
+                "bc_type_nll": float(epoch_history[-1]["type_nll"]),
+                "bc_slot_nll": float(epoch_history[-1]["slot_nll"]),
+                "bc_tile_nll": float(epoch_history[-1]["tile_nll"]),
+            },
+        }
+        torch.save(payload, target_ckpt)
+        return {
+            "checkpoint_path": str(target_ckpt),
+            "collect_stats": collect_stats,
+            "epochs": epoch_history,
+            "total_episodes": len(episodes),
+        }
+    finally:
+        if owns_env:
+            env.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="SearchTeacher BC warm-start for RoyaleEngine")
+    parser.add_argument("--episodes", type=int, default=160)
+    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--decision-ticks", type=int, default=10)
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--out", type=str, default="runs/bc_init.pt")
+    parser.add_argument("--device", type=str, default="auto")
+    args = parser.parse_args(argv)
+
+    cfg = BCWarmstartConfig(
+        enabled=True,
+        episodes=args.episodes,
+        epochs=args.epochs,
+        lr=args.lr,
+        decision_ticks=args.decision_ticks,
+        num_envs=args.num_envs,
+        threads=args.threads,
+        seed=args.seed,
+        out_path=args.out,
+    )
+    mcfg = DilatedResNetGRUConfig.smoke() if args.smoke else DilatedResNetGRUConfig()
+    mcfg.wait_bias = 0.0
+    train_bc_warmstart(cfg, model_config=mcfg, out_path=args.out, device=args.device)
+
+
+if __name__ == "__main__":
+    main()
