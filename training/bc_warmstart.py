@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gc
 import math
 import os
 import time
@@ -174,9 +175,25 @@ def _episode_from_buffer(
     return ep
 
 
+_COMPACT_DTYPES: dict[str, Any] = {
+    "grid_base": np.float16,
+    "grid_friendly_ids": np.int16,
+    "grid_enemy_ids": np.int16,
+}
+_RUNTIME_DTYPES: dict[str, Any] = {
+    "grid_base": np.float32,
+    "grid_friendly_ids": np.int64,
+    "grid_enemy_ids": np.int64,
+}
+
+
 def mirror_episode(ep: dict[str, Any]) -> dict[str, Any]:
     """Create the exact left-right horizontally mirrored twin of a teacher episode."""
-    mirrored = mirror_dict_np(ep, mask=None)
+    ep_up = dict(ep)
+    for k, dt in _RUNTIME_DTYPES.items():
+        if k in ep_up:
+            ep_up[k] = np.asarray(ep_up[k], dtype=dt)
+    mirrored = mirror_dict_np(ep_up, mask=None)
     mirrored["actions"] = mirror_actions_np(ep["actions"])
     mirrored["returns"] = np.array(ep["returns"], copy=True)
     mirrored["dones"] = np.array(ep["dones"], copy=True)
@@ -213,7 +230,12 @@ def _append_step(
     action: int,
 ) -> int:
     for k in _ENCODER_KEYS:
-        buf[k].append(np.array(getattr(enc_batch, k)[row], copy=True))
+        arr = np.asarray(getattr(enc_batch, k)[row])
+        dt = _COMPACT_DTYPES.get(k)
+        if dt is not None:
+            buf[k].append(arr.astype(dt, copy=True))
+        else:
+            buf[k].append(np.array(arr, copy=True))
     buf["actions"].append(int(action))
     buf["rewards"].append(0.0)
     buf["dt_ticks"].append(0)
@@ -627,51 +649,89 @@ def collect_teacher_episodes(
     return completed, stats
 
 
-def _pack_streams(
-    episodes: list[dict[str, Any]],
+def _plan_streams(
+    raw_episodes: list[dict[str, Any]],
+    ep_specs: list[tuple[int, bool]],
     batch_episodes: int,
     rng: np.random.Generator,
-) -> tuple[dict[str, np.ndarray], int]:
-    """Pack shuffled episodes into `B` length-balanced streams with exact boundary dones."""
-    bsz = min(max(1, int(batch_episodes)), len(episodes))
-    perm = rng.permutation(len(episodes))
-    stream_eps: list[list[dict[str, Any]]] = [[] for _ in range(bsz)]
+) -> tuple[list[list[tuple[int, bool, int, int]]], int]:
+    """Plan shuffled `(ep_idx, do_mirror, start_t, end_t)` intervals across `B` balanced streams."""
+    bsz = min(max(1, int(batch_episodes)), len(ep_specs))
+    perm = rng.permutation(len(ep_specs))
+    stream_plans: list[list[tuple[int, bool, int, int]]] = [[] for _ in range(bsz)]
     stream_lens = [0 for _ in range(bsz)]
     for idx in perm:
-        ep = episodes[int(idx)]
+        ep_idx, do_mirror = ep_specs[int(idx)]
         b = int(np.argmin(stream_lens))
-        stream_eps[b].append(ep)
-        stream_lens[b] += len(ep["actions"])
+        st = stream_lens[b]
+        en = st + len(raw_episodes[ep_idx]["actions"])
+        stream_plans[b].append((ep_idx, do_mirror, st, en))
+        stream_lens[b] = en
+    return stream_plans, max(stream_lens)
 
-    t_max = max(stream_lens)
-    ex = episodes[0]
-    streams: dict[str, np.ndarray] = {}
+
+def _extract_stream_chunk(
+    raw_episodes: list[dict[str, Any]],
+    stream_plans: list[list[tuple[int, bool, int, int]]],
+    t0: int,
+    t1: int,
+    *,
+    cursors: list[int] | None = None,
+) -> dict[str, np.ndarray]:
+    """Materialize one `(cur_t, B, ...)` training chunk with on-the-fly mirroring."""
+    cur_t = t1 - t0
+    bsz = len(stream_plans)
+    ex = raw_episodes[0]
+    chunk: dict[str, np.ndarray] = {}
     for k in _ENCODER_KEYS:
         arr = ex[k]
-        streams[k] = np.zeros((t_max, bsz, *arr.shape[1:]), dtype=arr.dtype)
-    # Safe non-empty default masks on padded tail steps
-    streams["type_mask"][..., 0] = True
-    streams["slot_mask"][..., 0] = True
-    streams["tile_mask"][..., 0] = True
+        dt = _RUNTIME_DTYPES.get(k, arr.dtype)
+        chunk[k] = np.zeros((cur_t, bsz, *arr.shape[1:]), dtype=dt)
+    chunk["type_mask"][..., 0] = True
+    chunk["slot_mask"][..., 0] = True
+    chunk["tile_mask"][..., 0] = True
 
-    streams["actions"] = np.zeros((t_max, bsz), dtype=np.int64)
-    streams["returns"] = np.zeros((t_max, bsz), dtype=np.float32)
-    streams["dones"] = np.ones((t_max, bsz), dtype=np.float32)
-    streams["valid"] = np.zeros((t_max, bsz), dtype=bool)
+    chunk["actions"] = np.zeros((cur_t, bsz), dtype=np.int64)
+    chunk["returns"] = np.zeros((cur_t, bsz), dtype=np.float32)
+    chunk["dones"] = np.ones((cur_t, bsz), dtype=np.float32)
+    chunk["valid"] = np.zeros((cur_t, bsz), dtype=bool)
 
     for b in range(bsz):
-        cur = 0
-        for ep in stream_eps[b]:
-            t_ep = len(ep["actions"])
-            sl = slice(cur, cur + t_ep)
-            for k in _ENCODER_KEYS:
-                streams[k][sl, b] = ep[k]
-            streams["actions"][sl, b] = ep["actions"]
-            streams["returns"][sl, b] = ep["returns"]
-            streams["dones"][sl, b] = ep["dones"]
-            streams["valid"][sl, b] = ep["valid"]
-            cur += t_ep
-    return streams, t_max
+        plan = stream_plans[b]
+        j = cursors[b] if cursors is not None else 0
+        while j < len(plan) and plan[j][3] <= t0:
+            j += 1
+        if cursors is not None:
+            cursors[b] = j
+        while j < len(plan) and plan[j][2] < t1:
+            ep_idx, do_mirror, st, en = plan[j]
+            ov_s = max(t0, st)
+            ov_e = min(t1, en)
+            dst = slice(ov_s - t0, ov_e - t0)
+            src = slice(ov_s - st, ov_e - st)
+            ep = raw_episodes[ep_idx]
+            if do_mirror:
+                sl_dict = {
+                    k: (
+                        ep[k][src].astype(_RUNTIME_DTYPES[k], copy=False)
+                        if k in _RUNTIME_DTYPES
+                        else ep[k][src]
+                    )
+                    for k in _ENCODER_KEYS
+                }
+                mir_dict = mirror_dict_np(sl_dict, mask=None)
+                for k in _ENCODER_KEYS:
+                    chunk[k][dst, b] = mir_dict[k]
+                chunk["actions"][dst, b] = mirror_actions_np(ep["actions"][src])
+            else:
+                for k in _ENCODER_KEYS:
+                    chunk[k][dst, b] = ep[k][src]
+                chunk["actions"][dst, b] = ep["actions"][src]
+            chunk["returns"][dst, b] = ep["returns"][src]
+            chunk["dones"][dst, b] = ep["dones"][src]
+            chunk["valid"][dst, b] = ep["valid"][src]
+            j += 1
+    return chunk
 
 
 def _dist_fp32(dist: ActionDist) -> ActionDist:
@@ -801,18 +861,17 @@ def train_bc_warmstart(
         if not raw_episodes:
             raise RuntimeError("collect_teacher_episodes returned 0 completed episodes")
 
-        episodes = (
-            augment_episodes_with_mirror(raw_episodes)
-            if collect_cfg.mirror_augment
-            else list(raw_episodes)
-        )
-        total_steps_approx = sum(len(e["actions"]) for e in episodes)
+        ep_specs: list[tuple[int, bool]] = [(i, False) for i in range(len(raw_episodes))]
+        if collect_cfg.mirror_augment:
+            ep_specs.extend((i, True) for i in range(len(raw_episodes)))
+        total_ep_views = len(ep_specs)
+        total_steps_approx = sum(len(raw_episodes[i]["actions"]) for i, _ in ep_specs)
         target_bsz = (
             max(1, int(cfg.batch_episodes) // world_size)
             if is_dist
             else int(cfg.batch_episodes)
         )
-        bsz = min(max(1, target_bsz), len(episodes))
+        bsz = min(max(1, target_bsz), total_ep_views)
         est_chunks_per_epoch = max(
             1, math.ceil(total_steps_approx / max(1, bsz * int(cfg.seq_len)))
         )
@@ -834,7 +893,7 @@ def train_bc_warmstart(
 
         if is_main:
             print(
-                f"[BC] collected={len(raw_episodes)} eps/rank ({len(episodes)} post-mirror/rank, "
+                f"[BC] collected={len(raw_episodes)} eps/rank ({total_ep_views} post-mirror/rank, "
                 f"world={world_size}, teacher_wr={collect_stats['win_rate'] * 100:.1f}%, "
                 f"play={collect_stats['play_rate'] * 100:.1f}%, "
                 f"forced={collect_stats['forced_rate'] * 100:.2f}%, "
@@ -846,7 +905,8 @@ def train_bc_warmstart(
         for epoch in range(1, max(1, int(cfg.epochs)) + 1):
             ep_t0 = time.time()
             model.train()
-            streams, t_max = _pack_streams(episodes, bsz, rng)
+            stream_plans, t_max = _plan_streams(raw_episodes, ep_specs, bsz, rng)
+            cursors = [0] * bsz
             hx = model.init_hidden(bsz, dev)
 
             sum_loss = 0.0
@@ -869,13 +929,14 @@ def train_bc_warmstart(
                 t0 = c_idx * seq_len
                 t1 = min(t_max, t0 + seq_len)
                 cur_t = t1 - t0
-                seq_obs = {
-                    k: torch.from_numpy(streams[k][t0:t1]).to(dev) for k in _ENCODER_KEYS
-                }
-                acts_t = torch.from_numpy(streams["actions"][t0:t1]).to(dev)
-                rets_t = torch.from_numpy(streams["returns"][t0:t1]).to(dev)
-                dones_t = torch.from_numpy(streams["dones"][t0:t1]).to(dev)
-                valid_t = torch.from_numpy(streams["valid"][t0:t1]).to(dev)
+                chunk = _extract_stream_chunk(
+                    raw_episodes, stream_plans, t0, t1, cursors=cursors
+                )
+                seq_obs = {k: torch.from_numpy(chunk[k]).to(dev) for k in _ENCODER_KEYS}
+                acts_t = torch.from_numpy(chunk["actions"]).to(dev)
+                rets_t = torch.from_numpy(chunk["returns"]).to(dev)
+                dones_t = torch.from_numpy(chunk["dones"]).to(dev)
+                valid_t = torch.from_numpy(chunk["valid"]).to(dev)
 
                 dist_raw, v_obs_t, v_full_t, next_hx = model.forward_sequence(
                     seq_obs, hx, dones_t, include_critic_full=True
@@ -1038,11 +1099,13 @@ def train_bc_warmstart(
             torch.save(payload, target_ckpt)
         if is_dist:
             torch_dist.barrier()
+        del raw_episodes
+        gc.collect()
         return {
             "checkpoint_path": str(target_ckpt),
             "collect_stats": collect_stats,
             "epochs": epoch_history,
-            "total_episodes": len(episodes),
+            "total_episodes": total_ep_views,
         }
     finally:
         if owns_env:

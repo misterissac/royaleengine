@@ -462,6 +462,78 @@ def test_pfsp_snap_id_stability_and_v7_regularizers(tmp_path) -> None:
                 assert key in row and np.isfinite(row[key]), f"Missing/non-finite {key}"
 
 
+def test_bc_streaming_chunks_match_mirror_episode() -> None:
+    from training.bc_warmstart import (
+        _ENCODER_KEYS,
+        _extract_stream_chunk,
+        _plan_streams,
+        collect_teacher_episodes,
+        mirror_episode,
+    )
+
+    cfg = BCWarmstartConfig(
+        enabled=True,
+        episodes=2,
+        num_envs=2,
+        threads=1,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        mirror_augment=True,
+        opponent_mix={"random": 1.0},
+        seed=19,
+    )
+    raw_eps, _ = collect_teacher_episodes(cfg)
+    assert len(raw_eps) == 2
+    for ep in raw_eps:
+        assert ep["grid_base"].dtype == np.float16
+        assert ep["grid_friendly_ids"].dtype == np.int16
+        assert ep["grid_enemy_ids"].dtype == np.int16
+
+    ep_specs = [(i, False) for i in range(len(raw_eps))] + [
+        (i, True) for i in range(len(raw_eps))
+    ]
+    rng = np.random.default_rng(123)
+    stream_plans, t_max = _plan_streams(raw_eps, ep_specs, batch_episodes=2, rng=rng)
+    seq_len = 16
+    cursors = [0, 0]
+    chunks: list[dict[str, np.ndarray]] = []
+    for t0 in range(0, t_max, seq_len):
+        t1 = min(t_max, t0 + seq_len)
+        chunks.append(_extract_stream_chunk(raw_eps, stream_plans, t0, t1, cursors=cursors))
+    full = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
+    assert full["grid_base"].dtype == np.float32
+    assert full["grid_friendly_ids"].dtype == np.int64
+    assert full["grid_enemy_ids"].dtype == np.int64
+
+    for b, plan in enumerate(stream_plans):
+        stream_end = plan[-1][3]
+        for ep_idx, do_mirror, st, en in plan:
+            ref = mirror_episode(raw_eps[ep_idx]) if do_mirror else raw_eps[ep_idx]
+            sl = slice(st, en)
+            assert np.array_equal(full["actions"][sl, b], ref["actions"])
+            assert np.array_equal(full["valid"][sl, b], ref["valid"])
+            assert np.allclose(full["returns"][sl, b], ref["returns"], atol=1e-6)
+            assert np.allclose(full["dones"][sl, b], ref["dones"], atol=1e-6)
+            for k in _ENCODER_KEYS:
+                got = full[k][sl, b]
+                exp = ref[k]
+                if k == "grid_base":
+                    assert np.allclose(got, exp.astype(np.float32), atol=1e-3)
+                elif np.issubdtype(got.dtype, np.floating):
+                    assert np.allclose(got, exp, atol=1e-6)
+                else:
+                    assert np.array_equal(got, exp)
+        if stream_end < t_max:
+            tail = slice(stream_end, t_max)
+            assert not np.any(full["valid"][tail, b])
+            assert np.all(full["dones"][tail, b] == 1.0)
+            assert np.all(full["type_mask"][tail, b, 0])
+
+
 def test_distributed_two_rank_bc_and_ppo_gloo(tmp_path) -> None:
     import json
     import os
