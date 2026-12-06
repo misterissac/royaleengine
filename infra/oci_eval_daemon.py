@@ -17,6 +17,7 @@ from eval.micro_tests import MicroTestSuite
 from eval.replay_export import record_match_replay, result_to_dict
 from features.card_stats import CardStatsTable
 from features.encoder import (
+    ENEMY_SEEN_META_DIM,
     GLOBAL_SCALAR_DIM,
     GRID_BASE_CHANNELS,
     HAND_META_DIM,
@@ -72,6 +73,7 @@ def export_checkpoint_to_onnx(
         torch.zeros((1, HAND_SLOTS), dtype=torch.int64),
         torch.zeros((1, 2), dtype=torch.int64),
         torch.zeros((1, 8), dtype=torch.int64),
+        torch.zeros((1, 8, ENEMY_SEEN_META_DIM), dtype=torch.float32),
         torch.ones((1, 4), dtype=torch.bool),
         torch.ones((1, HAND_SLOTS), dtype=torch.bool),
         torch.ones((1, HAND_SLOTS, NUM_TILES), dtype=torch.bool),
@@ -88,6 +90,7 @@ def export_checkpoint_to_onnx(
         "queue_ids",
         "ability_champ_ids",
         "enemy_seen_ids",
+        "enemy_seen_meta",
         "type_mask",
         "slot_mask",
         "tile_mask",

@@ -302,7 +302,7 @@ def test_bc_warmstart_and_kl_anchored_mixed_ppo(tmp_path) -> None:
         model=mcfg,
     )
     with RecurrentPPOLearner(cfg) as learner:
-        # Verify tile_prior_lr_scale throttles ONLY tile_prior_basis (tile_conv/spatial_proj at 1.0x)
+        # Verify tile_prior_lr_scale throttles ONLY tile_prior_basis (tile_conv at 1.0x)
         scaled_names = [
             name
             for name, p in learner.model.named_parameters()
@@ -354,7 +354,9 @@ def test_curriculum_pfsp_snapshots_and_aux_sync(tmp_path) -> None:
         num_minibatches=2,
         update_epochs=1,
         save_every_updates=1,
-        reward=RewardConfig(lambda_stall=0.0, beta_hp=0.30, lambda_leak=0.10, lambda_high_elixir_wait=0.005),
+        reward=RewardConfig(
+            lambda_stall=0.0, beta_hp=0.30, lambda_leak=0.10, lambda_high_elixir_wait=0.005
+        ),
         model=mcfg,
     )
     with RecurrentPPOLearner(cfg) as learner:
@@ -366,6 +368,98 @@ def test_curriculum_pfsp_snapshots_and_aux_sync(tmp_path) -> None:
         assert (tmp_path / "curr_remote" / "metrics.jsonl").is_file()
         for row in hist:
             assert "wr100_search_d0" in row and "wr100_self_snapshot" in row
+
+
+def test_pfsp_snap_id_stability_and_v7_regularizers(tmp_path) -> None:
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v7_ppo"),
+        sync_local_dir=str(tmp_path / "v7_remote"),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=4,
+        threads=2,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opponent="mixed",
+        opponent_mix={"random": 0.4, "scripted": 0.3, "search_d0": 0.3},
+        opponent_curriculum=[
+            {"min_update": 1, "mix": {"scripted": 0.5, "self_snapshot": 0.5}},
+        ],
+        snapshot_interval_updates=1,
+        max_snapshots=2,
+        mirror_augment=True,
+        mirror_kl_coef=0.05,
+        slot_uniform_kl_coef=0.005,
+        bc_warmstart=BCWarmstartConfig(
+            enabled=True,
+            episodes=2,
+            epochs=1,
+            batch_episodes=2,
+            seq_len=16,
+            lr=5e-4,
+            mirror_augment=True,
+            teacher_d1_prob=0.5,
+            slot_label_smoothing=0.05,
+            opponent_mix={"random": 0.5, "scripted": 0.5},
+        ),
+        bc_kl_coef_start=0.05,
+        bc_kl_coef_end=0.0,
+        bc_kl_anneal_updates=2,
+        anchor_refresh_interval=1,
+        anchor_refresh_min_wr=0.0,
+        det_eval_interval=1,
+        det_eval_episodes=2,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=2,
+        update_epochs=1,
+        save_every_updates=1,
+        ent_slot_weight=0.50,
+        entropy_coef_start=0.008,
+        entropy_coef_end=0.002,
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        # Verify PFSP monotonic snap_id dict preserves active env snapshot IDs across pool eviction
+        learner._maybe_push_snapshot()  # sid 0
+        learner.update_step = 2
+        learner._maybe_push_snapshot()  # sid 1
+        assert sorted(learner._snapshot_pool.keys()) == [0, 1]
+        learner._env_snap_id[0] = 0
+        m0 = learner._get_or_load_opp_model(0)
+        assert m0 is not None
+        learner.update_step = 3
+        # sid 2 -> evicts sid 0 from _snapshot_pool, keeps active _opp_models[0]
+        learner._maybe_push_snapshot()
+        assert sorted(learner._snapshot_pool.keys()) == [1, 2]
+        assert 0 in learner._opp_models and learner._get_or_load_opp_model(0) is m0
+        learner._env_snap_id[0] = -1
+        learner._gc_opp_models()
+        assert 0 not in learner._opp_models
+        learner._snapshot_pool.clear()
+        learner._next_snap_id = 0
+        learner.update_step = 0
+
+        hist = learner.train()
+        assert len(hist) == 2
+        assert (tmp_path / "v7_ppo" / "best_det.pt").is_file()
+        assert (tmp_path / "v7_remote" / "best_det.pt").is_file()
+        for row in hist:
+            for key in (
+                "mir_kl",
+                "wr100_min_st",
+                "det_wr_scripted",
+                "det_wr_search_d0",
+                "det_min_wr",
+            ):
+                assert key in row and np.isfinite(row[key]), f"Missing/non-finite {key}"
 
 
 def test_distributed_two_rank_bc_and_ppo_gloo(tmp_path) -> None:
@@ -533,7 +627,9 @@ def main() -> None:
         model, opt, scaler, loss2, max_grad_norm=1.0, use_amp=True, world_size=world_size
     )
     assert stepped2 is True, f"rank {rank} failed to step on finite recovery step"
-    changed = any(not torch.allclose(p, p0) for p, p0 in zip(model.parameters(), init_params, strict=True))
+    changed = any(
+        not torch.allclose(p, p0) for p, p0 in zip(model.parameters(), init_params, strict=True)
+    )
     assert changed
 
     # Verify rank 0 and rank 1 parameters match identically after step 2

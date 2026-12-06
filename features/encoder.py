@@ -1,9 +1,9 @@
 """Vectorized CTDE observation encoder for crforge Schema v4.
 
 Produces strictly Actor-observable inputs (spatial `(B, 24, 32, 18)` + vocab ID maps +
-`(B, 122)` global/hand-summary/dual-ability/FoW-belief vectors) and optional Critic-only
-privileged opponent inputs (`(B, 52)` scalars + opponent card IDs + opponent-tier one-hot)
-for training.
+`(B, 110)` global/hand-summary/dual-ability/FoW-scalar vectors + `(B, 8, 10)` per-seen
+enemy card cycle metadata) and optional Critic-only privileged opponent inputs (`(B, 80)`
+scalars + opponent card IDs + opponent-tier one-hot) for training.
 """
 
 from __future__ import annotations
@@ -21,14 +21,14 @@ from sim.action_space import (
     FactorizedActionSpace,
 )
 from sim.delay_wrapper import EXTRA_PENDING_DIM
-from sim.fog_of_war import OpponentBeliefTracker
+from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker
 
 from .card_stats import CardStatsTable, hero_or_evo_base_name
 
 if TYPE_CHECKING:
     from crforge_env.schema import Schema
 
-ENCODER_VERSION = "v2.0"
+ENCODER_VERSION = "v3.0"
 GRID_BASE_CHANNELS = 24
 HAND_META_DIM = 6
 CORE_GLOBAL_CTX_DIM = 19
@@ -37,18 +37,23 @@ HAND_SUMMARY_DIM = 2 * HAND_META_DIM + 2  # 14
 NATIVE_PENDING_OFFSET = HAND_SUMMARY_OFFSET + HAND_SUMMARY_DIM  # 33
 NATIVE_PENDING_DIM = 16
 EXTRA_PENDING_OFFSET = NATIVE_PENDING_OFFSET + NATIVE_PENDING_DIM  # 49
+ABILITY_STATE_NUM_CLASSES = 15  # crforge ChampionController.STATE_NAMES (0..14)
+ABILITY_SLOT_DIM = 8 + ABILITY_STATE_NUM_CLASSES  # 23
 ABILITY_CTX_START = EXTRA_PENDING_OFFSET + EXTRA_PENDING_DIM  # 61
-ABILITY_CTX_DIM = 18
-ABILITY_CTX_END = ABILITY_CTX_START + ABILITY_CTX_DIM  # 79
-BELIEF_OFFSET = ABILITY_CTX_END  # 79
-BELIEF_DIM = 43
-GLOBAL_SCALAR_DIM = BELIEF_OFFSET + BELIEF_DIM  # 122
+ABILITY_CTX_DIM = 2 * ABILITY_SLOT_DIM  # 46
+ABILITY_CTX_END = ABILITY_CTX_START + ABILITY_CTX_DIM  # 107
+BELIEF_OFFSET = ABILITY_CTX_END  # 107
+BELIEF_DIM = 3
+GLOBAL_SCALAR_DIM = BELIEF_OFFSET + BELIEF_DIM  # 110
+ENEMY_SEEN_META_DIM = 5 + (CYCLE_LENGTH + 1)  # 10: 5 base + 5-way one-hot(cards_until_hand)
 
 PRIV_PENDING_OFFSET = 20
 PRIV_ABILITY_OFFSET = 36
-OPP_TIER_OFFSET = 48
+PRIV_ABILITY_SLOT_DIM = 5 + ABILITY_STATE_NUM_CLASSES  # 20
+PRIV_ABILITY_DIM = 2 * PRIV_ABILITY_SLOT_DIM  # 40
+OPP_TIER_OFFSET = PRIV_ABILITY_OFFSET + PRIV_ABILITY_DIM  # 76
 OPP_TIER_DIM = 4
-PRIV_SCALAR_DIM = OPP_TIER_OFFSET + OPP_TIER_DIM  # 52
+PRIV_SCALAR_DIM = OPP_TIER_OFFSET + OPP_TIER_DIM  # 80
 
 OPP_TIER_INDEX: dict[str, int] = {
     "random": 0,
@@ -62,8 +67,20 @@ OPP_TIER_INDEX: dict[str, int] = {
 
 
 def encode_opp_tier(kind: str) -> int:
-    """Map an opponent policy name into `{0: random/wait, 1: scripted, 2: search, 3: self/other}`."""
+    """Map an opponent policy name into `{0: random/wait, 1: scripted, 2: search, 3: self}`."""
     return OPP_TIER_INDEX.get(str(kind), 3)
+
+
+def _one_hot_ability_state(ab_state: np.ndarray) -> np.ndarray:
+    """One-hot encode `(B, 2)` ChampionController ability_state codes (`0..14`) to `(B, 2, 15)`."""
+    raw = np.asarray(ab_state, dtype=np.int64)
+    bsz, n_slots = raw.shape
+    out = np.zeros((bsz, n_slots, ABILITY_STATE_NUM_CLASSES), dtype=np.float32)
+    safe = np.where((raw >= 0) & (raw < ABILITY_STATE_NUM_CLASSES), raw, 0)
+    b_idx = np.arange(bsz)[:, None]
+    s_idx = np.arange(n_slots)[None, :]
+    out[b_idx, s_idx, safe] = 1.0
+    return out
 
 
 @dataclass
@@ -76,13 +93,14 @@ class EncoderBatch:
     grid_enemy_ids: np.ndarray  # (B, 32, 18) int64 (vocab_id + 1, 0=none)
 
     # Actor-observable global & card ID inputs
-    global_scalars: np.ndarray  # (B, 122) float32
+    global_scalars: np.ndarray  # (B, 110) float32
     hand_meta: np.ndarray  # (B, 4, 6) float32
     hand_ids: np.ndarray  # (B, 4) int64
     next_id: np.ndarray  # (B,) int64
     queue_ids: np.ndarray  # (B, 4) int64
     ability_champ_ids: np.ndarray  # (B, 2) int64
     enemy_seen_ids: np.ndarray  # (B, 8) int64
+    enemy_seen_meta: np.ndarray  # (B, 8, 10) float32
 
     # Action factorized masks
     type_mask: np.ndarray  # (B, 4) bool
@@ -90,7 +108,7 @@ class EncoderBatch:
     tile_mask: np.ndarray  # (B, 4, 576) bool
 
     # Critic-only privileged inputs (None during inference)
-    priv_scalars: np.ndarray | None = None  # (B, 52) float32
+    priv_scalars: np.ndarray | None = None  # (B, 80) float32
     priv_hand_ids: np.ndarray | None = None  # (B, 4) int64
     priv_next_id: np.ndarray | None = None  # (B,) int64
     priv_queue_ids: np.ndarray | None = None  # (B, 4) int64
@@ -112,6 +130,7 @@ class EncoderBatch:
             "queue_ids": torch.from_numpy(self.queue_ids).to(device),
             "ability_champ_ids": torch.from_numpy(self.ability_champ_ids).to(device),
             "enemy_seen_ids": torch.from_numpy(self.enemy_seen_ids).to(device),
+            "enemy_seen_meta": torch.from_numpy(self.enemy_seen_meta).to(device),
             "type_mask": torch.from_numpy(self.type_mask).to(device),
             "slot_mask": torch.from_numpy(self.slot_mask).to(device),
             "tile_mask": torch.from_numpy(self.tile_mask).to(device),
@@ -310,25 +329,28 @@ class ObsEncoder:
         pend_block = np.stack([p_active, p_x * p_active, p_y * p_active, p_t * p_active], axis=-1)
         priv[:, PRIV_PENDING_OFFSET : PRIV_PENDING_OFFSET + 16] = pend_block.reshape(bsz, 16)
 
-        # Opponent dual ability slots (2 x 6 = 12) -> [36:48]
+        # Opponent dual ability slots (2 x 20 = 40) -> [36:76]
         ab_champ = opp[:, self._h_ab_champ]
         ab_unit = opp[:, self._h_ab_unit]
         ab_state = opp[:, self._h_ab_state]
         ab_cd = opp[:, self._h_ab_cd]
         ab_chg = opp[:, self._h_ab_charges]
         ab_cmd = opp[:, self._h_ab_cmd_ticks]
-        ab_block = np.stack(
+        ab_scalars = np.stack(
             [
                 (ab_champ >= 0).astype(np.float32),
                 (ab_unit >= 0).astype(np.float32),
-                np.clip(ab_state.astype(np.float32) / 16.0, 0.0, 1.0),
                 np.clip(ab_cd.astype(np.float32) / 30_000.0, 0.0, 1.0),
                 np.clip(np.maximum(0, ab_chg).astype(np.float32) / 5.0, 0.0, 1.0),
                 np.clip(ab_cmd.astype(np.float32) / 20.0, 0.0, 1.0),
             ],
             axis=-1,
         )
-        priv[:, PRIV_ABILITY_OFFSET : PRIV_ABILITY_OFFSET + 12] = ab_block.reshape(bsz, 12)
+        ab_state_oh = _one_hot_ability_state(ab_state)
+        ab_block = np.concatenate([ab_scalars, ab_state_oh], axis=-1)
+        priv[:, PRIV_ABILITY_OFFSET : PRIV_ABILITY_OFFSET + PRIV_ABILITY_DIM] = ab_block.reshape(
+            bsz, PRIV_ABILITY_DIM
+        )
 
         # Opponent-policy tier one-hot (4) -> [48:52] (strictly Critic V_full only)
         if opp_tier is not None:
@@ -415,7 +437,7 @@ class ObsEncoder:
             np.float32
         )
 
-        # Global scalar tensor (B, 122)
+        # Global scalar tensor (B, 110)
         g = np.zeros((bsz, GLOBAL_SCALAR_DIM), dtype=np.float32)
         ticks = obs[:, self._tick_idx]
         full_bar = np.maximum(1.0, obs[:, self._h_full_bar].astype(np.float32))
@@ -446,7 +468,7 @@ class ObsEncoder:
         # [11..19] towers (6 HPs + 2 king_awake flags populated below from entities)
         g[:, 11:17] = tower_fracs
 
-        # [19..33] slot-permutation-invariant hand summary (mean[6], max[6], min_cost, min_legal_cost)
+        # [19..33] slot-invariant hand summary (mean[6], max[6], min_cost, min_legal_cost)
         deck_raw = obs[:, self._h_deck]
         deck_evo = obs[:, self._h_deck_evo].astype(np.float32)
         hand_evo_prog = np.zeros((bsz, HAND_SLOTS), dtype=np.float32)
@@ -499,15 +521,20 @@ class ObsEncoder:
             dp = np.asarray(delay_pending, dtype=np.float32).reshape(bsz, EXTRA_PENDING_DIM)
             g[:, EXTRA_PENDING_OFFSET : EXTRA_PENDING_OFFSET + EXTRA_PENDING_DIM] = dp
 
-        # [61..79] dual Champion/Hero ability slots (2 x 9 = 18)
+        # [61..107] dual Champion/Hero ability slots (2 x 23 = 46)
         ability_champ_ids = self._to_emb_id(ab_champ_raw, self.vocab_size)
 
-        # [79..122] legal FoW opponent belief (3 + 40 = 43)
+        # [107..110] legal FoW opponent belief scalars + (B, 8, 10) per-seen card cycle meta
         belief = self.belief_tracker.extract_batch(obs)
-        g[:, BELIEF_OFFSET : BELIEF_OFFSET + 3] = belief.scalars
-        g[:, BELIEF_OFFSET + 3 : BELIEF_OFFSET + BELIEF_DIM] = belief.per_seen_features.reshape(
-            bsz, 40
-        )
+        g[:, BELIEF_OFFSET : BELIEF_OFFSET + BELIEF_DIM] = belief.scalars
+        is_seen_mask = belief.seen_ids > 0
+        base5 = belief.per_seen_features * is_seen_mask[:, :, None].astype(np.float32)
+        cuh_onehot = np.zeros((bsz, 8, CYCLE_LENGTH + 1), dtype=np.float32)
+        cuh_idx = np.clip(belief.cards_until_hand, 0, CYCLE_LENGTH)
+        b_idx_seen = np.arange(bsz)[:, None]
+        s_idx_seen = np.arange(8)[None, :]
+        cuh_onehot[b_idx_seen, s_idx_seen, cuh_idx] = is_seen_mask.astype(np.float32)
+        enemy_seen_meta = np.concatenate([base5, cuh_onehot], axis=-1).astype(np.float32)
 
         # Entity rasterization onto (32, 18) grid + king_awake + ability unit coordinates
         ent_start = self.schema.header_ints
@@ -657,21 +684,23 @@ class ObsEncoder:
                     enemy_prio[b, r_idx, c_idx] = prio
                     grid_enemy_ids[b, r_idx, c_idx] = emb_id
 
-        # Populate dual Champion/Hero ability slots [61..79]
-        ab_features = np.stack(
+        # Populate dual Champion/Hero ability slots [61..107]
+        ab_scalars = np.stack(
             [
                 (ab_champ_raw >= 0).astype(np.float32),
                 ab_unit_pos[:, :, 0],
                 ab_unit_pos[:, :, 1],
                 ab_unit_pos[:, :, 2],
-                np.clip(ab_state.astype(np.float32) / 16.0, 0.0, 1.0),
                 np.clip(ab_cd.astype(np.float32) / 30_000.0, 0.0, 1.0),
                 np.clip(np.maximum(0, ab_chg).astype(np.float32) / 5.0, 0.0, 1.0),
                 np.clip(ab_cmd.astype(np.float32) / 20.0, 0.0, 1.0),
                 fact_masks.type_mask[:, 2:4].astype(np.float32),
             ],
             axis=-1,
-        )  # (B, 2, 9)
+        )  # (B, 2, 8)
+        ab_features = np.concatenate(
+            [ab_scalars, _one_hot_ability_state(ab_state)], axis=-1
+        )  # (B, 2, 23)
         g[:, ABILITY_CTX_START:ABILITY_CTX_END] = ab_features.reshape(bsz, ABILITY_CTX_DIM)
 
         next_id = self._to_emb_id(obs[:, self._h_next_card], self.vocab_size)
@@ -692,6 +721,7 @@ class ObsEncoder:
             queue_ids=queue_ids,
             ability_champ_ids=ability_champ_ids,
             enemy_seen_ids=belief.seen_ids,
+            enemy_seen_meta=enemy_seen_meta,
             type_mask=fact_masks.type_mask,
             slot_mask=fact_masks.slot_mask,
             tile_mask=fact_masks.tile_mask,

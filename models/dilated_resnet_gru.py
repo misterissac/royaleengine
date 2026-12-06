@@ -13,6 +13,7 @@ from features.encoder import (
     ABILITY_CTX_END,
     ABILITY_CTX_START,
     CORE_GLOBAL_CTX_DIM,
+    ENEMY_SEEN_META_DIM,
     GLOBAL_SCALAR_DIM,
     GRID_BASE_CHANNELS,
     HAND_META_DIM,
@@ -162,6 +163,7 @@ class _OnnxExportWrapper(nn.Module):
         queue_ids: torch.Tensor,
         ability_champ_ids: torch.Tensor,
         enemy_seen_ids: torch.Tensor,
+        enemy_seen_meta: torch.Tensor,
         type_mask: torch.Tensor,
         slot_mask: torch.Tensor,
         tile_mask: torch.Tensor,
@@ -178,6 +180,7 @@ class _OnnxExportWrapper(nn.Module):
             "queue_ids": queue_ids,
             "ability_champ_ids": ability_champ_ids,
             "enemy_seen_ids": enemy_seen_ids,
+            "enemy_seen_meta": enemy_seen_meta,
             "type_mask": type_mask,
             "slot_mask": slot_mask,
             "tile_mask": tile_mask,
@@ -223,8 +226,16 @@ class DilatedResNetGRU(nn.Module):
             nn.SiLU(),
         )
 
-        # Global input: 122 scalars + hand_set(2*hand_embed_dim) + next(40) + queue_mean(40) + ab(2*40) + seen(40)
-        in_global = GLOBAL_SCALAR_DIM + 2 * c.hand_embed_dim + 5 * d_card
+        # Permutation-invariant DeepSets encoder for seen enemy cards + cycle distance metadata
+        self.enemy_seen_enc = nn.Sequential(
+            nn.Linear(d_card + ENEMY_SEEN_META_DIM, c.hand_embed_dim),
+            nn.SiLU(),
+            nn.Linear(c.hand_embed_dim, c.hand_embed_dim),
+            nn.SiLU(),
+        )
+
+        # Global input: 110 scalars + hand(2*E) + next(40) + queue(40) + ab(2*40) + seen(2*E)
+        in_global = GLOBAL_SCALAR_DIM + 4 * c.hand_embed_dim + 4 * d_card
         self.global_encoder = nn.Sequential(
             nn.LayerNorm(in_global),
             nn.Linear(in_global, c.global_dim),
@@ -298,7 +309,19 @@ class DilatedResNetGRU(nn.Module):
         next_feat = self.card_encoder(batch["next_id"])  # (N, 40)
         queue_mean = self._mean_card_set(batch["queue_ids"])  # (N, 40)
         ab_feats = self.card_encoder(batch["ability_champ_ids"]).flatten(1)  # (N, 80)
-        seen_mean = self._mean_card_set(batch["enemy_seen_ids"])  # (N, 40)
+
+        seen_ids = batch["enemy_seen_ids"]  # (N, 8)
+        seen_feats = self.card_encoder(seen_ids)  # (N, 8, 40)
+        seen_meta = batch["enemy_seen_meta"].to(dtype=seen_feats.dtype)  # (N, 8, 10)
+        seen_h = self.enemy_seen_enc(torch.cat([seen_feats, seen_meta], dim=-1))  # (N, 8, E)
+        seen_present = (seen_ids > 0).to(dtype=seen_h.dtype).unsqueeze(-1)  # (N, 8, 1)
+        seen_count = seen_present.sum(dim=1)  # (N, 1)
+        seen_mean = (seen_h * seen_present).sum(dim=1) / seen_count.clamp(min=1.0)
+        seen_max_raw = torch.where(
+            seen_present > 0.5, seen_h, torch.full_like(seen_h, -1e4)
+        ).amax(dim=1)
+        seen_max = torch.where(seen_count > 0.5, seen_max_raw, torch.zeros_like(seen_max_raw))
+        seen_set = torch.cat([seen_mean, seen_max], dim=-1)  # (N, 2*E)
 
         global_in = torch.cat(
             [
@@ -307,7 +330,7 @@ class DilatedResNetGRU(nn.Module):
                 next_feat,
                 queue_mean,
                 ab_feats,
-                seen_mean,
+                seen_set,
             ],
             dim=-1,
         )

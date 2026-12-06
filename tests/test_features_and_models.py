@@ -10,10 +10,15 @@ from crforge_env import LadderConfig, VectorBattle
 from features.card_stats import NUM_CARD_STATS, CardStatsTable
 from features.encoder import (
     ABILITY_CTX_START,
+    ABILITY_SLOT_DIM,
+    ABILITY_STATE_NUM_CLASSES,
+    ENEMY_SEEN_META_DIM,
     EXTRA_PENDING_OFFSET,
     GLOBAL_SCALAR_DIM,
     GRID_BASE_CHANNELS,
     OPP_TIER_OFFSET,
+    PRIV_ABILITY_OFFSET,
+    PRIV_ABILITY_SLOT_DIM,
     ObsEncoder,
 )
 from features.mirror import (
@@ -311,12 +316,15 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
             d_high, _, _, _ = model_sens.forward_step(t_in_high, model_sens.init_hidden(1, "cpu"))
             assert not torch.allclose(d_low.type_logits, d_high.type_logits)
 
-            # Verify type_head sensitivity to ability context [61:79]
+        # Verify type_head sensitivity to ability context [61:107] (with one-hot ability_state)
         t_ab_off = {k: v.clone() for k, v in t_in.items()}
         t_ab_on = {k: v.clone() for k, v in t_in.items()}
-        t_ab_on["global_scalars"][:, ABILITY_CTX_START : ABILITY_CTX_START + 9] = torch.tensor(
-            [1.0, 1.0, 0.5, 0.6, 0.1, 0.0, 0.2, 0.0, 1.0]
-        )
+        ab_on_vec = torch.zeros(ABILITY_SLOT_DIM, dtype=torch.float32)
+        ab_on_vec[:8] = torch.tensor([1.0, 1.0, 0.5, 0.6, 0.0, 0.2, 0.0, 1.0])
+        ab_on_vec[8 + 2] = 1.0  # Ready (code 2)
+        t_ab_on["global_scalars"][
+            :, ABILITY_CTX_START : ABILITY_CTX_START + ABILITY_SLOT_DIM
+        ] = ab_on_vec
         t_ab_on["type_mask"][:, 2] = True
         with torch.no_grad():
             d_ab_off, _, _, _ = model_sens.forward_step(t_ab_off, model_sens.init_hidden(1, "cpu"))
@@ -359,6 +367,8 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         )
         assert model_det.critic_head.v_obs_head[0].weight.grad is not None
         assert torch.any(model_det.critic_head.v_obs_head[0].weight.grad != 0.0)
+        assert model_det.critic_head.v_obs_head[1].weight.grad is not None
+        assert torch.any(model_det.critic_head.v_obs_head[1].weight.grad != 0.0)
 
         # Verify opponent-tier one-hot in priv_scalars alters V_full while preserving Actor & V_obs
         batch_t0 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=0)
@@ -377,6 +387,65 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert torch.equal(dt0.slot_logits, dt1.slot_logits)
         assert torch.equal(vot0, vot1)
         assert not torch.allclose(vft0, vft1)
+
+        # Verify one-hot ability_state encoding in Actor global_scalars & Critic priv_scalars
+        obs_ab = obs0.copy()
+        obs_ab[vb.schema.header["ability_state"][0]] = 2  # Ready
+        obs_ab[vb.schema.header["ability_state"][1]] = 8  # OnCooldown
+        opp_ab = obs1.copy()
+        opp_ab[vb.schema.header["ability_state"][0]] = 10  # ChampionCasting
+        opp_ab[vb.schema.header["ability_state"][1]] = 99  # out-of-range -> clamped to 0
+        b_ab = enc.encode_batch(obs_ab, mask0, opp_obs=opp_ab, opp_tier=0)
+        s0_oh = b_ab.global_scalars[0, ABILITY_CTX_START + 8 : ABILITY_CTX_START + ABILITY_SLOT_DIM]
+        s1_oh = b_ab.global_scalars[
+            0, ABILITY_CTX_START + ABILITY_SLOT_DIM + 8 : ABILITY_CTX_START + 2 * ABILITY_SLOT_DIM
+        ]
+        assert s0_oh.shape == (ABILITY_STATE_NUM_CLASSES,)
+        assert float(s0_oh.sum()) == pytest.approx(1.0) and float(s0_oh[2]) == 1.0
+        assert float(s1_oh.sum()) == pytest.approx(1.0) and float(s1_oh[8]) == 1.0
+        p0_oh = b_ab.priv_scalars[
+            0, PRIV_ABILITY_OFFSET + 5 : PRIV_ABILITY_OFFSET + PRIV_ABILITY_SLOT_DIM
+        ]
+        p1_oh = b_ab.priv_scalars[
+            0,
+            PRIV_ABILITY_OFFSET + PRIV_ABILITY_SLOT_DIM + 5 : PRIV_ABILITY_OFFSET
+            + 2 * PRIV_ABILITY_SLOT_DIM,
+        ]
+        assert float(p0_oh.sum()) == pytest.approx(1.0) and float(p0_oh[10]) == 1.0
+        assert float(p1_oh.sum()) == pytest.approx(1.0) and float(p1_oh[0]) == 1.0
+
+        # Verify enemy_seen_meta shape, permutation invariance over seen slots, & cycle sensitivity
+        assert b_ab.enemy_seen_meta.shape == (1, 8, ENEMY_SEEN_META_DIM)
+        t_seen = {k: v.clone() for k, v in t_in.items()}
+        t_seen["enemy_seen_ids"] = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]], dtype=torch.long)
+        meta_a = torch.zeros((1, 8, ENEMY_SEEN_META_DIM), dtype=torch.float32)
+        # Card 0: out of cycle (4 cards until hand -> index 5+4=9)
+        meta_a[0, 0] = torch.tensor([1.0, 0.0, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        # Card 1: 1 card until hand (index 5+1=6)
+        meta_a[0, 1] = torch.tensor([1.0, 0.0, 0.25, 0.2, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0])
+        # Card 2: back in hand (0 cards until hand -> index 5+0=5)
+        meta_a[0, 2] = torch.tensor([1.0, 1.0, 0.0, 0.4, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        t_seen["enemy_seen_meta"] = meta_a
+
+        seen_perm = torch.tensor([2, 0, 5, 1, 4, 3, 7, 6], dtype=torch.long)
+        t_seen_perm = {k: v.clone() for k, v in t_seen.items()}
+        t_seen_perm["enemy_seen_ids"] = t_seen["enemy_seen_ids"][:, seen_perm]
+        t_seen_perm["enemy_seen_meta"] = t_seen["enemy_seen_meta"][:, seen_perm]
+
+        t_seen_shift = {k: v.clone() for k, v in t_seen.items()}
+        meta_shift = meta_a.clone()
+        meta_shift[0, 0] = torch.tensor([1.0, 1.0, 0.0, 0.1, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        t_seen_shift["enemy_seen_meta"] = meta_shift
+
+        hx_seen = model_sens.init_hidden(1, "cpu")
+        with torch.no_grad():
+            d_sa, vo_sa, _, _ = model_sens.forward_step(t_seen, hx_seen)
+            d_sp, vo_sp, _, _ = model_sens.forward_step(t_seen_perm, hx_seen)
+            d_ss, _, _, _ = model_sens.forward_step(t_seen_shift, hx_seen)
+        assert torch.allclose(d_sa.type_logits, d_sp.type_logits, atol=1e-5)
+        assert torch.allclose(d_sa.slot_logits, d_sp.slot_logits, atol=1e-5)
+        assert torch.allclose(vo_sa, vo_sp, atol=1e-5)
+        assert not torch.allclose(d_sa.type_logits, d_ss.type_logits)
 
         # With tile_conv zeroed out, static spatial prior is strictly symmetric across lanes
         with torch.no_grad():
@@ -441,6 +510,8 @@ def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -
         batch.global_scalars[:, 16] = 0.95
         batch.global_scalars[0, ABILITY_CTX_START + 1] = 1.0
         batch.global_scalars[0, ABILITY_CTX_START + 2] = 0.25
+        batch.global_scalars[0, ABILITY_CTX_START + ABILITY_SLOT_DIM + 1] = 1.0
+        batch.global_scalars[0, ABILITY_CTX_START + ABILITY_SLOT_DIM + 2] = 0.20
         batch.grid_base[0, 9, 10, 4] = 0.4
 
         mir = mirror_encoder_batch_np(batch)
@@ -455,6 +526,9 @@ def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -
         assert float(mir.global_scalars[0, EXTRA_PENDING_OFFSET + 9]) == pytest.approx(14.0 / 17.0)
         assert float(mir.global_scalars[1, EXTRA_PENDING_OFFSET + 9]) == pytest.approx(0.0)
         assert float(mir.global_scalars[0, ABILITY_CTX_START + 2]) == pytest.approx(0.75)
+        assert float(
+            mir.global_scalars[0, ABILITY_CTX_START + ABILITY_SLOT_DIM + 2]
+        ) == pytest.approx(0.80)
         assert float(mir.grid_base[0, 9, 10, 13]) == pytest.approx(-0.4)
 
         for key in ("grid_base", "global_scalars", "priv_scalars"):

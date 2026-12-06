@@ -550,8 +550,9 @@ class CrforgeVecEnv:
                             continue
                         cid = int(obs_before[i, seat, self._hand_card_idx + sl])
                         if 0 <= cid < n_vocab and not bool(self._is_spell_vocab[cid]):
+                            slot_start = 1 + sl * NUM_TILES
                             if np.any(
-                                eff_masks_before[i, seat, 1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES]
+                                eff_masks_before[i, seat, slot_start : slot_start + NUM_TILES]
                             ):
                                 legal_non_spell += 1
                     if legal_non_spell >= 2:

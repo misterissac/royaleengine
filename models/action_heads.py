@@ -99,7 +99,7 @@ class FactorizedActionHead(nn.Module):
         hand_summary_dim = 2 * hand_meta_dim + 2
 
         # Stage 1: Action type (WAIT, PLAY_CARD, CHAMP_ABILITY_0, CHAMP_ABILITY_1)
-        # Conditioned on normalized GRU state + match/elixir/tower/ability ctx + invariant hand summary
+        # Conditioned on normalized GRU state + match/elixir/tower/ability ctx + hand summary
         self.type_norm = nn.LayerNorm(gru_dim)
         self.type_mlp = nn.Sequential(
             nn.Linear(gru_dim + TYPE_GLOBAL_CTX_DIM + hand_summary_dim, 64),

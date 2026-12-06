@@ -31,15 +31,19 @@ class DualCriticHead(nn.Module):
         self.priv_scalar_dim = priv_scalar_dim
         self.hidden_dim = hidden_dim
 
-        # Observable-only value head (bounded [-1, 1])
+        # Observable-only value head (bounded [-1, 1], 2-layer MLP with LayerNorm)
+        v_obs_hidden = max(hidden_dim, 128)
         self.v_obs_head = nn.Sequential(
-            nn.Linear(gru_dim, hidden_dim),
+            nn.LayerNorm(gru_dim),
+            nn.Linear(gru_dim, v_obs_hidden),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 1),
+            nn.Linear(v_obs_hidden, v_obs_hidden),
+            nn.SiLU(),
+            nn.Linear(v_obs_hidden, 1),
             nn.Tanh(),
         )
-        nn.init.orthogonal_(self.v_obs_head[2].weight, gain=0.1)
-        nn.init.zeros_(self.v_obs_head[2].bias)
+        nn.init.orthogonal_(self.v_obs_head[5].weight, gain=0.1)
+        nn.init.zeros_(self.v_obs_head[5].bias)
 
         # Privileged opponent feature encoder:
         # 2 hand pooled (mean, max) + 1 next + 1 queue_mean + 1 deck_mean + 2 ability_champ = 7

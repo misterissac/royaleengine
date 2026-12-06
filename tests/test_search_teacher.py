@@ -109,7 +109,7 @@ def test_search_teacher_d0_beats_random(crforge_paths) -> None:
     assert wins >= 3, f"Expected SearchTeacher(depth=0) to dominate random, won {wins}/{episodes}"
 
 
-def test_search_teacher_d0_hog_at_4_elixir_and_gated_ability(crforge_paths) -> None:
+def test_search_teacher_d0_hog_gating_and_gated_ability(crforge_paths) -> None:
     inst, tbl = crforge_paths
     stats = CardStatsTable(tbl)
     rng = np.random.default_rng(123)
@@ -130,8 +130,12 @@ def test_search_teacher_d0_hog_at_4_elixir_and_gated_ability(crforge_paths) -> N
             slots0=list(HOG_26_EQ.slots),
             slots1=list(META_OPPONENT_DECKS[0].slots),
         )
-        # Wait until elixir reaches ~4.5 and check HogRider is scored above WAIT when in hand
-        for _ in range(35):
+        # At 4.0..4.9 elixir with equal opp elixir and no support, don't blindly slam HogRider;
+        # once elixir >= 5.0 with no threats/buildings, HogRider is proposed in [3.5, 4.2].
+        hog_id = vb.card_id("HogRider")
+        checked_low = False
+        checked_high = False
+        for _ in range(45):
             vb.actions[0, 0] = s.wait
             vb.actions[0, 1] = s.wait
             vb.step()
@@ -139,14 +143,20 @@ def test_search_teacher_d0_hog_at_4_elixir_and_gated_ability(crforge_paths) -> N
             mask = vb.masks[0, 0]
             elix = int(s.field(obs, "elixir"))
             hand = [int(x) for x in s.field(obs, "hand_card")]
-            hog_id = vb.card_id("HogRider")
-            if 40_000 <= elix < 60_000 and hog_id in hand and int(s.field(obs, "play_open_in_ticks")) == 0:
+            if hog_id in hand and int(s.field(obs, "play_open_in_ticks")) == 0:
                 hog_sl = hand.index(hog_id)
                 if teacher._slot_has_open(mask, s, hog_sl):
                     cands = teacher.propose_candidates(obs, mask, rng)
-                    top_act = cands[0][0]
-                    assert 1 + hog_sl * 576 <= top_act < 1 + (hog_sl + 1) * 576
-                    break
+                    top_act, top_score = cands[0]
+                    if 40_000 <= elix < 50_000 and not checked_low:
+                        assert top_act == s.wait
+                        checked_low = True
+                    elif elix >= 50_000:
+                        assert 1 + hog_sl * 576 <= top_act < 1 + (hog_sl + 1) * 576
+                        assert 3.5 <= top_score <= 4.2
+                        checked_high = True
+                        break
+        assert checked_high
 
         # Verify gated ability does NOT beat WAIT when MightyMiner is healthy and alone on own half
         mm_id = vb.card_id("MightyMiner")

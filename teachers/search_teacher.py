@@ -244,8 +244,13 @@ class SearchTeacher:
                         dx = enemy_chars[:, e["x"]].astype(np.int64) - ux
                         dy = enemy_chars[:, e["y"]].astype(np.int64) - uy
                         nearby_enemies = int((dx * dx + dy * dy <= 4500 * 4500).sum())
-                    # Use lane-switch/hero ability only when low HP, swarmed, or deep with defender nearby
-                    if uhp < 0.45 or nearby_enemies >= 2 or (uy > 16_000 and nearby_enemies >= 1):
+                    # Use lane-switch/hero ability when low HP, swarmed, or deep across river
+                    if (
+                        uhp < 0.45
+                        or nearby_enemies >= 2
+                        or (uy > 16_000 and (nearby_enemies >= 1 or uhp < 0.70))
+                        or (uy > 20_000 and uhp < 0.85)
+                    ):
                         score = 4.5 + 0.5 * nearby_enemies
             _add(ab_act, score)
 
@@ -385,8 +390,16 @@ class SearchTeacher:
                         3.4 + 0.2 * costs[sl],
                     )
 
-        # Launch attack when elixir is healthy (4.0+ for fast cycle pressure) or to prevent leaking
-        if (elixir >= 40_000 and len(threats) == 0) or elixir >= 60_000:
+        # Launch attack when elixir is healthy (>= 5.0, or >= 4.0 w/ support/lead) or near 10
+        enemy_elixir = int(s.field(observation, "enemy_elixir"))
+        elixir_lead = elixir - enemy_elixir
+        has_support = len(own_attackers) > 0
+        can_attack = (
+            (elixir >= 50_000 and len(threats) == 0)
+            or (elixir >= 40_000 and len(threats) == 0 and (has_support or elixir_lead >= 15_000))
+            or elixir >= 65_000
+        )
+        if can_attack:
             for sl, cid in enumerate(hand):
                 if not self._slot_has_open(mask, s, sl):
                     continue
@@ -397,10 +410,14 @@ class SearchTeacher:
                         if elixir >= 60_000:
                             _add(self._nearest_open_tile(mask, s, sl, bridge_col, 1), 4.1)
                     else:
-                        _add(
-                            self._nearest_open_tile(mask, s, sl, bridge_col, 14),
-                            4.4 if elixir < 60_000 else 4.5,
-                        )
+                        if elixir < 50_000 and enemy_elixir >= 70_000 and not has_support:
+                            continue
+                        hog_score = 3.6 if elixir < 60_000 else 3.9
+                        if has_support or elixir_lead >= 20_000:
+                            hog_score += 0.2
+                        if len(enemy_buildings) > 0:
+                            hog_score -= 0.8
+                        _add(self._nearest_open_tile(mask, s, sl, bridge_col, 14), hog_score)
                 elif elixir >= 85_000 and self.card_types.get(cid) in ("troop", "building"):
                     row = 1 if self.card_types.get(cid) == "troop" else 10
                     col = bridge_col if self.card_types.get(cid) == "troop" else 8

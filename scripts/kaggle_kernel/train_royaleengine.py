@@ -166,14 +166,25 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v6")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v6")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v7")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v7")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
+    n_cpus = os.cpu_count() or 0
+    use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()
+    use_ddp = (n_gpus >= 2) and (
+        use_ddp_env in ("1", "true", "yes") or (use_ddp_env == "" and n_cpus >= 8)
+    )
 
     cfg_path = workdir / cfg_rel
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     cfg["device"] = "cuda" if n_gpus > 0 else "cpu"
+    if use_ddp:
+        env_sec = dict(cfg.get("env") or {})
+        ppo_sec = dict(cfg.get("ppo") or {})
+        if int(env_sec.get("num_envs", 32)) // n_gpus < 32:
+            ppo_sec["num_minibatches"] = max(1, int(ppo_sec.get("num_minibatches", 2)) // n_gpus)
+            cfg["ppo"] = ppo_sec
     sync_cfg = dict(cfg.get("checkpoint_sync") or {})
     sync_cfg["sync_backend"] = "hf"
     sync_cfg["sync_hf_repo_id"] = hf_repo_id
@@ -185,7 +196,7 @@ def main() -> int:
     run_cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
     out_dir = Path(f"/kaggle/working/runs/{run_name}")
-    if n_gpus >= 2:
+    if use_ddp:
         cmd = [
             sys.executable,
             "-u",
@@ -221,7 +232,7 @@ def main() -> int:
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    if n_gpus >= 2:
+    if use_ddp:
         env.setdefault("NCCL_IB_DISABLE", "1")
         env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         env.setdefault("OMP_NUM_THREADS", "1")

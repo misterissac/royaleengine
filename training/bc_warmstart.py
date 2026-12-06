@@ -41,6 +41,7 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "queue_ids",
     "ability_champ_ids",
     "enemy_seen_ids",
+    "enemy_seen_meta",
     "type_mask",
     "slot_mask",
     "tile_mask",
@@ -70,12 +71,14 @@ class BCWarmstartConfig:
     slot_loss_weight: float = 1.5
     tile_loss_weight: float = 0.25
     type_play_pos_weight: float = 1.5
+    slot_label_smoothing: float = 0.05
     max_grad_norm: float = 2.0
     mirror_augment: bool = True
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
     teacher_depth: int = 0
+    teacher_d1_prob: float = 0.0
     use_meta_pool: bool = True
 
     # Environment defaults (overridden by PPOConfig when triggered inside PPO warm-start)
@@ -266,6 +269,12 @@ def collect_teacher_episodes(
 
     reward_shaper = RewardShaper(env.schema, env.num_envs, reward_cfg or RewardConfig())
     teacher = SearchTeacher(depth=cfg.teacher_depth, card_stats=encoder.card_stats).bind(env.vb)
+    use_d1_mix = cfg.teacher_depth == 0 and float(cfg.teacher_d1_prob) > 0.0
+    teacher_d1 = (
+        SearchTeacher(depth=1, card_stats=encoder.card_stats).bind(env.vb)
+        if use_d1_mix
+        else None
+    )
     opp_fns = _build_opp_callables(env.vb, encoder.card_stats)
     opp_names, opp_probs = _normalize_mix(cfg.opponent_mix)
     ab_cmd_idx = np.asarray(env.schema.header["ability_command_ticks"], dtype=np.int64)
@@ -286,6 +295,10 @@ def collect_teacher_episodes(
     teacher_rngs = [np.random.default_rng(cfg.seed + 1000 + i) for i in range(num_envs)]
     opp_rngs = [np.random.default_rng(cfg.seed + 2000 + i) for i in range(num_envs)]
     env_opp_kind = [str(rng.choice(opp_names, p=opp_probs)) for _ in range(num_envs)]
+    env_use_d1 = [
+        bool(rng.random() < float(cfg.teacher_d1_prob)) if teacher_d1 is not None else False
+        for _ in range(num_envs)
+    ]
 
     vb_ticks = env.vb_decision_ticks
     macro_ticks = max(1, int(cfg.decision_ticks))
@@ -295,6 +308,7 @@ def collect_teacher_episodes(
 
     ep_bufs = [_make_empty_buf() for _ in range(num_envs)]
     completed: list[dict[str, Any]] = []
+    d1_episodes = 0
     total_decisions = 0
     total_plays = 0
     total_forced = 0
@@ -330,22 +344,37 @@ def collect_teacher_episodes(
                 )
                 if cfg.teacher_depth > 0:
                     acts_v = teacher.act_batch(env.vb, valid_envs, seats_v, teacher_rngs[0])
+                elif teacher_d1 is not None:
+                    d1_mask = np.asarray([env_use_d1[int(ei)] for ei in valid_envs], dtype=bool)
+                    d1_map: dict[int, int] = {}
+                    if np.any(d1_mask):
+                        d1_envs = valid_envs[d1_mask]
+                        d1_acts = teacher_d1.act_batch(
+                            env.vb, d1_envs, seats_v[d1_mask], teacher_rngs[0]
+                        )
+                        d1_map = {
+                            int(ei): int(act_v)
+                            for ei, act_v in zip(d1_envs, d1_acts, strict=True)
+                        }
+                    acts_v = None
                 else:
+                    d1_map = {}
                     acts_v = None
                 for row, env_i in enumerate(valid_envs):
                     seat_i = int(own_seats[env_i])
                     opp_s = 1 - seat_i
-                    act_i = (
-                        int(acts_v[row])
-                        if acts_v is not None
-                        else int(
+                    if acts_v is not None:
+                        act_i = int(acts_v[row])
+                    elif int(env_i) in d1_map:
+                        act_i = d1_map[int(env_i)]
+                    else:
+                        act_i = int(
                             teacher(
                                 obs_all[env_i, seat_i],
                                 masks_all[env_i, seat_i],
                                 teacher_rngs[env_i],
                             )
                         )
-                    )
                     open_idx[env_i] = _append_step(ep_bufs[env_i], enc_v, row, act_i)
                     full_actions[env_i, seat_i] = act_i
                     total_decisions += 1
@@ -395,6 +424,8 @@ def collect_teacher_episodes(
                         and len(ep_bufs[env_i]["actions"]) > 0
                     ):
                         winner = int(res.infos[env_i, winner_idx])
+                        if env_use_d1[env_i]:
+                            d1_episodes += 1
                         completed.append(
                             _episode_from_buffer(
                                 ep_bufs[env_i],
@@ -408,6 +439,11 @@ def collect_teacher_episodes(
                         )
                     ep_bufs[env_i] = _make_empty_buf()
                     env_opp_kind[env_i] = str(rng.choice(opp_names, p=opp_probs))
+                    env_use_d1[env_i] = (
+                        bool(rng.random() < float(cfg.teacher_d1_prob))
+                        if teacher_d1 is not None
+                        else False
+                    )
                 else:
                     last_non_wait[env_i] = (full_actions[env_i, seat_i] != ACTION_WAIT) and (
                         not forced_i
@@ -456,21 +492,39 @@ def collect_teacher_episodes(
                     )
                     if cfg.teacher_depth > 0:
                         acts_a = teacher.act_batch(env.vb, active_envs, seats_a, teacher_rngs[0])
+                        d1_sub_map: dict[int, int] = {}
+                    elif teacher_d1 is not None:
+                        d1_sub_mask = np.asarray(
+                            [env_use_d1[int(ei)] for ei in active_envs], dtype=bool
+                        )
+                        d1_sub_map = {}
+                        if np.any(d1_sub_mask):
+                            d1_sub_envs = active_envs[d1_sub_mask]
+                            d1_sub_acts = teacher_d1.act_batch(
+                                env.vb, d1_sub_envs, seats_a[d1_sub_mask], teacher_rngs[0]
+                            )
+                            d1_sub_map = {
+                                int(ei): int(act_v)
+                                for ei, act_v in zip(d1_sub_envs, d1_sub_acts, strict=True)
+                            }
+                        acts_a = None
                     else:
+                        d1_sub_map = {}
                         acts_a = None
                     for row, env_i in enumerate(active_envs):
                         seat_i = int(own_seats[env_i])
-                        act_j = (
-                            int(acts_a[row])
-                            if acts_a is not None
-                            else int(
+                        if acts_a is not None:
+                            act_j = int(acts_a[row])
+                        elif int(env_i) in d1_sub_map:
+                            act_j = d1_sub_map[int(env_i)]
+                        else:
+                            act_j = int(
                                 teacher(
                                     obs_sub[env_i, seat_i],
                                     masks_sub[env_i, seat_i],
                                     teacher_rngs[env_i],
                                 )
                             )
-                        )
                         open_idx[env_i] = _append_step(ep_bufs[env_i], enc_sub, row, act_j)
                         full_actions[env_i, seat_i] = act_j
                         total_decisions += 1
@@ -521,6 +575,8 @@ def collect_teacher_episodes(
                             and len(ep_bufs[env_i]["actions"]) > 0
                         ):
                             winner = int(res.infos[env_i, winner_idx])
+                            if env_use_d1[env_i]:
+                                d1_episodes += 1
                             completed.append(
                                 _episode_from_buffer(
                                     ep_bufs[env_i],
@@ -534,10 +590,17 @@ def collect_teacher_episodes(
                             )
                         ep_bufs[env_i] = _make_empty_buf()
                         env_opp_kind[env_i] = str(rng.choice(opp_names, p=opp_probs))
+                        env_use_d1[env_i] = (
+                            bool(rng.random() < float(cfg.teacher_d1_prob))
+                            if teacher_d1 is not None
+                            else False
+                        )
                     elif forced_i:
                         last_non_wait[env_i] = False
     finally:
         teacher.close()
+        if teacher_d1 is not None:
+            teacher_d1.close()
         if owns_env:
             env.close()
 
@@ -548,6 +611,7 @@ def collect_teacher_episodes(
         by_opp.setdefault(str(e["opp_kind"]), []).append(float(e["won"]))
     stats: dict[str, Any] = {
         "raw_episodes": len(completed),
+        "d1_episodes": d1_episodes,
         "wins": wins,
         "win_rate": float(wins / max(1, len(completed))),
         "play_rate": float(total_plays / max(1, total_decisions)),
@@ -628,7 +692,11 @@ def _dist_info() -> tuple[int, int]:
 
 
 def _broadcast_model(model: nn.Module, src: int = 0) -> None:
-    if not (torch_dist.is_available() and torch_dist.is_initialized() and torch_dist.get_world_size() > 1):
+    if not (
+        torch_dist.is_available()
+        and torch_dist.is_initialized()
+        and torch_dist.get_world_size() > 1
+    ):
         return
     for p in model.parameters():
         torch_dist.broadcast(p.data, src=src)
@@ -739,7 +807,11 @@ def train_bc_warmstart(
             else list(raw_episodes)
         )
         total_steps_approx = sum(len(e["actions"]) for e in episodes)
-        target_bsz = max(1, int(cfg.batch_episodes) // world_size) if is_dist else int(cfg.batch_episodes)
+        target_bsz = (
+            max(1, int(cfg.batch_episodes) // world_size)
+            if is_dist
+            else int(cfg.batch_episodes)
+        )
         bsz = min(max(1, target_bsz), len(episodes))
         est_chunks_per_epoch = max(
             1, math.ceil(total_steps_approx / max(1, bsz * int(cfg.seq_len)))
@@ -857,7 +929,19 @@ def train_bc_warmstart(
                 slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
                 if bool(slot_multi.any()):
                     sm_f = slot_multi.float()
-                    slot_nll = (-lp_s_ch * sm_f).sum() / sm_f.sum().clamp_min(1.0)
+                    eps_ls = float(cfg.slot_label_smoothing)
+                    if eps_ls > 0.0:
+                        _, lp_slot_all, _ = model.action_head._log_probs(dist_f)
+                        safe_lp_s = torch.where(
+                            dist_f.slot_mask, lp_slot_all, torch.zeros_like(lp_slot_all)
+                        )
+                        mean_legal_lp = safe_lp_s.sum(dim=-1) / dist_f.slot_mask.float().sum(
+                            dim=-1
+                        ).clamp_min(1.0)
+                        slot_loss_vec = -((1.0 - eps_ls) * lp_s_ch + eps_ls * mean_legal_lp)
+                    else:
+                        slot_loss_vec = -lp_s_ch
+                    slot_nll = (slot_loss_vec * sm_f).sum() / sm_f.sum().clamp_min(1.0)
                 else:
                     slot_nll = torch.zeros((), device=dev, dtype=torch.float32)
 

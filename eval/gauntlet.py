@@ -258,6 +258,7 @@ class PolicyWrapper:
             "queue_ids": batch.queue_ids,
             "ability_champ_ids": batch.ability_champ_ids,
             "enemy_seen_ids": batch.enemy_seen_ids,
+            "enemy_seen_meta": batch.enemy_seen_meta,
             "type_mask": batch.type_mask,
             "slot_mask": batch.slot_mask,
             "tile_mask": batch.tile_mask,
@@ -637,3 +638,228 @@ def run_gauntlet(
         total_faults=tot_f,
         matchups=matchup_results,
     )
+
+
+def run_fast_det_eval(
+    model: DilatedResNetGRU,
+    encoder: ObsEncoder,
+    card_stats: CardStatsTable,
+    device: torch.device,
+    *,
+    episodes_per_opponent: int = 8,
+    decision_ticks: int = 10,
+    fast_chain_ticks: int = 1,
+    max_fast_chain: int = 3,
+    level: int = 11,
+    tower_level: int = 11,
+    seed: int = 20_000,
+    use_amp: bool = False,
+    threads: int = 2,
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+) -> dict[str, float]:
+    """Run a fast vectorized deterministic mini-gauntlet vs ScriptedBot & SearchTeacher(d=0)."""
+    from crforge_env import ScriptedBot
+
+    from teachers.search_teacher import SearchTeacher
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(install, tables)
+    eps = max(1, int(episodes_per_opponent))
+    batch_envs = min(8, eps)
+    use_chain = 0 < int(fast_chain_ticks) < int(decision_ticks)
+    vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
+    sub_steps = max(1, int(decision_ticks) // vb_ticks)
+    max_ch = min(max(1, int(max_fast_chain)), sub_steps)
+    amp_enabled = bool(use_amp and device.type == "cuda")
+
+    was_training = model.training
+    model.eval()
+    teacher = SearchTeacher(depth=0, card_stats=card_stats)
+    opponents: list[tuple[str, Any]] = [
+        ("scripted", ScriptedBot()),
+        ("search_d0", teacher),
+    ]
+    wr_by_opp: dict[str, float] = {}
+
+    try:
+        with VectorBattle(
+            batch_envs,
+            min(max(1, int(threads)), batch_envs),
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(
+                decision_ticks=vb_ticks,
+                level=int(level),
+                tower_level=int(tower_level),
+                max_ticks=0,
+            ),
+            jvm_args=default_jvm_args(),
+        ) as vb:
+            vb.set_autoreset(True)
+            s = vb.schema
+            ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
+            ab_slots = min(s.ability_slots, len(ab_cmd_idx))
+            winner_idx = s.info["winner"]
+
+            for opp_idx, (opp_name, opp_pol) in enumerate(opponents):
+                opp_bind = getattr(opp_pol, "bind", None)
+                if callable(opp_bind):
+                    opp_bind(vb)
+                wins = 0
+                for start_ep in range(0, eps, batch_envs):
+                    n_chunk = min(batch_envs, eps - start_ep)
+                    seeds_list: list[int] = []
+                    d0_list: list[list[str]] = []
+                    d1_list: list[list[str]] = []
+                    sl0_list: list[list[int]] = []
+                    sl1_list: list[list[int]] = []
+                    st0_list: list[SideSetup] = []
+                    st1_list: list[SideSetup] = []
+                    cand_seats = np.zeros(batch_envs, dtype=np.int32)
+                    opp_rngs = [
+                        np.random.default_rng(seed + opp_idx * 1000 + start_ep + i)
+                        for i in range(batch_envs)
+                    ]
+
+                    for i in range(batch_envs):
+                        ep = start_ep + (i if i < n_chunk else 0)
+                        c_seat = ep % 2
+                        cand_seats[i] = c_seat
+                        opp_deck = META_OPPONENT_DECKS[ep % len(META_OPPONENT_DECKS)]
+                        seeds_list.append(seed + opp_idx * 1000 + ep)
+                        if c_seat == 0:
+                            d0_list.append(list(HOG_26_EQ.cards))
+                            sl0_list.append(list(HOG_26_EQ.slots))
+                            st0_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+                            d1_list.append(list(opp_deck.cards))
+                            sl1_list.append(list(opp_deck.slots))
+                            st1_list.append(SideSetup(towers=opp_deck.tower_troop))
+                        else:
+                            d0_list.append(list(opp_deck.cards))
+                            sl0_list.append(list(opp_deck.slots))
+                            st0_list.append(SideSetup(towers=opp_deck.tower_troop))
+                            d1_list.append(list(HOG_26_EQ.cards))
+                            sl1_list.append(list(HOG_26_EQ.slots))
+                            st1_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+
+                    vb.reset(
+                        seeds_list,
+                        d0_list,
+                        d1_list,
+                        slots0=sl0_list,
+                        slots1=sl1_list,
+                        setup0=st0_list,
+                        setup1=st1_list,
+                    )
+                    hx = model.init_hidden(batch_envs, device)
+                    done_ep = np.zeros(batch_envs, dtype=bool)
+                    done_ep[n_chunk:] = True
+                    tick_in_window = 0
+                    cand_chain_cnt = np.zeros(batch_envs, dtype=np.int32)
+                    cand_last_nw = np.zeros(batch_envs, dtype=bool)
+
+                    while not bool(done_ep[:n_chunk].all()):
+                        active = np.flatnonzero(~done_ep)
+                        full_actions = np.zeros((batch_envs, 2), dtype=np.int32)
+                        if tick_in_window == 0:
+                            cand_chain_cnt[active] = 0
+                            cand_last_nw[active] = False
+                            for i in active:
+                                o_seat = 1 - int(cand_seats[i])
+                                full_actions[i, o_seat] = int(
+                                    opp_pol(
+                                        vb.observations[i, o_seat],
+                                        vb.masks[i, o_seat],
+                                        opp_rngs[i],
+                                    )
+                                )
+                            enc = encoder.encode_batch(
+                                vb.observations[active, cand_seats[active]],
+                                vb.masks[active, cand_seats[active]],
+                            )
+                            with torch.no_grad():
+                                with torch.autocast(device_type=device.type, enabled=amp_enabled):
+                                    dist, _, _, next_hx = model.forward_step(
+                                        enc.to_torch(device),
+                                        hx[:, active],
+                                        include_critic_full=False,
+                                    )
+                                acts = model.action_head.greedy(dist).cpu().numpy().astype(np.int32)
+                            hx[:, active] = next_hx.float()
+                            for k_idx, i in enumerate(active):
+                                act_i = int(acts[k_idx])
+                                full_actions[i, int(cand_seats[i])] = act_i
+                                if act_i != ACTION_WAIT:
+                                    cand_last_nw[i] = True
+                                    cand_chain_cnt[i] = 1
+                        else:
+                            chain_list: list[int] = []
+                            if use_chain:
+                                for i in active:
+                                    c_seat = int(cand_seats[i])
+                                    if (
+                                        cand_last_nw[i]
+                                        and cand_chain_cnt[i] < max_ch
+                                        and _has_non_pending_fast_chain(
+                                            vb.observations[i, c_seat],
+                                            vb.masks[i, c_seat],
+                                            ab_cmd_idx,
+                                            ab_slots,
+                                        )
+                                    ):
+                                        chain_list.append(int(i))
+                                    else:
+                                        cand_last_nw[i] = False
+                            if chain_list:
+                                ch_arr = np.asarray(chain_list, dtype=np.int64)
+                                enc_ch = encoder.encode_batch(
+                                    vb.observations[ch_arr, cand_seats[ch_arr]],
+                                    vb.masks[ch_arr, cand_seats[ch_arr]],
+                                )
+                                with torch.no_grad():
+                                    with torch.autocast(
+                                        device_type=device.type, enabled=amp_enabled
+                                    ):
+                                        dist_ch, _, _, next_hx_ch = model.forward_step(
+                                            enc_ch.to_torch(device),
+                                            hx[:, ch_arr],
+                                            include_critic_full=False,
+                                        )
+                                    acts_ch = (
+                                        model.action_head.greedy(dist_ch)
+                                        .cpu()
+                                        .numpy()
+                                        .astype(np.int32)
+                                    )
+                                hx[:, ch_arr] = next_hx_ch.float()
+                                for k_idx, i in enumerate(ch_arr):
+                                    act_i = int(acts_ch[k_idx])
+                                    full_actions[i, int(cand_seats[i])] = act_i
+                                    if act_i != ACTION_WAIT:
+                                        cand_chain_cnt[i] += 1
+                                    else:
+                                        cand_last_nw[i] = False
+
+                        vb.step(full_actions)
+                        tick_in_window = (tick_in_window + 1) % sub_steps
+                        for i in active:
+                            if bool(vb.dones[i]):
+                                done_ep[i] = True
+                                if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
+                                    wins += 1
+
+                wr_by_opp[opp_name] = float(wins) / float(eps)
+    finally:
+        teacher.close()
+        model.train(was_training)
+
+    wr_s = wr_by_opp.get("scripted", 0.0)
+    wr_t = wr_by_opp.get("search_d0", 0.0)
+    return {
+        "det_wr_scripted": wr_s,
+        "det_wr_search_d0": wr_t,
+        "det_min_wr": min(wr_s, wr_t),
+        "det_mean_wr": 0.5 * (wr_s + wr_t),
+        "det_episodes": float(2 * eps),
+    }

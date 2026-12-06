@@ -30,6 +30,7 @@ class OpponentBeliefBatch:
     scalars: np.ndarray  # (B, 3) float32: [enemy_elixir/10, seen_count/8, play_count/50]
     per_seen_features: np.ndarray  # (B, 8, 5) float32 per enemy_seen slot:
     # [is_seen, likely_in_hand (4-card cycle), cards_until_hand/4, ticks_norm, evo_prog]
+    cards_until_hand: np.ndarray  # (B, 8) int64: exact 0..4 for seen cards, -1 for unseen
 
 
 class OpponentBeliefTracker:
@@ -97,6 +98,9 @@ class OpponentBeliefTracker:
         other_plays_since = np.where(is_seen, other_plays_since, 0)
 
         # Universal 4-card cycle (post-Sept 2025: NO 3-card Champion cycle)
+        cards_until_hand_int = np.where(
+            is_seen, np.maximum(0, CYCLE_LENGTH - other_plays_since), -1
+        ).astype(np.int64)
         cards_until_hand = np.where(
             is_seen, np.maximum(0, CYCLE_LENGTH - other_plays_since), CYCLE_LENGTH
         ).astype(np.float32)
@@ -141,4 +145,5 @@ class OpponentBeliefTracker:
             seen_ids=seen_ids,
             scalars=scalars,
             per_seen_features=per_seen,
+            cards_until_hand=cards_until_hand_int,
         )
