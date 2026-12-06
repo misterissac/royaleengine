@@ -9,6 +9,7 @@ from torch import nn
 from torch.distributions import Categorical
 from torch.nn import functional as nn_f
 
+from features.encoder import ABILITY_CTX_DIM, CORE_GLOBAL_CTX_DIM
 from sim.action_space import (
     ACTION_ABILITY_0,
     ACTION_ABILITY_1,
@@ -22,7 +23,7 @@ from sim.action_space import (
     NUM_TILES,
 )
 
-TYPE_GLOBAL_CTX_DIM = 19
+TYPE_GLOBAL_CTX_DIM = CORE_GLOBAL_CTX_DIM + ABILITY_CTX_DIM  # 19 + 18 = 37
 
 
 def _masked_log_softmax(
@@ -83,7 +84,7 @@ class FactorizedActionHead(nn.Module):
         hand_meta_dim: int = 6,
         tile_hidden: int = 32,
         tile_prior_rank: int = 4,
-        spatial_grad_scale: float = 0.15,
+        spatial_grad_scale: float = 0.40,
         wait_bias: float = 1.0,
     ) -> None:
         super().__init__()
@@ -95,12 +96,13 @@ class FactorizedActionHead(nn.Module):
         self.spatial_grad_scale = float(spatial_grad_scale)
 
         cond_dim = gru_dim + card_feat_dim + hand_meta_dim
+        hand_summary_dim = 2 * hand_meta_dim + 2
 
         # Stage 1: Action type (WAIT, PLAY_CARD, CHAMP_ABILITY_0, CHAMP_ABILITY_1)
-        # Conditioned on normalized GRU state + match/elixir/tower context + direct hand_meta
+        # Conditioned on normalized GRU state + match/elixir/tower/ability ctx + invariant hand summary
         self.type_norm = nn.LayerNorm(gru_dim)
         self.type_mlp = nn.Sequential(
-            nn.Linear(gru_dim + TYPE_GLOBAL_CTX_DIM + HAND_SLOTS * hand_meta_dim, 64),
+            nn.Linear(gru_dim + TYPE_GLOBAL_CTX_DIM + hand_summary_dim, 64),
             nn.SiLU(),
         )
         self.type_head = nn.Linear(64, NUM_ACTION_TYPES)
@@ -109,11 +111,16 @@ class FactorizedActionHead(nn.Module):
         with torch.no_grad():
             self.type_head.bias[ACTION_WAIT] = float(wait_bias)
 
-        # Stage 2: Card slot (0..3), conditioned on GRU state + slot card features + slot meta
-        self.slot_head = nn.Sequential(
-            nn.Linear(cond_dim, 96),
+        # Stage 2: Permutation-equivariant DeepSets card slot head (0..3)
+        slot_hidden = 64
+        self.slot_enc = nn.Sequential(
+            nn.Linear(cond_dim, slot_hidden),
             nn.SiLU(),
-            nn.Linear(96, 1),
+        )
+        self.slot_head = nn.Sequential(
+            nn.Linear(slot_hidden * 3, slot_hidden),
+            nn.SiLU(),
+            nn.Linear(slot_hidden, 1),
         )
         nn.init.orthogonal_(self.slot_head[-1].weight, gain=0.1)
         nn.init.zeros_(self.slot_head[-1].bias)
@@ -144,10 +151,12 @@ class FactorizedActionHead(nn.Module):
         nn.init.orthogonal_(self.slot_film.weight, gain=0.1)
         nn.init.zeros_(self.slot_film.bias)
         gn_groups = 4 if tile_hidden % 4 == 0 else (2 if tile_hidden % 2 == 0 else 1)
-        self.tile_conv = nn.Sequential(
+        self.tile_pre = nn.Sequential(
             nn.GroupNorm(gn_groups, tile_hidden),
             nn.SiLU(),
-            nn.Conv2d(tile_hidden, tile_hidden, kernel_size=3, padding=1),
+        )
+        self.tile_conv = nn.Sequential(
+            nn.Conv2d(tile_hidden + 1, tile_hidden, kernel_size=3, padding=1),
             nn.GroupNorm(gn_groups, tile_hidden),
             nn.SiLU(),
             nn.Conv2d(tile_hidden, tile_hidden, kernel_size=3, padding=1),
@@ -193,11 +202,20 @@ class FactorizedActionHead(nn.Module):
             global_ctx = torch.zeros(
                 (bsz, TYPE_GLOBAL_CTX_DIM), device=gru_out.device, dtype=gru_out.dtype
             )
+        hm = hand_meta.to(dtype=gru_out.dtype)
+        hm_mean = hm.mean(dim=1)
+        hm_max = hm.amax(dim=1)
+        hm_min_cost = hm[:, :, 0].amin(dim=1, keepdim=True)
+        hm_legal = hm[:, :, 4] > 0.5
+        hm_min_legal_cost = torch.where(
+            hm_legal, hm[:, :, 0], torch.ones_like(hm[:, :, 0])
+        ).amin(dim=1, keepdim=True)
+        hm_summary = torch.cat([hm_mean, hm_max, hm_min_cost, hm_min_legal_cost], dim=-1)
         type_in = torch.cat(
             [
                 self.type_norm(gru_out),
                 global_ctx.to(dtype=gru_out.dtype),
-                hand_meta.flatten(1).to(dtype=gru_out.dtype),
+                hm_summary,
             ],
             dim=-1,
         )
@@ -205,7 +223,12 @@ class FactorizedActionHead(nn.Module):
 
         gru_exp = gru_out.unsqueeze(1).expand(-1, HAND_SLOTS, -1)
         slot_cond = torch.cat([gru_exp, hand_card_feats, hand_meta], dim=-1)  # (B, 4, cond_dim)
-        slot_logits = self.slot_head(slot_cond).squeeze(-1)  # (B, 4)
+        slot_h = self.slot_enc(slot_cond)
+        slot_h_mean = slot_h.mean(dim=1, keepdim=True).expand_as(slot_h)
+        slot_h_max = slot_h.amax(dim=1, keepdim=True).expand_as(slot_h)
+        slot_logits = self.slot_head(
+            torch.cat([slot_h, slot_h_mean, slot_h_max], dim=-1)
+        ).squeeze(-1)  # (B, 4)
 
         # FiLM modulate CoordConv-augmented spatial feature map per hand slot: (B*4, C, 32, 18)
         spatial_tile = _scale_grad(spatial_map, self.spatial_grad_scale, self.training)
@@ -222,7 +245,11 @@ class FactorizedActionHead(nn.Module):
         )
         gamma, beta = gamma_beta.chunk(2, dim=1)
         modulated = (1.0 + gamma) * base_exp + beta
-        conv_logits = self.tile_conv(modulated).reshape(bsz, HAND_SLOTS, NUM_TILES)
+        slot_tmask = tile_mask.reshape(bsz * HAND_SLOTS, 1, ARENA_ROWS, ARENA_COLS).to(
+            dtype=modulated.dtype
+        )
+        tile_in = torch.cat([self.tile_pre(modulated), slot_tmask], dim=1)
+        conv_logits = self.tile_conv(tile_in).reshape(bsz, HAND_SLOTS, NUM_TILES)
         if self.tile_prior_proj is not None and self.tile_prior_basis is not None:
             full_basis = torch.cat(
                 [self.tile_prior_basis, self.tile_prior_basis[:, :, self._prior_mirror_cols]],
@@ -303,9 +330,9 @@ class FactorizedActionHead(nn.Module):
         lp_tile: torch.Tensor,
         dist: ActionDist,
     ) -> torch.Tensor:
-        """Compute balanced decoupled policy entropy `H_type + 0.15*H_slot + 0.015*H_tile`."""
+        """Compute balanced decoupled policy entropy `H_type + 0.15*H_slot + 0.005*H_tile`."""
         h_type, h_slot, h_tile = self.entropy_components(lp_type, lp_slot, lp_tile, dist)
-        return h_type + 0.15 * h_slot + 0.015 * h_tile
+        return h_type + 0.15 * h_slot + 0.005 * h_tile
 
     def _sample_core(
         self, dist: ActionDist
@@ -450,4 +477,4 @@ class FactorizedActionHead(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate exact factorized log-prob and balanced entropy for `raw_actions`."""
         log_prob, h_type, h_slot, h_tile = self.evaluate_actions_detailed(dist, raw_actions)
-        return log_prob, h_type + 0.15 * h_slot + 0.015 * h_tile
+        return log_prob, h_type + 0.15 * h_slot + 0.005 * h_tile

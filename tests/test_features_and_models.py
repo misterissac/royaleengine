@@ -8,7 +8,14 @@ import torch
 from crforge_env import LadderConfig, VectorBattle
 
 from features.card_stats import NUM_CARD_STATS, CardStatsTable
-from features.encoder import GLOBAL_SCALAR_DIM, GRID_BASE_CHANNELS, ObsEncoder
+from features.encoder import (
+    ABILITY_CTX_START,
+    EXTRA_PENDING_OFFSET,
+    GLOBAL_SCALAR_DIM,
+    GRID_BASE_CHANNELS,
+    OPP_TIER_OFFSET,
+    ObsEncoder,
+)
 from features.mirror import (
     mirror_actions_np,
     mirror_actions_torch,
@@ -304,7 +311,75 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
             d_high, _, _, _ = model_sens.forward_step(t_in_high, model_sens.init_hidden(1, "cpu"))
             assert not torch.allclose(d_low.type_logits, d_high.type_logits)
 
-            # With tile_conv zeroed out, static spatial prior is strictly symmetric across lanes
+            # Verify type_head sensitivity to ability context [61:79]
+        t_ab_off = {k: v.clone() for k, v in t_in.items()}
+        t_ab_on = {k: v.clone() for k, v in t_in.items()}
+        t_ab_on["global_scalars"][:, ABILITY_CTX_START : ABILITY_CTX_START + 9] = torch.tensor(
+            [1.0, 1.0, 0.5, 0.6, 0.1, 0.0, 0.2, 0.0, 1.0]
+        )
+        t_ab_on["type_mask"][:, 2] = True
+        with torch.no_grad():
+            d_ab_off, _, _, _ = model_sens.forward_step(t_ab_off, model_sens.init_hidden(1, "cpu"))
+            d_ab_on, _, _, _ = model_sens.forward_step(t_ab_on, model_sens.init_hidden(1, "cpu"))
+            assert not torch.allclose(d_ab_off.type_logits, d_ab_on.type_logits)
+
+        # Verify exact hand-slot permutation equivariance / invariance
+        perm = torch.tensor([2, 0, 3, 1], dtype=torch.long)
+        inv_perm = torch.argsort(perm)
+        t_perm = {k: v.clone() for k, v in t_in.items()}
+        t_perm["hand_ids"] = t_in["hand_ids"][:, perm]
+        t_perm["hand_meta"] = t_in["hand_meta"][:, perm]
+        t_perm["slot_mask"] = t_in["slot_mask"][:, perm]
+        t_perm["tile_mask"] = t_in["tile_mask"][:, perm]
+        t_perm["priv_hand_ids"] = t_in["priv_hand_ids"][:, perm]
+        hx_perm_test = model_sens.init_hidden(1, "cpu")
+        with torch.no_grad():
+            d_orig, vo_orig, vf_orig, nhx_orig = model_sens.forward_step(
+                t_in, hx_perm_test, include_critic_full=True
+            )
+            d_perm, vo_perm, vf_perm, nhx_perm = model_sens.forward_step(
+                t_perm, hx_perm_test, include_critic_full=True
+            )
+        assert torch.allclose(d_orig.type_logits, d_perm.type_logits, atol=1e-5)
+        assert torch.allclose(vo_orig, vo_perm, atol=1e-5)
+        assert torch.allclose(vf_orig, vf_perm, atol=1e-5)
+        assert torch.allclose(nhx_orig, nhx_perm, atol=1e-5)
+        assert torch.allclose(d_orig.slot_logits[:, perm], d_perm.slot_logits, atol=1e-5)
+        assert torch.allclose(d_orig.tile_logits[:, perm], d_perm.tile_logits, atol=1e-5)
+        assert torch.allclose(d_perm.slot_logits[:, inv_perm], d_orig.slot_logits, atol=1e-5)
+
+        # Verify detach_v_obs=True blocks gradients from v_obs into GRU while training v_obs_head
+        model_det = DilatedResNetGRU(enc.card_stats_matrix, DilatedResNetGRUConfig.smoke()).train()
+        assert model_det.config.detach_v_obs is True
+        _, vo_det, _, _ = model_det.forward_step(t_in, model_det.init_hidden(1, "cpu"))
+        model_det.zero_grad()
+        vo_det.pow(2).sum().backward()
+        assert model_det.gru.weight_ih_l0.grad is None or torch.all(
+            model_det.gru.weight_ih_l0.grad == 0.0
+        )
+        assert model_det.critic_head.v_obs_head[0].weight.grad is not None
+        assert torch.any(model_det.critic_head.v_obs_head[0].weight.grad != 0.0)
+
+        # Verify opponent-tier one-hot in priv_scalars alters V_full while preserving Actor & V_obs
+        batch_t0 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=0)
+        batch_t1 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=1)
+        assert batch_t0.priv_scalars[0, OPP_TIER_OFFSET] == 1.0
+        assert batch_t1.priv_scalars[0, OPP_TIER_OFFSET + 1] == 1.0
+        model_sens.eval()
+        with torch.no_grad():
+            dt0, vot0, vft0, _ = model_sens.forward_step(
+                batch_t0.to_torch("cpu"), model_sens.init_hidden(1, "cpu"), include_critic_full=True
+            )
+            dt1, vot1, vft1, _ = model_sens.forward_step(
+                batch_t1.to_torch("cpu"), model_sens.init_hidden(1, "cpu"), include_critic_full=True
+            )
+        assert torch.equal(dt0.type_logits, dt1.type_logits)
+        assert torch.equal(dt0.slot_logits, dt1.slot_logits)
+        assert torch.equal(vot0, vot1)
+        assert not torch.allclose(vft0, vft1)
+
+        # With tile_conv zeroed out, static spatial prior is strictly symmetric across lanes
+        with torch.no_grad():
             model_sens.action_head.tile_conv[-1].weight.zero_()
             model_sens.action_head.tile_conv[-1].bias.zero_()
             torch.nn.init.normal_(model_sens.action_head.tile_prior_proj.weight, std=0.2)
@@ -347,8 +422,8 @@ def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -
         enc = ObsEncoder(vb.schema, vb.vocabulary, stats)
         delay_pend = np.array(
             [
-                [1.0, 1.0 / 3.0, 2.0 / 3.0, 3.0 / 17.0, 10.0 / 31.0, 0.5],
-                [1.0, 2.0 / 3.0, 0.0, 0.0, 0.0, 0.25],
+                [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0 / 17.0, 10.0 / 31.0, 0.5],
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25],
             ],
             dtype=np.float32,
         )
@@ -357,14 +432,15 @@ def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -
             vb.masks[:, 0],
             delay_pending=delay_pend,
             opp_obs=vb.observations[:, 1],
+            opp_tier=np.array([0, 2], dtype=np.int64),
         )
         # Exercise asymmetric tower HP ratios, dx velocity, and ability-unit coordinates
         batch.global_scalars[:, 12] = 0.85
         batch.global_scalars[:, 13] = 0.65
         batch.global_scalars[:, 15] = 0.45
         batch.global_scalars[:, 16] = 0.95
-        batch.global_scalars[0, 66] = 1.0
-        batch.global_scalars[0, 67] = 0.25
+        batch.global_scalars[0, ABILITY_CTX_START + 1] = 1.0
+        batch.global_scalars[0, ABILITY_CTX_START + 2] = 0.25
         batch.grid_base[0, 9, 10, 4] = 0.4
 
         mir = mirror_encoder_batch_np(batch)
@@ -376,9 +452,9 @@ def test_horizontal_mirror_exact_involution_and_action_legality(crforge_paths) -
         assert float(mir.global_scalars[0, 13]) == pytest.approx(0.85)
         assert float(mir.global_scalars[0, 15]) == pytest.approx(0.95)
         assert float(mir.global_scalars[0, 16]) == pytest.approx(0.45)
-        assert float(mir.global_scalars[0, 62]) == pytest.approx(14.0 / 17.0)
-        assert float(mir.global_scalars[1, 62]) == pytest.approx(0.0)
-        assert float(mir.global_scalars[0, 67]) == pytest.approx(0.75)
+        assert float(mir.global_scalars[0, EXTRA_PENDING_OFFSET + 9]) == pytest.approx(14.0 / 17.0)
+        assert float(mir.global_scalars[1, EXTRA_PENDING_OFFSET + 9]) == pytest.approx(0.0)
+        assert float(mir.global_scalars[0, ABILITY_CTX_START + 2]) == pytest.approx(0.75)
         assert float(mir.grid_base[0, 9, 10, 13]) == pytest.approx(-0.4)
 
         for key in ("grid_base", "global_scalars", "priv_scalars"):

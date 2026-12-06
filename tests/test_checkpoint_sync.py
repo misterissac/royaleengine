@@ -96,6 +96,11 @@ def test_retention_policy_keeps_latest_topk_and_milestones(tmp_path: Path) -> No
     assert "checkpoint_step_000000250.tar.gz" in kept_files  # top-2 elo=1550
     assert "checkpoint_step_000000300.tar.gz" in kept_files  # latest & milestone
 
+    aux = tmp_path / "metrics.jsonl"
+    aux.write_text('{"update": 1}\n', encoding="utf-8")
+    syncer.sync_auxiliary_file(aux, "metrics.jsonl")
+    assert (remote / "metrics.jsonl").read_text(encoding="utf-8") == '{"update": 1}\n'
+
 
 def test_should_sync_wall_clock_gating(tmp_path: Path) -> None:
     syncer = CheckpointSyncer(LocalBackend(tmp_path / "remote"))

@@ -7,13 +7,22 @@ from dataclasses import dataclass
 import numpy as np
 
 from .action_space import (
+    ACTION_PLAY_CARD,
     ACTION_WAIT,
     ARENA_COLS,
     ARENA_ROWS,
+    HAND_SLOTS,
+    NUM_ACTION_TYPES,
     FactorizedActionSpace,
 )
 
-EXTRA_PENDING_DIM = 6
+EXTRA_PENDING_VALID_IDX = 0
+EXTRA_PENDING_TYPE_START = 1
+EXTRA_PENDING_SLOT_START = EXTRA_PENDING_TYPE_START + NUM_ACTION_TYPES  # 5
+EXTRA_PENDING_COL_IDX = EXTRA_PENDING_SLOT_START + HAND_SLOTS  # 9
+EXTRA_PENDING_ROW_IDX = EXTRA_PENDING_COL_IDX + 1  # 10
+EXTRA_PENDING_TICKS_IDX = EXTRA_PENDING_ROW_IDX + 1  # 11
+EXTRA_PENDING_DIM = EXTRA_PENDING_TICKS_IDX + 1  # 12
 
 
 @dataclass(frozen=True)
@@ -132,8 +141,8 @@ class ExtraDelayBuffer:
         return out
 
     def pending_features(self) -> np.ndarray:
-        """Return Markovian pending-command vector of shape `(num_envs, 2, 6)` float32:
-        `[has_extra_pending, a_type/3, slot/3, col/17, row/31, ticks_left/max_ticks]`.
+        """Return Markovian pending-command vector of shape `(num_envs, 2, 12)` float32:
+        `[has_extra_pending, type_onehot(4), slot_onehot(4), col/17, row/31, ticks_left/max_ticks]`.
         """
         out = np.zeros((self.num_envs, 2, EXTRA_PENDING_DIM), dtype=np.float32)
         if not self.config.enabled or not np.any(self._has_pending):
@@ -143,10 +152,15 @@ class ExtraDelayBuffer:
         rows = (self._tile // ARENA_COLS).astype(np.float32) / float(ARENA_ROWS - 1)
         max_t = float(max(1, self.config.max_ticks))
         active = self._has_pending.astype(np.float32)
-        out[..., 0] = active
-        out[..., 1] = (self._a_type.astype(np.float32) / 3.0) * active
-        out[..., 2] = (self._slot.astype(np.float32) / 3.0) * active
-        out[..., 3] = cols * active
-        out[..., 4] = rows * active
-        out[..., 5] = np.clip(self._ticks_left.astype(np.float32) / max_t, 0.0, 1.0) * active
+        is_play = active * (self._a_type == ACTION_PLAY_CARD).astype(np.float32)
+        out[..., EXTRA_PENDING_VALID_IDX] = active
+        for t in range(NUM_ACTION_TYPES):
+            out[..., EXTRA_PENDING_TYPE_START + t] = active * (self._a_type == t).astype(np.float32)
+        for s in range(HAND_SLOTS):
+            out[..., EXTRA_PENDING_SLOT_START + s] = is_play * (self._slot == s).astype(np.float32)
+        out[..., EXTRA_PENDING_COL_IDX] = cols * is_play
+        out[..., EXTRA_PENDING_ROW_IDX] = rows * is_play
+        out[..., EXTRA_PENDING_TICKS_IDX] = (
+            np.clip(self._ticks_left.astype(np.float32) / max_t, 0.0, 1.0) * active
+        )
         return out

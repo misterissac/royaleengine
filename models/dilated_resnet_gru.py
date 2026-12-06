@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 
 import numpy as np
 import torch
@@ -10,13 +10,16 @@ from torch import nn
 
 from features.card_stats import NUM_CARD_STATS
 from features.encoder import (
+    ABILITY_CTX_END,
+    ABILITY_CTX_START,
+    CORE_GLOBAL_CTX_DIM,
     GLOBAL_SCALAR_DIM,
     GRID_BASE_CHANNELS,
     HAND_META_DIM,
     PRIV_SCALAR_DIM,
 )
 
-from .action_heads import TYPE_GLOBAL_CTX_DIM, ActionDist, FactorizedActionHead
+from .action_heads import ActionDist, FactorizedActionHead
 from .critic import DualCriticHead
 
 
@@ -98,10 +101,12 @@ class DilatedResNetGRUConfig:
     id_dropout_p: float = 0.0
     tile_hidden: int = 32
     tile_prior_rank: int = 4
-    spatial_grad_scale: float = 0.15
+    spatial_grad_scale: float = 0.40
     critic_hidden: int = 128
     wait_bias: float = 1.0
     pool_channels: int = 32
+    hand_embed_dim: int = 64
+    detach_v_obs: bool = True
 
     @classmethod
     def smoke(cls) -> DilatedResNetGRUConfig:
@@ -116,10 +121,12 @@ class DilatedResNetGRUConfig:
             id_dropout_p=0.0,
             tile_hidden=24,
             tile_prior_rank=4,
-            spatial_grad_scale=0.15,
+            spatial_grad_scale=0.40,
             critic_hidden=64,
             wait_bias=1.0,
             pool_channels=24,
+            hand_embed_dim=48,
+            detach_v_obs=True,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -129,7 +136,8 @@ class DilatedResNetGRUConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> DilatedResNetGRUConfig:
-        d = dict(data)
+        valid = {f.name for f in fields(cls)}
+        d = {k: v for k, v in data.items() if k in valid}
         if "dilations" in d:
             d["dilations"] = tuple(int(x) for x in d["dilations"])  # type: ignore[arg-type]
         return cls(**d)  # type: ignore[arg-type]
@@ -207,8 +215,16 @@ class DilatedResNetGRU(nn.Module):
             nn.SiLU(),
         )
 
-        # Global input: 126 scalars + hand(4*40) + next(40) + queue_mean(40) + ab(2*40) + seen(40)
-        in_global = GLOBAL_SCALAR_DIM + 9 * d_card
+        # Permutation-invariant DeepSets hand encoder (mean + max pool over 4 hand slots)
+        self.hand_slot_enc = nn.Sequential(
+            nn.Linear(d_card + HAND_META_DIM, c.hand_embed_dim),
+            nn.SiLU(),
+            nn.Linear(c.hand_embed_dim, c.hand_embed_dim),
+            nn.SiLU(),
+        )
+
+        # Global input: 122 scalars + hand_set(2*hand_embed_dim) + next(40) + queue_mean(40) + ab(2*40) + seen(40)
+        in_global = GLOBAL_SCALAR_DIM + 2 * c.hand_embed_dim + 5 * d_card
         self.global_encoder = nn.Sequential(
             nn.LayerNorm(in_global),
             nn.Linear(in_global, c.global_dim),
@@ -275,6 +291,10 @@ class DilatedResNetGRU(nn.Module):
         spatial = self.spatial_stem(spatial_in)
 
         hand_feats = self.card_encoder(batch["hand_ids"])  # (N, 4, 40)
+        hand_enc = self.hand_slot_enc(
+            torch.cat([hand_feats, batch["hand_meta"].to(dtype=hand_feats.dtype)], dim=-1)
+        )  # (N, 4, hand_embed_dim)
+        hand_set = torch.cat([hand_enc.mean(dim=1), hand_enc.amax(dim=1)], dim=-1)
         next_feat = self.card_encoder(batch["next_id"])  # (N, 40)
         queue_mean = self._mean_card_set(batch["queue_ids"])  # (N, 40)
         ab_feats = self.card_encoder(batch["ability_champ_ids"]).flatten(1)  # (N, 80)
@@ -283,7 +303,7 @@ class DilatedResNetGRU(nn.Module):
         global_in = torch.cat(
             [
                 batch["global_scalars"],
-                hand_feats.flatten(1),
+                hand_set,
                 next_feat,
                 queue_mean,
                 ab_feats,
@@ -303,12 +323,29 @@ class DilatedResNetGRU(nn.Module):
         return gru_in, spatial, hand_feats
 
     def _encode_priv_cards(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        priv_hand = self.card_encoder(batch["priv_hand_ids"]).flatten(1)  # (N, 160)
+        priv_hand_feats = self.card_encoder(batch["priv_hand_ids"])  # (N, 4, 40)
+        priv_hand_present = (batch["priv_hand_ids"] > 0).to(priv_hand_feats.dtype).unsqueeze(-1)
+        priv_hand_mean = (priv_hand_feats * priv_hand_present).sum(dim=1) / priv_hand_present.sum(
+            dim=1
+        ).clamp(min=1.0)
+        priv_hand_max = (priv_hand_feats * priv_hand_present).amax(dim=1)
         priv_next = self.card_encoder(batch["priv_next_id"])  # (N, 40)
         priv_queue = self._mean_card_set(batch["priv_queue_ids"])  # (N, 40)
         priv_deck = self._mean_card_set(batch["priv_deck_ids"])  # (N, 40)
         priv_ab = self.card_encoder(batch["priv_ability_ids"]).flatten(1)  # (N, 80)
-        return torch.cat([priv_hand, priv_next, priv_queue, priv_deck, priv_ab], dim=-1)
+        return torch.cat(
+            [priv_hand_mean, priv_hand_max, priv_next, priv_queue, priv_deck, priv_ab], dim=-1
+        )
+
+    @staticmethod
+    def _type_global_ctx(global_scalars: torch.Tensor) -> torch.Tensor:
+        return torch.cat(
+            [
+                global_scalars[:, :CORE_GLOBAL_CTX_DIM],
+                global_scalars[:, ABILITY_CTX_START:ABILITY_CTX_END],
+            ],
+            dim=-1,
+        )
 
     def forward_step(
         self,
@@ -330,15 +367,20 @@ class DilatedResNetGRU(nn.Module):
             batch["type_mask"],
             batch["slot_mask"],
             batch["tile_mask"],
-            global_ctx=batch["global_scalars"][:, :TYPE_GLOBAL_CTX_DIM],
+            global_ctx=self._type_global_ctx(batch["global_scalars"]),
         )
         if include_critic_full and "priv_scalars" in batch:
             priv_cards = self._encode_priv_cards(batch)
             v_full, v_obs = self.critic_head.forward_full(
-                gru_out, batch["priv_scalars"], priv_cards
+                gru_out,
+                batch["priv_scalars"],
+                priv_cards,
+                detach_v_obs=self.config.detach_v_obs,
             )
         else:
-            v_obs = self.critic_head.forward_obs(gru_out)
+            v_obs = self.critic_head.forward_obs(
+                gru_out.detach() if self.config.detach_v_obs else gru_out
+            )
             v_full = None
         return dist, v_obs, v_full, next_hx
 
@@ -416,15 +458,20 @@ class DilatedResNetGRU(nn.Module):
             flat_batch["type_mask"],
             flat_batch["slot_mask"],
             flat_batch["tile_mask"],
-            global_ctx=flat_batch["global_scalars"][:, :TYPE_GLOBAL_CTX_DIM],
+            global_ctx=self._type_global_ctx(flat_batch["global_scalars"]),
         )
         if include_critic_full and "priv_scalars" in flat_batch:
             priv_cards = self._encode_priv_cards(flat_batch)
             v_full, v_obs = self.critic_head.forward_full(
-                gru_out_flat, flat_batch["priv_scalars"], priv_cards
+                gru_out_flat,
+                flat_batch["priv_scalars"],
+                priv_cards,
+                detach_v_obs=self.config.detach_v_obs,
             )
         else:
-            v_obs = self.critic_head.forward_obs(gru_out_flat)
+            v_obs = self.critic_head.forward_obs(
+                gru_out_flat.detach() if self.config.detach_v_obs else gru_out_flat
+            )
             v_full = None
         return dist, v_obs, v_full, hx
 

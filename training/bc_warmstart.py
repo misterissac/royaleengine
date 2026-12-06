@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import math
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -12,11 +13,12 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as torch_dist
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
 from features.card_stats import CardStatsTable
-from features.encoder import ENCODER_VERSION, ObsEncoder
+from features.encoder import ENCODER_VERSION, ObsEncoder, encode_opp_tier
 from features.mirror import mirror_actions_np, mirror_dict_np
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
@@ -71,8 +73,9 @@ class BCWarmstartConfig:
     max_grad_norm: float = 2.0
     mirror_augment: bool = True
     opponent_mix: dict[str, float] = field(
-        default_factory=lambda: {"random": 0.65, "scripted": 0.35}
+        default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
+    teacher_depth: int = 0
     use_meta_pool: bool = True
 
     # Environment defaults (overridden by PPOConfig when triggered inside PPO warm-start)
@@ -120,11 +123,12 @@ def _normalize_mix(mix: dict[str, float]) -> tuple[list[str], np.ndarray]:
     return names, probs
 
 
-def _build_opp_callables(vb: Any) -> dict[str, Any]:
+def _build_opp_callables(vb: Any, card_stats: CardStatsTable | None = None) -> dict[str, Any]:
     return {
         "random": random_opponent,
         "wait": wait_opponent,
         "scripted": ScriptedBot().bind(vb),
+        "search_d0": SearchTeacher(depth=0, card_stats=card_stats).bind(vb),
     }
 
 
@@ -261,9 +265,11 @@ def collect_teacher_episodes(
         encoder = ObsEncoder(env.schema, env.vb.vocabulary, card_stats)
 
     reward_shaper = RewardShaper(env.schema, env.num_envs, reward_cfg or RewardConfig())
-    teacher = SearchTeacher(depth=0, card_stats=encoder.card_stats).bind(env.vb)
-    opp_fns = _build_opp_callables(env.vb)
+    teacher = SearchTeacher(depth=cfg.teacher_depth, card_stats=encoder.card_stats).bind(env.vb)
+    opp_fns = _build_opp_callables(env.vb, encoder.card_stats)
     opp_names, opp_probs = _normalize_mix(cfg.opponent_mix)
+    ab_cmd_idx = np.asarray(env.schema.header["ability_command_ticks"], dtype=np.int64)
+    ab_slots = min(env.schema.ability_slots, len(ab_cmd_idx))
 
     opp_pool = META_OPPONENT_DECKS if cfg.use_meta_pool else ()
     obs0, _, own_seats = env.reset_from_pool(
@@ -312,20 +318,32 @@ def collect_teacher_episodes(
             full_actions = np.zeros((num_envs, 2), dtype=np.int32)
             if len(valid_envs) > 0:
                 seats_v = own_seats[valid_envs]
+                tiers_v = np.asarray(
+                    [encode_opp_tier(env_opp_kind[int(ei)]) for ei in valid_envs], dtype=np.int64
+                )
                 enc_v = encoder.encode_batch(
                     obs_all[valid_envs, seats_v],
                     masks_all[valid_envs, seats_v],
                     delay_pending=delay_feat[valid_envs, seats_v],
                     opp_obs=obs_all[valid_envs, 1 - seats_v],
+                    opp_tier=tiers_v,
                 )
+                if cfg.teacher_depth > 0:
+                    acts_v = teacher.act_batch(env.vb, valid_envs, seats_v, teacher_rngs[0])
+                else:
+                    acts_v = None
                 for row, env_i in enumerate(valid_envs):
                     seat_i = int(own_seats[env_i])
                     opp_s = 1 - seat_i
-                    act_i = int(
-                        teacher(
-                            obs_all[env_i, seat_i],
-                            masks_all[env_i, seat_i],
-                            teacher_rngs[env_i],
+                    act_i = (
+                        int(acts_v[row])
+                        if acts_v is not None
+                        else int(
+                            teacher(
+                                obs_all[env_i, seat_i],
+                                masks_all[env_i, seat_i],
+                                teacher_rngs[env_i],
+                            )
                         )
                     )
                     open_idx[env_i] = _append_step(ep_bufs[env_i], enc_v, row, act_i)
@@ -349,6 +367,7 @@ def collect_teacher_episodes(
                 res.reset_flags,
                 res.elixir_leaked,
                 res.inactivity_stall,
+                high_elixir_wait=res.high_elixir_wait,
             )
 
             for env_i in range(num_envs):
@@ -405,9 +424,17 @@ def collect_teacher_episodes(
                     active_list: list[int] = []
                     for env_i in np.flatnonzero(last_non_wait & (~window_closed)):
                         seat_i = int(own_seats[env_i])
-                        if not resetting_now[env_i] and bool(
-                            masks_sub[env_i, seat_i, 1:].any()
-                        ):
+                        if resetting_now[env_i]:
+                            continue
+                        has_play = bool(
+                            masks_sub[env_i, seat_i, 1:FIRST_ABILITY_ACTION].any()
+                        )
+                        has_ab = any(
+                            bool(masks_sub[env_i, seat_i, FIRST_ABILITY_ACTION + ab_k])
+                            and int(obs_sub[env_i, seat_i, ab_cmd_idx[ab_k]]) <= 0
+                            for ab_k in range(ab_slots)
+                        )
+                        if has_play or has_ab:
                             active_list.append(int(env_i))
                     active_envs = np.asarray(active_list, dtype=np.int64)
                 else:
@@ -416,19 +443,32 @@ def collect_teacher_episodes(
                 next_non_wait = np.zeros(num_envs, dtype=bool)
                 if len(active_envs) > 0:
                     seats_a = own_seats[active_envs]
+                    tiers_a = np.asarray(
+                        [encode_opp_tier(env_opp_kind[int(ei)]) for ei in active_envs],
+                        dtype=np.int64,
+                    )
                     enc_sub = encoder.encode_batch(
                         obs_sub[active_envs, seats_a],
                         masks_sub[active_envs, seats_a],
                         delay_pending=delay_feat[active_envs, seats_a],
                         opp_obs=obs_sub[active_envs, 1 - seats_a],
+                        opp_tier=tiers_a,
                     )
+                    if cfg.teacher_depth > 0:
+                        acts_a = teacher.act_batch(env.vb, active_envs, seats_a, teacher_rngs[0])
+                    else:
+                        acts_a = None
                     for row, env_i in enumerate(active_envs):
                         seat_i = int(own_seats[env_i])
-                        act_j = int(
-                            teacher(
-                                obs_sub[env_i, seat_i],
-                                masks_sub[env_i, seat_i],
-                                teacher_rngs[env_i],
+                        act_j = (
+                            int(acts_a[row])
+                            if acts_a is not None
+                            else int(
+                                teacher(
+                                    obs_sub[env_i, seat_i],
+                                    masks_sub[env_i, seat_i],
+                                    teacher_rngs[env_i],
+                                )
                             )
                         )
                         open_idx[env_i] = _append_step(ep_bufs[env_i], enc_sub, row, act_j)
@@ -450,6 +490,7 @@ def collect_teacher_episodes(
                     res.reset_flags,
                     res.elixir_leaked,
                     res.inactivity_stall,
+                    high_elixir_wait=res.high_elixir_wait,
                 )
 
                 for env_i in range(num_envs):
@@ -496,6 +537,7 @@ def collect_teacher_episodes(
                     elif forced_i:
                         last_non_wait[env_i] = False
     finally:
+        teacher.close()
         if owns_env:
             env.close()
 
@@ -579,6 +621,32 @@ def _dist_fp32(dist: ActionDist) -> ActionDist:
     )
 
 
+def _dist_info() -> tuple[int, int]:
+    if torch_dist.is_available() and torch_dist.is_initialized():
+        return torch_dist.get_rank(), torch_dist.get_world_size()
+    return 0, 1
+
+
+def _broadcast_model(model: nn.Module, src: int = 0) -> None:
+    if not (torch_dist.is_available() and torch_dist.is_initialized() and torch_dist.get_world_size() > 1):
+        return
+    for p in model.parameters():
+        torch_dist.broadcast(p.data, src=src)
+
+
+def _sync_model_grads(model: nn.Module, world_size: int) -> None:
+    if world_size <= 1 or not (torch_dist.is_available() and torch_dist.is_initialized()):
+        return
+    inv = 1.0 / float(world_size)
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if p.grad is None:
+            p.grad = torch.zeros_like(p.data)
+        torch_dist.all_reduce(p.grad, op=torch_dist.ReduceOp.SUM)
+        p.grad.mul_(inv)
+
+
 def train_bc_warmstart(
     cfg: BCWarmstartConfig,
     *,
@@ -591,9 +659,14 @@ def train_bc_warmstart(
     device: str | torch.device = "auto",
 ) -> dict[str, Any]:
     """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
+    rank, world_size = _dist_info()
+    is_dist = world_size > 1
+    is_main = rank == 0
+
     if device == "auto":
         if torch.cuda.is_available():
-            dev = torch.device("cuda")
+            local_rank = int(os.environ.get("LOCAL_RANK", "0")) if is_dist else 0
+            dev = torch.device(f"cuda:{local_rank}")
         elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             dev = torch.device("mps")
         else:
@@ -601,32 +674,42 @@ def train_bc_warmstart(
     else:
         dev = torch.device(device)
 
+    collect_cfg = (
+        dataclasses.replace(
+            cfg,
+            episodes=max(1, math.ceil(int(cfg.episodes) / world_size)),
+            seed=int(cfg.seed) + 100_000 * rank,
+        )
+        if is_dist
+        else cfg
+    )
+
     owns_env = env is None
     if env is None:
         env_cfg = EnvConfig(
-            num_envs=cfg.num_envs,
-            threads=cfg.threads,
-            decision_ticks=cfg.decision_ticks,
-            fast_chain_ticks=cfg.fast_chain_ticks,
-            max_fast_chain=cfg.max_fast_chain,
-            level=cfg.level,
-            tower_level=cfg.tower_level,
-            max_ticks=cfg.max_ticks,
-            inactivity_limit_seconds=cfg.inactivity_limit_seconds,
-            inactivity_mode=cfg.inactivity_mode,
-            force_opening_play=cfg.force_opening_play,
-            opening_trigger_elixir=cfg.opening_trigger_elixir,
-            opening_cycle_max_cost=cfg.opening_cycle_max_cost,
+            num_envs=collect_cfg.num_envs,
+            threads=collect_cfg.threads,
+            decision_ticks=collect_cfg.decision_ticks,
+            fast_chain_ticks=collect_cfg.fast_chain_ticks,
+            max_fast_chain=collect_cfg.max_fast_chain,
+            level=collect_cfg.level,
+            tower_level=collect_cfg.tower_level,
+            max_ticks=collect_cfg.max_ticks,
+            inactivity_limit_seconds=collect_cfg.inactivity_limit_seconds,
+            inactivity_mode=collect_cfg.inactivity_mode,
+            force_opening_play=collect_cfg.force_opening_play,
+            opening_trigger_elixir=collect_cfg.opening_trigger_elixir,
+            opening_cycle_max_cost=collect_cfg.opening_cycle_max_cost,
             delay=DelayWrapperConfig(
-                enabled=cfg.extra_delay_enabled,
-                min_ticks=cfg.extra_delay_min_ticks,
-                max_ticks=cfg.extra_delay_max_ticks,
-                decision_ticks=cfg.decision_ticks,
+                enabled=collect_cfg.extra_delay_enabled,
+                min_ticks=collect_cfg.extra_delay_min_ticks,
+                max_ticks=collect_cfg.extra_delay_max_ticks,
+                decision_ticks=collect_cfg.decision_ticks,
             ),
-            jvm_heap=cfg.jvm_heap,
-            seed=cfg.seed,
-            install=cfg.install,
-            tables=cfg.tables,
+            jvm_heap=collect_cfg.jvm_heap,
+            seed=collect_cfg.seed,
+            install=collect_cfg.install,
+            tables=collect_cfg.tables,
         )
         env = CrforgeVecEnv(env_cfg)
 
@@ -640,21 +723,30 @@ def train_bc_warmstart(
             model = DilatedResNetGRU(encoder.card_stats_matrix, mcfg).to(dev)
         else:
             model = model.to(dev)
+        if is_dist:
+            _broadcast_model(model, src=0)
 
         raw_episodes, collect_stats = collect_teacher_episodes(
-            cfg, env=env, encoder=encoder, reward_cfg=reward_cfg
+            collect_cfg, env=env, encoder=encoder, reward_cfg=reward_cfg
         )
         if not raw_episodes:
             raise RuntimeError("collect_teacher_episodes returned 0 completed episodes")
 
         episodes = (
-            augment_episodes_with_mirror(raw_episodes) if cfg.mirror_augment else list(raw_episodes)
+            augment_episodes_with_mirror(raw_episodes)
+            if collect_cfg.mirror_augment
+            else list(raw_episodes)
         )
         total_steps_approx = sum(len(e["actions"]) for e in episodes)
-        bsz = min(max(1, int(cfg.batch_episodes)), len(episodes))
+        target_bsz = max(1, int(cfg.batch_episodes) // world_size) if is_dist else int(cfg.batch_episodes)
+        bsz = min(max(1, target_bsz), len(episodes))
         est_chunks_per_epoch = max(
             1, math.ceil(total_steps_approx / max(1, bsz * int(cfg.seq_len)))
         )
+        if is_dist:
+            est_t = torch.tensor([est_chunks_per_epoch], dtype=torch.long, device=dev)
+            torch_dist.all_reduce(est_t, op=torch_dist.ReduceOp.MIN)
+            est_chunks_per_epoch = max(1, int(est_t.item()))
         total_optim_steps = max(1, int(cfg.epochs) * est_chunks_per_epoch)
 
         optimizer = torch.optim.AdamW(
@@ -663,18 +755,19 @@ def train_bc_warmstart(
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=total_optim_steps, eta_min=0.1 * cfg.lr
         )
-        rng = np.random.default_rng(cfg.seed + 999)
+        rng = np.random.default_rng(cfg.seed + 999 + 100_000 * rank)
         seq_len = max(1, int(cfg.seq_len))
         optim_step = 0
 
-        print(
-            f"[BC] collected={len(raw_episodes)} eps ({len(episodes)} post-mirror, "
-            f"teacher_wr={collect_stats['win_rate'] * 100:.1f}%, "
-            f"play={collect_stats['play_rate'] * 100:.1f}%, "
-            f"forced={collect_stats['forced_rate'] * 100:.2f}%, "
-            f"{collect_stats['elapsed_s']:.1f}s)",
-            flush=True,
-        )
+        if is_main:
+            print(
+                f"[BC] collected={len(raw_episodes)} eps/rank ({len(episodes)} post-mirror/rank, "
+                f"world={world_size}, teacher_wr={collect_stats['win_rate'] * 100:.1f}%, "
+                f"play={collect_stats['play_rate'] * 100:.1f}%, "
+                f"forced={collect_stats['forced_rate'] * 100:.2f}%, "
+                f"{collect_stats['elapsed_s']:.1f}s)",
+                flush=True,
+            )
 
         epoch_history: list[dict[str, float]] = []
         for epoch in range(1, max(1, int(cfg.epochs)) + 1):
@@ -691,7 +784,16 @@ def train_bc_warmstart(
             sum_vo = 0.0
             n_chunks = 0
 
-            for t0 in range(0, t_max, seq_len):
+            local_chunks = max(1, math.ceil(t_max / seq_len))
+            if is_dist:
+                lc_t = torch.tensor([local_chunks], dtype=torch.long, device=dev)
+                torch_dist.all_reduce(lc_t, op=torch_dist.ReduceOp.MIN)
+                sync_chunks = max(1, int(lc_t.item()))
+            else:
+                sync_chunks = local_chunks
+
+            for c_idx in range(sync_chunks):
+                t0 = c_idx * seq_len
                 t1 = min(t_max, t0 + seq_len)
                 cur_t = t1 - t0
                 seq_obs = {
@@ -708,9 +810,17 @@ def train_bc_warmstart(
                 hx = next_hx.detach()
 
                 if not bool(valid_t.any()):
+                    if is_dist:
+                        optimizer.zero_grad(set_to_none=False)
+                        _sync_model_grads(model, world_size)
+                        nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                        optimizer.step()
+                        if optim_step < total_optim_steps:
+                            scheduler.step()
+                            optim_step += 1
                     continue
 
-                dist = _dist_fp32(dist_raw)
+                dist_f = _dist_fp32(dist_raw)
                 acts_flat = acts_t.reshape(cur_t * bsz)
                 valid_flat = valid_t.reshape(cur_t * bsz)
                 rets_flat = rets_t.reshape(cur_t * bsz).float()
@@ -719,16 +829,19 @@ def train_bc_warmstart(
                 vf_flat = v_full_t.reshape(cur_t * bsz).float()
 
                 _, lp_t_ch, lp_s_ch, lp_tl_ch, _, _, _ = (
-                    model.action_head.evaluate_actions_parts(dist, acts_flat)
+                    model.action_head.evaluate_actions_parts(dist_f, acts_flat)
                 )
 
                 valid_f = valid_flat.float()
                 valid_cnt = valid_f.sum().clamp_min(1.0)
-                policy_valid = valid_flat & (dist.type_mask.sum(dim=-1) > 1)
+                policy_valid = valid_flat & (dist_f.type_mask.sum(dim=-1) > 1)
                 if bool(policy_valid.any()):
                     pv_f = policy_valid.float()
+                    is_play_card = (acts_flat >= ACTION_PLAY_CARD) & (
+                        acts_flat < FIRST_ABILITY_ACTION
+                    )
                     pos_w = torch.where(
-                        acts_flat != ACTION_WAIT,
+                        is_play_card,
                         torch.full_like(pv_f, float(cfg.type_play_pos_weight)),
                         torch.ones_like(pv_f),
                     )
@@ -740,7 +853,7 @@ def train_bc_warmstart(
                 is_play = valid_flat & (acts_flat >= ACTION_PLAY_CARD) & (
                     acts_flat < FIRST_ABILITY_ACTION
                 )
-                slot_multi = is_play & (dist.slot_mask.sum(dim=-1) > 1)
+                slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
                 if bool(slot_multi.any()):
                     sm_f = slot_multi.float()
                     slot_nll = (-lp_s_ch * sm_f).sum() / sm_f.sum().clamp_min(1.0)
@@ -767,6 +880,8 @@ def train_bc_warmstart(
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                if is_dist:
+                    _sync_model_grads(model, world_size)
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 optimizer.step()
                 if optim_step < total_optim_steps:
@@ -781,6 +896,9 @@ def train_bc_warmstart(
                 sum_vo += float(vo_loss.item())
                 n_chunks += 1
 
+            if is_dist:
+                _broadcast_model(model, src=0)
+
             denom = max(1, n_chunks)
             ep_metrics = {
                 "epoch": float(epoch),
@@ -793,38 +911,42 @@ def train_bc_warmstart(
                 "elapsed_s": float(time.time() - ep_t0),
             }
             epoch_history.append(ep_metrics)
-            print(
-                f"[BC epoch {epoch}/{cfg.epochs}] "
-                f"loss={ep_metrics['loss']:.4f} "
-                f"type_nll={ep_metrics['type_nll']:.3f} "
-                f"slot_nll={ep_metrics['slot_nll']:.3f} "
-                f"tile_nll={ep_metrics['tile_nll']:.3f} "
-                f"vf={ep_metrics['vf_loss']:.3f} vo={ep_metrics['vo_loss']:.3f} "
-                f"({ep_metrics['elapsed_s']:.1f}s)",
-                flush=True,
-            )
+            if is_main:
+                print(
+                    f"[BC epoch {epoch}/{cfg.epochs}] "
+                    f"loss={ep_metrics['loss']:.4f} "
+                    f"type_nll={ep_metrics['type_nll']:.3f} "
+                    f"slot_nll={ep_metrics['slot_nll']:.3f} "
+                    f"tile_nll={ep_metrics['tile_nll']:.3f} "
+                    f"vf={ep_metrics['vf_loss']:.3f} vo={ep_metrics['vo_loss']:.3f} "
+                    f"({ep_metrics['elapsed_s']:.1f}s)",
+                    flush=True,
+                )
 
         raw_out = out_path if out_path is not None else cfg.out_path
         target_ckpt = Path(raw_out).expanduser().resolve()
-        target_ckpt.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "model_state": model.state_dict(),
-            "model_config": model.config.to_dict(),
-            "bc_config": asdict(cfg),
-            "vocab_names": list(env.vocab_names),
-            "metadata": env.vb.metadata,
-            "encoder_version": ENCODER_VERSION,
-            "update": 0,
-            "env_steps": 0,
-            "metrics": {
-                "bc_teacher_wr": float(collect_stats["win_rate"]),
-                "bc_final_loss": float(epoch_history[-1]["loss"]),
-                "bc_type_nll": float(epoch_history[-1]["type_nll"]),
-                "bc_slot_nll": float(epoch_history[-1]["slot_nll"]),
-                "bc_tile_nll": float(epoch_history[-1]["tile_nll"]),
-            },
-        }
-        torch.save(payload, target_ckpt)
+        if is_main:
+            target_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "model_state": model.state_dict(),
+                "model_config": model.config.to_dict(),
+                "bc_config": asdict(cfg),
+                "vocab_names": list(env.vocab_names),
+                "metadata": env.vb.metadata,
+                "encoder_version": ENCODER_VERSION,
+                "update": 0,
+                "env_steps": 0,
+                "metrics": {
+                    "bc_teacher_wr": float(collect_stats["win_rate"]),
+                    "bc_final_loss": float(epoch_history[-1]["loss"]),
+                    "bc_type_nll": float(epoch_history[-1]["type_nll"]),
+                    "bc_slot_nll": float(epoch_history[-1]["slot_nll"]),
+                    "bc_tile_nll": float(epoch_history[-1]["tile_nll"]),
+                },
+            }
+            torch.save(payload, target_ckpt)
+        if is_dist:
+            torch_dist.barrier()
         return {
             "checkpoint_path": str(target_ckpt),
             "collect_stats": collect_stats,

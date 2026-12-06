@@ -19,6 +19,7 @@ class RewardConfig:
     lambda_leak: float = 0.005
     lambda_king: float = 0.15
     lambda_stall: float = 0.02
+    lambda_high_elixir_wait: float = 0.0
     draw_tiebreak_coef: float = 0.05
     alpha_stage: float = 1.0
 
@@ -163,6 +164,7 @@ class RewardShaper:
         reset_flags: np.ndarray,
         elixir_leaked: np.ndarray,
         inactivity_stall: np.ndarray | None = None,
+        high_elixir_wait: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Compute shaped rewards `(N, 2)` float32 and diagnostic components."""
         cur_phi = tower_hp_potential(self.schema, next_obs)
@@ -209,6 +211,11 @@ class RewardShaper:
             if inactivity_stall is not None
             else np.zeros((self.num_envs, 2), dtype=np.float32)
         )
+        hew = (
+            np.where(valid_2, np.asarray(high_elixir_wait, dtype=np.float32), 0.0)
+            if high_elixir_wait is not None
+            else np.zeros((self.num_envs, 2), dtype=np.float32)
+        )
 
         # Terminal draw tiebreak based on HP potential
         is_draw = (
@@ -225,6 +232,7 @@ class RewardShaper:
             - self.config.lambda_leak * leaked
             - self.config.lambda_king * premature_king.astype(np.float32)
             - self.config.lambda_stall * stall
+            - self.config.lambda_high_elixir_wait * hew
         )
         total = (r_term + shaping).astype(np.float32)
 
@@ -240,5 +248,6 @@ class RewardShaper:
             "phi_delta": phi_delta,
             "premature_king": premature_king,
             "leaked": leaked,
+            "high_elixir_wait": hew,
             "shaping": shaping,
         }

@@ -350,6 +350,12 @@ class CheckpointSyncer:
             time.monotonic() if now_monotonic is None else float(now_monotonic)
         )
 
+    def sync_auxiliary_file(self, local_path: str | Path, remote_name: str) -> None:
+        """Upload an auxiliary file (e.g., `metrics.jsonl` or `bc_init.pt`) if it exists."""
+        p = Path(local_path).expanduser().resolve()
+        if p.is_file():
+            self.backend.upload_file(p, remote_name)
+
     def _load_manifest(self) -> list[CheckpointRecord]:
         raw = self.backend.read_text(MANIFEST_FILENAME)
         if not raw:

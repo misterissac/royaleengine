@@ -107,3 +107,74 @@ def test_search_teacher_d0_beats_random(crforge_paths) -> None:
         teacher.close()
 
     assert wins >= 3, f"Expected SearchTeacher(depth=0) to dominate random, won {wins}/{episodes}"
+
+
+def test_search_teacher_d0_hog_at_4_elixir_and_gated_ability(crforge_paths) -> None:
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    rng = np.random.default_rng(123)
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        s = vb.schema
+        teacher = SearchTeacher(depth=0, card_stats=stats).bind(vb)
+        vb.reset(
+            [7],
+            list(HOG_26_EQ.cards),
+            list(META_OPPONENT_DECKS[0].cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(META_OPPONENT_DECKS[0].slots),
+        )
+        # Wait until elixir reaches ~4.5 and check HogRider is scored above WAIT when in hand
+        for _ in range(35):
+            vb.actions[0, 0] = s.wait
+            vb.actions[0, 1] = s.wait
+            vb.step()
+            obs = vb.observations[0, 0]
+            mask = vb.masks[0, 0]
+            elix = int(s.field(obs, "elixir"))
+            hand = [int(x) for x in s.field(obs, "hand_card")]
+            hog_id = vb.card_id("HogRider")
+            if 40_000 <= elix < 60_000 and hog_id in hand and int(s.field(obs, "play_open_in_ticks")) == 0:
+                hog_sl = hand.index(hog_id)
+                if teacher._slot_has_open(mask, s, hog_sl):
+                    cands = teacher.propose_candidates(obs, mask, rng)
+                    top_act = cands[0][0]
+                    assert 1 + hog_sl * 576 <= top_act < 1 + (hog_sl + 1) * 576
+                    break
+
+        # Verify gated ability does NOT beat WAIT when MightyMiner is healthy and alone on own half
+        mm_id = vb.card_id("MightyMiner")
+        for _ in range(80):
+            obs = vb.observations[0, 0]
+            mask = vb.masks[0, 0]
+            hand = [int(x) for x in s.field(obs, "hand_card")]
+            if mm_id in hand and int(s.field(obs, "elixir")) >= 50_000:
+                mm_sl = hand.index(mm_id)
+                act = s.play(mm_sl, 4, 2)
+                if mask[act]:
+                    vb.actions[0, 0] = act
+                    vb.actions[0, 1] = s.wait
+                    vb.step()
+                    for _ in range(25):
+                        vb.actions[0, 0] = s.wait
+                        vb.actions[0, 1] = s.wait
+                        vb.step()
+                        if vb.masks[0, 0, s.ability(0)]:
+                            cands = teacher.propose_candidates(
+                                vb.observations[0, 0], vb.masks[0, 0], rng
+                            )
+                            ab_scores = dict(cands)
+                            if s.ability(0) in ab_scores:
+                                assert ab_scores[s.ability(0)] < ab_scores.get(s.wait, 0.05)
+                            break
+                    break
+            vb.actions[0, 0] = s.wait
+            vb.actions[0, 1] = s.wait
+            vb.step()
+        teacher.close()

@@ -226,12 +226,13 @@ class SearchTeacher:
 
         # 1. Dual Champion/Hero abilities (ability(0) & ability(1))
         ab_units = [int(x) for x in s.field(observation, "ability_unit")]
+        ab_cmds = [int(x) for x in s.field(observation, "ability_command_ticks")]
         for k in range(s.ability_slots):
             ab_act = s.ability(k)
-            if not mask[ab_act]:
+            if not mask[ab_act] or ab_cmds[k] > 0:
                 continue
             uid = ab_units[k]
-            score = 0.4
+            score = -1.0
             if uid >= 0 and len(own_chars) > 0:
                 match = own_chars[own_chars[:, e["id"]] == uid]
                 if len(match) > 0:
@@ -243,11 +244,9 @@ class SearchTeacher:
                         dx = enemy_chars[:, e["x"]].astype(np.int64) - ux
                         dy = enemy_chars[:, e["y"]].astype(np.int64) - uy
                         nearby_enemies = int((dx * dx + dy * dy <= 4500 * 4500).sum())
-                    # Use lane-switch/hero ability when low HP, swarmed, or crossing into attack
-                    if uhp < 0.45 or nearby_enemies >= 2 or uy > 17_000:
+                    # Use lane-switch/hero ability only when low HP, swarmed, or deep with defender nearby
+                    if uhp < 0.45 or nearby_enemies >= 2 or (uy > 16_000 and nearby_enemies >= 1):
                         score = 4.5 + 0.5 * nearby_enemies
-                    elif elixir >= 60_000:
-                        score = 1.8
             _add(ab_act, score)
 
         if play_open > 0:
@@ -386,18 +385,22 @@ class SearchTeacher:
                         3.4 + 0.2 * costs[sl],
                     )
 
-        # Launch attack when elixir is healthy or to prevent leaking at 9+ elixir
-        if elixir >= 60_000 or (len(threats) == 0 and elixir >= 85_000):
+        # Launch attack when elixir is healthy (4.0+ for fast cycle pressure) or to prevent leaking
+        if (elixir >= 40_000 and len(threats) == 0) or elixir >= 60_000:
             for sl, cid in enumerate(hand):
                 if not self._slot_has_open(mask, s, sl):
                     continue
                 if cid in self.direct_tower_cards:
-                    _add(self._nearest_open_tile(mask, s, sl, bridge_col, tower_row_en), 4.0)
+                    _add(self._nearest_open_tile(mask, s, sl, bridge_col, tower_row_en), 4.1)
                 elif cid in self.attack_cards:
                     if cid in self.tank_cards:
-                        _add(self._nearest_open_tile(mask, s, sl, bridge_col, 1), 4.1)
+                        if elixir >= 60_000:
+                            _add(self._nearest_open_tile(mask, s, sl, bridge_col, 1), 4.1)
                     else:
-                        _add(self._nearest_open_tile(mask, s, sl, bridge_col, 14), 4.3)
+                        _add(
+                            self._nearest_open_tile(mask, s, sl, bridge_col, 14),
+                            4.4 if elixir < 60_000 else 4.5,
+                        )
                 elif elixir >= 85_000 and self.card_types.get(cid) in ("troop", "building"):
                     row = 1 if self.card_types.get(cid) == "troop" else 10
                     col = bridge_col if self.card_types.get(cid) == "troop" else 8

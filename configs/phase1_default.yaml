@@ -1,19 +1,33 @@
-# Production Phase 1 Backbone A (~2.38M params) configuration for Kaggle T4 (4 vCPUs + T4 GPU)
+# Production Phase 1 Backbone A (~2.38M params, v6) configuration for Kaggle T4 (4 vCPUs + T4 GPU)
 out_dir: "runs/phase1_default"
 device: "auto"
 seed: 42
 opponent: "mixed"
 opponent_mix:
-  random: 0.70
-  scripted: 0.20
-  wait: 0.10
+  random: 0.25
+  scripted: 0.45
+  search_d0: 0.30
+opponent_curriculum:
+  - min_update: 100
+    mix:
+      random: 0.10
+      scripted: 0.30
+      search_d0: 0.35
+      self_snapshot: 0.25
+random_cap_wr_threshold: 0.95
+random_cap_prob: 0.10
+snapshot_interval_updates: 25
+max_snapshots: 8
 mirror_prob: 0.0
 mirror_augment: true
+mirror_kl_coef: 0.0
 use_meta_pool: true
 init_checkpoint: ""
 bc_kl_coef_start: 0.05
-bc_kl_coef_end: 0.005
-bc_kl_anneal_updates: 250
+bc_kl_coef_end: 0.015
+bc_kl_anneal_updates: 400
+anchor_refresh_interval: 0
+anchor_refresh_min_wr: 0.55
 
 env:
   num_envs: 64
@@ -44,10 +58,12 @@ model:
   id_dropout_p: 0.0
   tile_hidden: 32
   tile_prior_rank: 4
-  spatial_grad_scale: 0.15
+  spatial_grad_scale: 0.40
   critic_hidden: 128
   wait_bias: 0.0
   pool_channels: 32
+  hand_embed_dim: 64
+  detach_v_obs: true
 
 bc_warmstart:
   enabled: true
@@ -59,38 +75,41 @@ bc_warmstart:
   batch_episodes: 16
   seq_len: 32
   mirror_augment: true
+  teacher_depth: 0
   opponent_mix:
-    random: 0.65
-    scripted: 0.35
+    random: 0.30
+    scripted: 0.45
+    search_d0: 0.25
 
 reward:
   beta_hp: 0.30
-  lambda_leak: 0.03
+  lambda_leak: 0.10
   lambda_king: 0.15
   lambda_stall: 0.0
+  lambda_high_elixir_wait: 0.005
   draw_tiebreak_coef: 0.05
   alpha_stage: 1.0
 
 ppo:
-  steps_per_rollout: 128
+  steps_per_rollout: 256
   seq_len: 32
   total_updates: 1000
   gamma: 0.998
   gae_lambda: 0.97
   lr: 3.0e-4
   lr_end: 1.0e-4
-  tile_prior_lr_scale: 0.20
+  tile_prior_lr_scale: 0.50
   clip_coef: 0.2
   value_clip_coef: 0.0
   vf_coef: 0.5
   v_obs_coef: 0.50
-  entropy_coef_start: 0.015
-  entropy_coef_end: 0.005
+  entropy_coef_start: 0.005
+  entropy_coef_end: 0.001
   ent_slot_weight: 0.15
-  ent_tile_weight: 0.015
+  ent_tile_weight: 0.005
   pg_type_weight: 1.0
   pg_slot_weight: 1.2
-  pg_tile_weight: 0.15
+  pg_tile_weight: 0.60
   target_kl: 0.02
   weight_decay: 0.0
   max_grad_norm: 1.0
@@ -106,6 +125,7 @@ checkpoint_sync:
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
   sync_prefix: "royaleengine/checkpoints"
+  sync_primary_metric: "wr100_scripted"
   keep_top_k: 3
   milestone_interval: 1000
   save_every_updates: 20

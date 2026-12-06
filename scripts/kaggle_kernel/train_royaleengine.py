@@ -158,17 +158,22 @@ def main() -> int:
         cwd=workdir,
     )
 
+    import torch
     import yaml
 
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(n_gpus)]
+    print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
+
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v5")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v5")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v6")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v6")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
 
     cfg_path = workdir / cfg_rel
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    cfg["device"] = "cuda"
+    cfg["device"] = "cuda" if n_gpus > 0 else "cpu"
     sync_cfg = dict(cfg.get("checkpoint_sync") or {})
     sync_cfg["sync_backend"] = "hf"
     sync_cfg["sync_hf_repo_id"] = hf_repo_id
@@ -180,16 +185,35 @@ def main() -> int:
     run_cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
     out_dir = Path(f"/kaggle/working/runs/{run_name}")
-    cmd = [
-        sys.executable,
-        "-u",
-        "-m",
-        "training.ppo_learner",
-        "--config",
-        str(run_cfg_path),
-        "--out-dir",
-        str(out_dir),
-    ]
+    if n_gpus >= 2:
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            f"--nproc_per_node={n_gpus}",
+            "--master_addr=127.0.0.1",
+            "--master_port=29500",
+            "--local_addr=127.0.0.1",
+            "-m",
+            "training.ppo_learner",
+            "--config",
+            str(run_cfg_path),
+            "--out-dir",
+            str(out_dir),
+        ]
+    else:
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "training.ppo_learner",
+            "--config",
+            str(run_cfg_path),
+            "--out-dir",
+            str(out_dir),
+        ]
     if updates_override:
         cmd.extend(["--updates", updates_override])
     if should_resume:
@@ -197,6 +221,11 @@ def main() -> int:
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    if n_gpus >= 2:
+        env.setdefault("NCCL_IB_DISABLE", "1")
+        env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        env.setdefault("OMP_NUM_THREADS", "1")
+    print("Launching:", " ".join(cmd), flush=True)
     try:
         _run(cmd, cwd=workdir, env=env)
     finally:

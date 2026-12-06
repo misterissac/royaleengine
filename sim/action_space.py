@@ -150,6 +150,7 @@ class FactorizedActionSpace:
         self,
         raw_masks: np.ndarray,
         hand_pending: np.ndarray | None = None,
+        ability_command_ticks: np.ndarray | None = None,
     ) -> FactorizedMasks:
         """Convert flat `(..., total_actions)` crforge masks into factorized boolean masks."""
         masks = np.asarray(raw_masks, dtype=bool)
@@ -173,6 +174,11 @@ class FactorizedActionSpace:
         type_mask[..., ACTION_ABILITY_0] = masks[..., self.first_ability]
         if self.ability_slots >= 2:
             type_mask[..., ACTION_ABILITY_1] = masks[..., self.first_ability + 1]
+        if ability_command_ticks is not None:
+            ab_pend = np.asarray(ability_command_ticks) > 0
+            type_mask[..., ACTION_ABILITY_0] &= ~ab_pend[..., 0]
+            if self.ability_slots >= 2 and ab_pend.shape[-1] >= 2:
+                type_mask[..., ACTION_ABILITY_1] &= ~ab_pend[..., 1]
         has_non_wait = (
             type_mask[..., ACTION_PLAY_CARD]
             | type_mask[..., ACTION_ABILITY_0]

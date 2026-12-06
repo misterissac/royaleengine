@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import os
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as torch_dist
 import yaml
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
@@ -19,14 +23,24 @@ from torch import nn
 from features.card_stats import CardStatsTable
 from features.encoder import (
     ENCODER_VERSION,
+    OPP_TIER_DIM,
     EncoderBatch,
     ObsEncoder,
+    encode_opp_tier,
 )
-from features.mirror import mirror_actions_np, mirror_encoder_batch_np
+from features.mirror import mirror_actions_np, mirror_dict_torch, mirror_encoder_batch_np
 from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
-from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION
+from sim.action_space import (
+    ACTION_PLAY_CARD,
+    ACTION_WAIT,
+    ARENA_COLS,
+    ARENA_ROWS,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_TILES,
+)
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.delay_wrapper import DelayWrapperConfig
@@ -90,8 +104,14 @@ class PPOConfig:
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.70, "scripted": 0.20, "wait": 0.10}
     )
+    opponent_curriculum: list[dict[str, Any]] = field(default_factory=list)
+    random_cap_wr_threshold: float = 0.95
+    random_cap_prob: float = 0.10
+    snapshot_interval_updates: int = 25
+    max_snapshots: int = 8
     mirror_prob: float = 0.0
     mirror_augment: bool = True
+    mirror_kl_coef: float = 0.0
     use_meta_pool: bool = True
 
     # Model & initialization
@@ -99,8 +119,10 @@ class PPOConfig:
     init_checkpoint: str = ""
     bc_warmstart: BCWarmstartConfig = field(default_factory=BCWarmstartConfig)
     bc_kl_coef_start: float = 0.05
-    bc_kl_coef_end: float = 0.005
-    bc_kl_anneal_updates: int = 250
+    bc_kl_coef_end: float = 0.015
+    bc_kl_anneal_updates: int = 400
+    anchor_refresh_interval: int = 0
+    anchor_refresh_min_wr: float = 0.55
 
     # Reward
     reward: RewardConfig = field(default_factory=RewardConfig)
@@ -113,18 +135,18 @@ class PPOConfig:
     gae_lambda: float = 0.97
     lr: float = 3e-4
     lr_end: float = 1e-4
-    tile_prior_lr_scale: float = 0.20
+    tile_prior_lr_scale: float = 0.50
     clip_coef: float = 0.2
     value_clip_coef: float = 0.0
     vf_coef: float = 0.5
     v_obs_coef: float = 0.50
-    entropy_coef_start: float = 0.015
-    entropy_coef_end: float = 0.005
+    entropy_coef_start: float = 0.005
+    entropy_coef_end: float = 0.001
     ent_slot_weight: float = 0.15
-    ent_tile_weight: float = 0.015
+    ent_tile_weight: float = 0.005
     pg_type_weight: float = 1.0
     pg_slot_weight: float = 1.2
-    pg_tile_weight: float = 0.15
+    pg_tile_weight: float = 0.60
     target_kl: float = 0.02
     weight_decay: float = 0.0
     max_grad_norm: float = 1.0
@@ -140,6 +162,7 @@ class PPOConfig:
     sync_hf_repo_id: str = ""
     sync_r2_bucket: str = ""
     sync_prefix: str = "royaleengine/checkpoints"
+    sync_primary_metric: str = "auto"
     keep_top_k: int = 3
     milestone_interval: int = 1000
     save_every_updates: int = 20
@@ -181,15 +204,74 @@ def resolve_device(requested: str) -> torch.device:
     return torch.device(req)
 
 
-def _masked_norm(adv: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Center and std-normalize `adv` strictly over `mask > 0.5` without stream sync."""
+def _init_distributed_if_needed(requested_device: str) -> tuple[int, int, int, torch.device]:
+    """Initialize torch.distributed if launched under `torchrun` (`WORLD_SIZE > 1`)."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    base_dev = resolve_device(requested_device)
+    if world_size <= 1:
+        return 0, 1, 0, base_dev
+
+    backend = "nccl" if base_dev.type == "cuda" else "gloo"
+    if base_dev.type == "cuda":
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = base_dev
+    if not torch_dist.is_initialized():
+        torch_dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
+    return torch_dist.get_rank(), torch_dist.get_world_size(), local_rank, device
+
+
+def _broadcast_model(model: nn.Module, src: int = 0) -> None:
+    if not (torch_dist.is_available() and torch_dist.is_initialized() and torch_dist.get_world_size() > 1):
+        return
+    for p in model.parameters():
+        torch_dist.broadcast(p.data, src=src)
+
+
+def _sync_model_grads(model: nn.Module, world_size: int) -> None:
+    if world_size <= 1 or not (torch_dist.is_available() and torch_dist.is_initialized()):
+        return
+    inv = 1.0 / float(world_size)
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if p.grad is None:
+            p.grad = torch.zeros_like(p.data)
+        torch_dist.all_reduce(p.grad, op=torch_dist.ReduceOp.SUM)
+        p.grad.mul_(inv)
+
+
+def _masked_norm(
+    adv: torch.Tensor,
+    mask: torch.Tensor,
+    tier_ids: torch.Tensor | None = None,
+    *,
+    min_tier_samples: int = 8,
+) -> torch.Tensor:
+    """Center and std-normalize `adv` over `mask > 0.5` (per opponent tier when >= 8 samples)."""
     denom = mask.sum()
     denom_safe = denom.clamp(min=1.0)
     mean = (adv * mask).sum() / denom_safe
     diff = (adv - mean) * mask
     var = (diff.pow(2) * mask).sum() / denom_safe
-    normed = diff / (var.sqrt() + 1e-8)
-    return torch.where(denom >= 2.0, normed, adv * mask)
+    global_normed = torch.where(denom >= 2.0, diff / (var.sqrt() + 1e-8), adv * mask)
+    if tier_ids is None:
+        return global_normed
+
+    out = global_normed
+    for tid in range(OPP_TIER_DIM):
+        t_mask = mask * (tier_ids == tid).to(mask.dtype)
+        t_denom = t_mask.sum()
+        t_denom_safe = t_denom.clamp(min=1.0)
+        t_mean = (adv * t_mask).sum() / t_denom_safe
+        t_diff = (adv - t_mean) * t_mask
+        t_var = (t_diff.pow(2) * t_mask).sum() / t_denom_safe
+        t_normed = t_diff / (t_var.sqrt() + 1e-8)
+        use_tier = (t_mask > 0.5) & (t_denom >= float(min_tier_samples))
+        out = torch.where(use_tier, t_normed, out)
+    return out
 
 
 def _masked_clipped_pg(
@@ -199,6 +281,7 @@ def _masked_clipped_pg(
     mask: torch.Tensor,
     clip_coef: float,
     *,
+    tier_ids: torch.Tensor | None = None,
     min_samples_scale: float = 8.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute masked clipped PPO surrogate, approx KL, and clip fraction for one stage."""
@@ -208,7 +291,7 @@ def _masked_clipped_pg(
     denom_safe = denom.clamp(min=1.0)
     dlp = new_lp - old_lp
     ratio = torch.exp(dlp.clamp(-20.0, 20.0))
-    adv_n = _masked_norm(adv, mask)
+    adv_n = _masked_norm(adv, mask, tier_ids=tier_ids)
     pg1 = -adv_n * ratio
     pg2 = -adv_n * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
     pg = active * sample_scale * ((torch.maximum(pg1, pg2) * mask).sum() / denom_safe)
@@ -255,6 +338,8 @@ class _RolloutStorage:
             {k: [] for k in _ENCODER_KEYS} for _ in range(self.num_seats)
         ]
         self._hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
+        self._anc_hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
+        self._mir_hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
         self._actions: list[list[int]] = [[] for _ in range(self.num_seats)]
         self._log_probs: list[list[float]] = [[] for _ in range(self.num_seats)]
         self._lp_type: list[list[float]] = [[] for _ in range(self.num_seats)]
@@ -267,6 +352,7 @@ class _RolloutStorage:
         self._truncated: list[list[bool]] = [[] for _ in range(self.num_seats)]
         self._valid: list[list[bool]] = [[] for _ in range(self.num_seats)]
         self._dt_ticks: list[list[int]] = [[] for _ in range(self.num_seats)]
+        self._opp_tier: list[list[int]] = [[] for _ in range(self.num_seats)]
 
     def add_seat_step(
         self,
@@ -283,6 +369,9 @@ class _RolloutStorage:
         lp_type: float = 0.0,
         lp_slot: float = 0.0,
         lp_tile: float = 0.0,
+        opp_tier: int = 0,
+        anc_hx_before: np.ndarray | None = None,
+        mir_hx_before: np.ndarray | None = None,
     ) -> int:
         """Append one decision transition for `seat_idx` and return its transition index."""
         obs_lists = self._obs[seat_idx]
@@ -290,6 +379,10 @@ class _RolloutStorage:
             val = getattr(enc_batch, k)
             obs_lists[k].append(val[batch_row])
         self._hx_init[seat_idx].append(hx_before)
+        if anc_hx_before is not None:
+            self._anc_hx_init[seat_idx].append(anc_hx_before)
+        if mir_hx_before is not None:
+            self._mir_hx_init[seat_idx].append(mir_hx_before)
         self._actions[seat_idx].append(int(action))
         self._log_probs[seat_idx].append(float(log_prob))
         self._lp_type[seat_idx].append(float(lp_type))
@@ -302,6 +395,7 @@ class _RolloutStorage:
         self._truncated[seat_idx].append(False)
         self._valid[seat_idx].append(bool(valid))
         self._dt_ticks[seat_idx].append(0)
+        self._opp_tier[seat_idx].append(int(opp_tier))
         return len(self._actions[seat_idx]) - 1
 
     def accumulate_outcome(
@@ -343,7 +437,10 @@ class _RolloutStorage:
         chunk_ret: list[np.ndarray] = []
         chunk_dones_gru: list[np.ndarray] = []
         chunk_valid: list[np.ndarray] = []
+        chunk_opp_tier: list[np.ndarray] = []
         chunk_hx0: list[np.ndarray] = []
+        chunk_anc_hx0: list[np.ndarray] = []
+        chunk_mir_hx0: list[np.ndarray] = []
 
         all_ret_valid: list[np.ndarray] = []
         all_vf_valid: list[np.ndarray] = []
@@ -427,10 +524,24 @@ class _RolloutStorage:
             chunk_ret.append(_pad_and_chunk(ret_arr, 0.0))
             chunk_dones_gru.append(_pad_and_chunk(d_gru_arr, 1.0))
             chunk_valid.append(_pad_and_chunk(v_f_arr, 0.0))
+            tier_arr = np.asarray(self._opp_tier[s], dtype=np.int64)
+            chunk_opp_tier.append(_pad_and_chunk(tier_arr, 0))
             hx_indices = [c * sl for c in range(n_chunks_s)]
             chunk_hx0.append(
                 np.stack([self._hx_init[s][idx] for idx in hx_indices], axis=0).astype(np.float32)
             )
+            if len(self._anc_hx_init[s]) == l_len:
+                chunk_anc_hx0.append(
+                    np.stack([self._anc_hx_init[s][idx] for idx in hx_indices], axis=0).astype(
+                        np.float32
+                    )
+                )
+            if len(self._mir_hx_init[s]) == l_len:
+                chunk_mir_hx0.append(
+                    np.stack([self._mir_hx_init[s][idx] for idx in hx_indices], axis=0).astype(
+                        np.float32
+                    )
+                )
 
         out: dict[str, np.ndarray] = {
             k: np.concatenate(v_list, axis=0) for k, v_list in chunk_obs.items()
@@ -445,7 +556,12 @@ class _RolloutStorage:
         out["returns"] = np.concatenate(chunk_ret, axis=0)
         out["dones_gru"] = np.concatenate(chunk_dones_gru, axis=0)
         out["valid"] = np.concatenate(chunk_valid, axis=0)
+        out["opp_tier"] = np.concatenate(chunk_opp_tier, axis=0)
         out["hx0"] = np.concatenate(chunk_hx0, axis=0)
+        if len(chunk_anc_hx0) == len(chunk_hx0):
+            out["anc_hx0"] = np.concatenate(chunk_anc_hx0, axis=0)
+        if len(chunk_mir_hx0) == len(chunk_hx0):
+            out["mir_hx0"] = np.concatenate(chunk_mir_hx0, axis=0)
 
         ev = 0.0
         if all_ret_valid:
@@ -463,16 +579,35 @@ class RecurrentPPOLearner:
 
     def __init__(self, config: PPOConfig) -> None:
         self.config = config
-        self.device = resolve_device(config.device)
+        self.rank, self.world_size, self.local_rank, self.device = _init_distributed_if_needed(
+            config.device
+        )
+        self.is_distributed = self.world_size > 1
+        self.is_main_process = self.rank == 0
         torch.manual_seed(config.seed)
-        self.rng = np.random.default_rng(config.seed)
+        self.rank_seed = int(config.seed) + 100_000 * self.rank
+        self.rng = np.random.default_rng(self.rank_seed)
 
         self.out_dir = Path(config.out_dir).expanduser().resolve()
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        if self.is_main_process:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+        if self.is_distributed:
+            torch_dist.barrier()
+
+        local_num_envs = (
+            max(1, int(config.num_envs) // self.world_size)
+            if self.is_distributed
+            else int(config.num_envs)
+        )
+        local_threads = (
+            max(1, int(config.threads) // self.world_size)
+            if self.is_distributed
+            else int(config.threads)
+        )
 
         env_cfg = EnvConfig(
-            num_envs=config.num_envs,
-            threads=config.threads,
+            num_envs=local_num_envs,
+            threads=local_threads,
             decision_ticks=config.decision_ticks,
             fast_chain_ticks=config.fast_chain_ticks,
             max_fast_chain=config.max_fast_chain,
@@ -491,31 +626,34 @@ class RecurrentPPOLearner:
                 decision_ticks=config.decision_ticks,
             ),
             jvm_heap=config.jvm_heap,
-            seed=config.seed,
+            seed=self.rank_seed,
         )
         self.env = CrforgeVecEnv(env_cfg)
         self.card_stats = CardStatsTable(self.env.tables_dir)
         self.encoder = ObsEncoder(self.env.schema, self.env.vocab_names, self.card_stats)
         self.model = DilatedResNetGRU(self.encoder.card_stats_matrix, config.model).to(self.device)
+        if self.is_distributed:
+            _broadcast_model(self.model, src=0)
         self.optimizer = self._build_optimizer()
         self.use_amp = bool(config.use_amp and self.device.type == "cuda")
         self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
         self.reward_shaper = RewardShaper(self.env.schema, self.env.num_envs, config.reward)
 
+        n_envs = self.env.num_envs
         self.self_play = config.opponent == "self"
         if self.self_play:
-            self.env_indices = np.repeat(np.arange(config.num_envs), 2)
-            self.seat_indices = np.tile(np.array([0, 1], dtype=np.int32), config.num_envs)
+            self.env_indices = np.repeat(np.arange(n_envs), 2)
+            self.seat_indices = np.tile(np.array([0, 1], dtype=np.int32), n_envs)
         else:
-            self.env_indices = np.arange(config.num_envs, dtype=np.int32)
-            self.seat_indices = (np.arange(config.num_envs, dtype=np.int32)) % 2
+            self.env_indices = np.arange(n_envs, dtype=np.int32)
+            self.seat_indices = (np.arange(n_envs, dtype=np.int32)) % 2
 
         self._opp_callables: dict[str, Any] = {}
         self._opp_mix_names, self._opp_mix_probs = self._parse_opponent_mix()
         self.opponent_policy = self._build_opponent(config.opponent)
-        self._env_opp_kind: list[str] = [config.opponent] * config.num_envs
+        self._env_opp_kind: list[str] = [config.opponent] * n_envs
         self.opp_rngs = [
-            np.random.default_rng(config.seed + 1000 + i) for i in range(config.num_envs)
+            np.random.default_rng(self.rank_seed + 1000 + i) for i in range(n_envs)
         ]
 
         self.num_seats = len(self.env_indices)
@@ -529,24 +667,31 @@ class RecurrentPPOLearner:
         self.env_steps = 0
         self.hx = self.model.init_hidden(self.num_seats, self.device)
         self.anchor_model: DilatedResNetGRU | None = None
+        self.anchor_hx: torch.Tensor | None = None
+        self.mir_hx: torch.Tensor | None = None
         self._anchor_source: Path | None = None
+        self._snapshot_pool: list[dict[str, Any]] = []
+        self._opp_model: DilatedResNetGRU | None = None
+        self._opp_hx: torch.Tensor | None = None
+        self._active_snap_idx: int = -1
+        self._env_snap_idx = np.full(n_envs, -1, dtype=np.int64)
         self._initialized = False
-        self.syncer = self._build_syncer()
+        self.syncer = self._build_syncer() if self.is_main_process else None
+        if self.is_distributed and self.is_main_process:
+            print(
+                f"[PPO] distributed world_size={self.world_size} device={self.device} "
+                f"local_envs={n_envs} local_threads={local_threads}",
+                flush=True,
+            )
 
     def _build_optimizer(self) -> torch.optim.AdamW:
-        spatial_head_keys = (
-            "tile_prior_proj",
-            "tile_prior_basis",
-            "tile_conv",
-            "spatial_proj",
-            "slot_film",
-        )
+        # Throttle ONLY tile_prior_basis so tile_conv / spatial_proj / slot_film co-adapt at 1.0x LR
         prior_params: list[nn.Parameter] = []
         base_params: list[nn.Parameter] = []
         for name, param in self.model.named_parameters():
             if not param.requires_grad:
                 continue
-            if any(k in name for k in spatial_head_keys):
+            if "tile_prior_basis" in name:
                 prior_params.append(param)
             else:
                 base_params.append(param)
@@ -577,6 +722,15 @@ class RecurrentPPOLearner:
         probs /= probs.sum()
         return names, probs
 
+    def _all_configured_opponents(self) -> set[str]:
+        opps = set(self._opp_mix_names)
+        for stage in self.config.opponent_curriculum:
+            mix = stage.get("mix") or {}
+            for k, v in mix.items():
+                if float(v) > 0.0:
+                    opps.add(str(k))
+        return opps
+
     def _build_single_opponent(self, name: str):
         if name == "random":
             return random_opponent
@@ -592,17 +746,22 @@ class RecurrentPPOLearner:
             teacher = SearchTeacher(depth=0, card_stats=self.card_stats)
             teacher.bind(self.env.vb)
             return teacher
+        if name == "self_snapshot":
+            return None
         raise ValueError(f"Unsupported training opponent: {name!r}")
 
     def _build_opponent(self, name: str):
         if name == "self":
             return None
         if name == "mixed":
-            for k in self._opp_mix_names:
-                self._opp_callables[k] = self._build_single_opponent(k)
-            return self._opp_callables[self._opp_mix_names[0]]
+            for k in sorted(self._all_configured_opponents()):
+                if k != "self_snapshot":
+                    self._opp_callables[k] = self._build_single_opponent(k)
+            first_callable = next((k for k in self._opp_mix_names if k in self._opp_callables), None)
+            return self._opp_callables[first_callable] if first_callable else None
         opp = self._build_single_opponent(name)
-        self._opp_callables[name] = opp
+        if opp is not None:
+            self._opp_callables[name] = opp
         return opp
 
     def _build_syncer(self) -> CheckpointSyncer | None:
@@ -615,11 +774,17 @@ class RecurrentPPOLearner:
             r2_bucket=self.config.sync_r2_bucket or None,
             prefix=self.config.sync_prefix,
         )
+        pm = self.config.sync_primary_metric
+        if pm == "auto":
+            if self.config.opponent == "mixed" and "scripted" in self._all_configured_opponents():
+                pm = "wr100_scripted"
+            else:
+                pm = "win_rate"
         return CheckpointSyncer(
             backend,
             keep_top_k=self.config.keep_top_k,
             milestone_interval=self.config.milestone_interval,
-            primary_metric="win_rate",
+            primary_metric=pm,
         )
 
     def prepare_initialization(self) -> None:
@@ -632,13 +797,14 @@ class RecurrentPPOLearner:
                 ckpt = torch.load(ckpt_path, map_location=self.device)
                 self.model.load_state_dict(ckpt["model_state"])
                 self._anchor_source = ckpt_path
-                print(f"[PPO] loaded init_checkpoint={ckpt_path}")
+                if self.is_main_process:
+                    print(f"[PPO] loaded init_checkpoint={ckpt_path}")
             elif self.config.bc_warmstart.enabled:
                 bc_cfg = BCWarmstartConfig(
                     **{
                         **asdict(self.config.bc_warmstart),
-                        "num_envs": self.config.num_envs,
-                        "threads": self.config.threads,
+                        "num_envs": self.env.num_envs,
+                        "threads": max(1, int(self.config.threads) // self.world_size),
                         "decision_ticks": self.config.decision_ticks,
                         "fast_chain_ticks": self.config.fast_chain_ticks,
                         "max_fast_chain": self.config.max_fast_chain,
@@ -672,6 +838,8 @@ class RecurrentPPOLearner:
                 self.update_step = 0
                 self.env_steps = 0
                 self._anchor_source = bc_path
+                if self.is_main_process and self.syncer is not None:
+                    self.syncer.sync_auxiliary_file(bc_path, "bc_init.pt")
         else:
             if self.config.init_checkpoint:
                 p = Path(self.config.init_checkpoint).expanduser().resolve()
@@ -679,6 +847,10 @@ class RecurrentPPOLearner:
                     self._anchor_source = p
             elif (self.out_dir / "bc_init.pt").is_file():
                 self._anchor_source = self.out_dir / "bc_init.pt"
+
+        if self.is_distributed:
+            torch_dist.barrier()
+            _broadcast_model(self.model, src=0)
 
         need_anchor = self._anchor_source is not None and (
             self.config.bc_kl_coef_end > 0.0
@@ -693,12 +865,118 @@ class RecurrentPPOLearner:
             )
             anc_ckpt = torch.load(self._anchor_source, map_location=self.device)
             anc.load_state_dict(anc_ckpt["model_state"])
+            if self.is_distributed:
+                _broadcast_model(anc, src=0)
             anc.eval()
             for p in anc.parameters():
                 p.requires_grad_(False)
             self.anchor_model = anc
-            print(f"[PPO] initialized frozen BC KL anchor from {self._anchor_source.name}")
+            self.anchor_hx = anc.init_hidden(self.num_seats, self.device)
+            if self.is_main_process:
+                print(f"[PPO] initialized frozen BC KL anchor from {self._anchor_source.name}")
+        if self.config.mirror_kl_coef > 0.0:
+            self.mir_hx = self.model.init_hidden(self.num_seats, self.device)
         self._initialized = True
+
+    def _current_opponent_mix(
+        self, recent_wins_by_opp: dict[str, deque[float]]
+    ) -> tuple[list[str], np.ndarray]:
+        mix = dict(self.config.opponent_mix)
+        best_min_u = -1
+        for stage in self.config.opponent_curriculum:
+            min_u = int(stage.get("min_update", 0))
+            if self.update_step >= min_u and min_u >= best_min_u and isinstance(stage.get("mix"), dict):
+                best_min_u = min_u
+                mix = {str(k): float(v) for k, v in stage["mix"].items()}
+
+        items = {str(k): max(0.0, float(v)) for k, v in mix.items() if float(v) > 0.0}
+        if not self._snapshot_pool:
+            items.pop("self_snapshot", None)
+        if not items:
+            return ["random"], np.asarray([1.0], dtype=np.float64)
+
+        total = sum(items.values())
+        probs_map = {k: v / total for k, v in items.items()}
+        r_hist = recent_wins_by_opp.get("random")
+        if (
+            "random" in probs_map
+            and len(probs_map) > 1
+            and r_hist is not None
+            and len(r_hist) >= 20
+            and (sum(r_hist) / len(r_hist)) > float(self.config.random_cap_wr_threshold)
+        ):
+            cap = min(probs_map["random"], float(self.config.random_cap_prob))
+            if probs_map["random"] > cap:
+                probs_map["random"] = cap
+                rem_sum = sum(v for k, v in probs_map.items() if k != "random")
+                if rem_sum > 0.0:
+                    scale = (1.0 - cap) / rem_sum
+                    for k in list(probs_map):
+                        if k != "random":
+                            probs_map[k] *= scale
+
+        names = list(probs_map.keys())
+        probs = np.asarray([probs_map[k] for k in names], dtype=np.float64)
+        probs /= probs.sum()
+        return names, probs
+
+    def _maybe_push_snapshot(self) -> None:
+        if "self_snapshot" not in self._all_configured_opponents():
+            return
+        interval = max(1, int(self.config.snapshot_interval_updates))
+        if self.update_step != 1 and (self.update_step % interval) != 0:
+            return
+        state_cpu = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+        self._snapshot_pool.append({"state": state_cpu, "games": 0.0, "wins": 0.0})
+        max_snaps = max(1, int(self.config.max_snapshots))
+        if len(self._snapshot_pool) > max_snaps:
+            self._snapshot_pool = self._snapshot_pool[-max_snaps:]
+
+    def _prepare_pfsp_snapshot(self) -> int:
+        if not self._snapshot_pool:
+            return -1
+        if self.is_main_process:
+            weights = np.empty(len(self._snapshot_pool), dtype=np.float64)
+            for idx, rec in enumerate(self._snapshot_pool):
+                snap_wr = (rec["wins"] + 0.5) / (rec["games"] + 1.0)
+                weights[idx] = (1.0 - snap_wr) ** 2 + 0.15
+            weights /= weights.sum()
+            snap_idx = int(self.rng.choice(len(self._snapshot_pool), p=weights))
+        else:
+            snap_idx = 0
+        if self.is_distributed:
+            obj = [snap_idx]
+            torch_dist.broadcast_object_list(obj, src=0)
+            snap_idx = int(obj[0])
+        if self._opp_model is None:
+            self._opp_model = DilatedResNetGRU(
+                self.encoder.card_stats_matrix, self.config.model
+            ).to(self.device)
+            self._opp_model.eval()
+            for p in self._opp_model.parameters():
+                p.requires_grad_(False)
+        if self._opp_hx is None:
+            self._opp_hx = self._opp_model.init_hidden(self.env.num_envs, self.device)
+        if snap_idx != self._active_snap_idx:
+            self._opp_model.load_state_dict(self._snapshot_pool[snap_idx]["state"])
+            self._opp_model.eval()
+            self._active_snap_idx = snap_idx
+        return snap_idx
+
+    def _maybe_refresh_anchor(self, wr100_scripted: float) -> None:
+        interval = int(self.config.anchor_refresh_interval)
+        if (
+            interval <= 0
+            or self.anchor_model is None
+            or (self.update_step % interval) != 0
+            or wr100_scripted < float(self.config.anchor_refresh_min_wr)
+        ):
+            return
+        with torch.no_grad():
+            for p_anc, p_cur in zip(
+                self.anchor_model.parameters(), self.model.parameters(), strict=True
+            ):
+                p_anc.data.mul_(0.5).add_(0.5 * p_cur.data)
 
     def _reset_env(self) -> None:
         opp_pool = META_OPPONENT_DECKS if self.config.use_meta_pool else ()
@@ -707,7 +985,7 @@ class RecurrentPPOLearner:
         else:
             mirror_p = self.config.mirror_prob
         obs, _, _ = self.env.reset_from_pool(
-            seed=self.config.seed,
+            seed=self.rank_seed,
             own_deck=HOG_26_EQ,
             opp_decks=opp_pool,
             mirror_prob=mirror_p,
@@ -715,17 +993,24 @@ class RecurrentPPOLearner:
         )
         self.reward_shaper.reset(obs)
         self.hx = self.model.init_hidden(self.num_seats, self.device)
+        if self.anchor_model is not None:
+            self.anchor_hx = self.anchor_model.init_hidden(self.num_seats, self.device)
+        if self.config.mirror_kl_coef > 0.0:
+            self.mir_hx = self.model.init_hidden(self.num_seats, self.device)
+        if self._opp_hx is not None:
+            self._opp_hx.zero_()
         if self.config.mirror_augment:
             self._seat_mirrored = self.rng.random(self.num_seats) < 0.5
         else:
             self._seat_mirrored = np.zeros(self.num_seats, dtype=bool)
         if self.config.opponent == "mixed":
+            names, probs = self._current_opponent_mix({})
             self._env_opp_kind = [
-                str(self.rng.choice(self._opp_mix_names, p=self._opp_mix_probs))
-                for _ in range(self.env.num_envs)
+                str(self.rng.choice(names, p=probs)) for _ in range(self.env.num_envs)
             ]
         else:
             self._env_opp_kind = [self.config.opponent] * self.env.num_envs
+        self._env_snap_idx.fill(-1)
 
     def _select_batch_encode_subset(
         self,
@@ -744,11 +1029,15 @@ class RecurrentPPOLearner:
         actor_masks = masks_all[envs, seats]
         actor_delay = delay_all[envs, seats]
         opp_obs = obs_all[envs, 1 - seats]
+        tiers = np.asarray(
+            [encode_opp_tier(self._env_opp_kind[int(ei)]) for ei in envs], dtype=np.int64
+        )
         enc = self.encoder.encode_batch(
             actor_obs,
             actor_masks,
             delay_pending=actor_delay,
             opp_obs=opp_obs,
+            opp_tier=tiers,
         )
         if self.config.mirror_augment:
             mir_mask = self._seat_mirrored if seat_sel is None else self._seat_mirrored[seat_sel]
@@ -799,20 +1088,33 @@ class RecurrentPPOLearner:
 
     def try_resume(self) -> bool:
         """Resume from `out_dir/latest.pt` or remote `CheckpointSyncer` if available."""
-        local_latest = self.out_dir / "latest.pt"
-        if local_latest.is_file():
-            self.load_checkpoint(local_latest)
-            return True
-        if self.syncer is not None:
-            try:
-                _, restored = self.syncer.load_latest(self.out_dir / "resumed")
-                pt = restored / "latest.pt" if restored.is_dir() else restored
-                if pt.is_file():
-                    self.load_checkpoint(pt)
-                    return True
-            except FileNotFoundError:
-                return False
-        return False
+        resumed = False
+        ckpt_path_str = ""
+        if self.is_main_process:
+            local_latest = self.out_dir / "latest.pt"
+            if local_latest.is_file():
+                self.load_checkpoint(local_latest)
+                resumed = True
+                ckpt_path_str = str(local_latest)
+            elif self.syncer is not None:
+                try:
+                    _, restored = self.syncer.load_latest(self.out_dir / "resumed")
+                    pt = restored / "latest.pt" if restored.is_dir() else restored
+                    if pt.is_file():
+                        self.load_checkpoint(pt)
+                        resumed = True
+                        ckpt_path_str = str(pt)
+                except FileNotFoundError:
+                    resumed = False
+        if self.is_distributed:
+            payload = [resumed, ckpt_path_str]
+            torch_dist.broadcast_object_list(payload, src=0)
+            resumed = bool(payload[0])
+            ckpt_path_str = str(payload[1])
+            if resumed and not self.is_main_process:
+                self.load_checkpoint(ckpt_path_str)
+            torch_dist.barrier()
+        return resumed
 
     def train(self, updates: int | None = None) -> list[dict[str, float]]:
         """Execute recurrent PPO rollout + update loop with fast-chain intra-decision sequencing."""
@@ -829,24 +1131,43 @@ class RecurrentPPOLearner:
         macro_ticks = max(1, int(self.config.decision_ticks))
         sub_steps = max(1, macro_ticks // vb_ticks)
         max_chain = min(max(1, int(self.config.max_fast_chain)), sub_steps)
+        ab_cmd_idx = np.asarray(self.env.schema.header["ability_command_ticks"], dtype=np.int64)
+        ab_slots = min(self.env.schema.ability_slots, len(ab_cmd_idx))
         recent_wins: deque[float] = deque(maxlen=100)
         recent_wins_by_opp: dict[str, deque[float]] = {
             k: deque(maxlen=100)
-            for k in (set(self._opp_mix_names) | {"random", "scripted", "wait"})
+            for k in (
+                self._all_configured_opponents()
+                | {"random", "scripted", "wait", "search_d0", "self_snapshot"}
+            )
         }
+        cur_mix_names, cur_mix_probs = self._current_opponent_mix(recent_wins_by_opp)
+        cur_snap_idx = -1
+        rollout_outcomes: list[tuple[str, float, int]] = []
 
         def _record_opp_outcome(env_i: int, outcome: float) -> None:
-            recent_wins.append(outcome)
             opp_k = self._env_opp_kind[env_i]
-            recent_wins_by_opp.setdefault(opp_k, deque(maxlen=100)).append(outcome)
+            s_idx = int(self._env_snap_idx[env_i]) if opp_k == "self_snapshot" else -1
+            rollout_outcomes.append((opp_k, float(outcome), s_idx))
             if self.config.opponent == "mixed":
-                self._env_opp_kind[env_i] = str(
-                    self.rng.choice(self._opp_mix_names, p=self._opp_mix_probs)
-                )
+                next_opp = str(self.rng.choice(cur_mix_names, p=cur_mix_probs))
+                self._env_opp_kind[env_i] = next_opp
+                self._env_snap_idx[env_i] = cur_snap_idx if next_opp == "self_snapshot" else -1
+                if self._opp_hx is not None:
+                    self._opp_hx[:, env_i].zero_()
 
         while self.update_step < target_updates:
             self.update_step += 1
             upd_t0 = time.time()
+            self._maybe_push_snapshot()
+            cur_mix_names, cur_mix_probs = self._current_opponent_mix(recent_wins_by_opp)
+            if self.config.opponent == "mixed" and "self_snapshot" in cur_mix_names:
+                cur_snap_idx = self._prepare_pfsp_snapshot()
+                for ei in range(self.env.num_envs):
+                    if self._env_opp_kind[ei] == "self_snapshot" and self._env_snap_idx[ei] < 0:
+                        self._env_snap_idx[ei] = cur_snap_idx
+            else:
+                cur_snap_idx = -1
             frac = min(1.0, float(self.update_step - 1) / float(max(1, target_updates - 1)))
             lr_now = self.config.lr + frac * (self.config.lr_end - self.config.lr)
             ent_coef = self.config.entropy_coef_start + frac * (
@@ -873,9 +1194,13 @@ class RecurrentPPOLearner:
             else:
                 bc_kl_coef = 0.0
 
+            track_anc = self.anchor_model is not None and self.anchor_hx is not None and bc_kl_coef > 0.0
+            track_mir = float(self.config.mirror_kl_coef) > 0.0 and self.mir_hx is not None
+
             # 1. Collect rollout (500 ms macro windows with 1-tick/50 ms intra-window fast chains)
             self.model.eval()
             self.storage.clear()
+            rollout_outcomes.clear()
             ep_wins = 0
             ep_losses = 0
             ep_draws = 0
@@ -900,12 +1225,29 @@ class RecurrentPPOLearner:
                 enc_batch = self._select_batch_encode_subset(obs_all, masks_all, delay_feat, None)
                 t_batch = enc_batch.to_torch(self.device)
                 hx_before_np = self.hx.squeeze(0).detach().cpu().numpy()
+                anc_hx_before_np = (
+                    self.anchor_hx.squeeze(0).detach().cpu().numpy() if track_anc else None
+                )
+                mir_hx_before_np = (
+                    self.mir_hx.squeeze(0).detach().cpu().numpy() if track_mir else None
+                )
 
                 with torch.no_grad():
                     with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
                         dist, v_obs, v_full, next_hx = self.model.forward_step(
                             t_batch, self.hx, include_critic_full=True
                         )
+                        if track_anc:
+                            assert self.anchor_model is not None and self.anchor_hx is not None
+                            _, _, _, next_anc_hx = self.anchor_model.forward_step(
+                                t_batch, self.anchor_hx, include_critic_full=False
+                            )
+                        if track_mir:
+                            assert self.mir_hx is not None
+                            mir_t_batch = mirror_encoder_batch_np(enc_batch).to_torch(self.device)
+                            _, _, _, next_mir_hx = self.model.forward_step(
+                                mir_t_batch, self.mir_hx, include_critic_full=False
+                            )
                     acts_t, lp_t, lpt_t, lps_t, lptl_t = (
                         self.model.action_head.sample_with_parts(dist)
                     )
@@ -934,10 +1276,12 @@ class RecurrentPPOLearner:
                         lp_type=float(lpt_np[s]),
                         lp_slot=float(lps_np[s]),
                         lp_tile=float(lptl_np[s]),
+                        opp_tier=encode_opp_tier(self._env_opp_kind[env_i]),
+                        anc_hx_before=anc_hx_before_np[s] if anc_hx_before_np is not None else None,
+                        mir_hx_before=mir_hx_before_np[s] if mir_hx_before_np is not None else None,
                     )
                     if is_v:
                         decisions_collected += 1
-                        self.env_steps += 1
 
                 env_acts = (
                     np.where(self._seat_mirrored, mirror_actions_np(acts_np), acts_np)
@@ -947,17 +1291,51 @@ class RecurrentPPOLearner:
                 full_actions = np.zeros((self.env.num_envs, 2), dtype=np.int32)
                 full_actions[self.env_indices, self.seat_indices] = env_acts
                 if not self.self_play:
+                    snap_envs: list[int] = []
                     for i in np.flatnonzero(valid_env):
-                        opp_s = 1 - int(self.seat_indices[i])
+                        env_i = int(i)
+                        opp_s = 1 - int(self.seat_indices[env_i])
+                        opp_k = self._env_opp_kind[env_i]
+                        if self.config.opponent == "mixed" and opp_k == "self_snapshot":
+                            snap_envs.append(env_i)
+                            continue
                         opp_fn = (
-                            self._opp_callables[self._env_opp_kind[i]]
+                            self._opp_callables[opp_k]
                             if self.config.opponent == "mixed"
                             else self.opponent_policy
                         )
                         if opp_fn is not None:
-                            full_actions[i, opp_s] = int(
-                                opp_fn(obs_all[i, opp_s], masks_all[i, opp_s], self.opp_rngs[i])
+                            full_actions[env_i, opp_s] = int(
+                                opp_fn(
+                                    obs_all[env_i, opp_s],
+                                    masks_all[env_i, opp_s],
+                                    self.opp_rngs[env_i],
+                                )
                             )
+                    if snap_envs and self._opp_model is not None and self._opp_hx is not None:
+                        snap_arr = np.asarray(snap_envs, dtype=np.int64)
+                        opp_s_arr = 1 - self.seat_indices[snap_arr]
+                        opp_enc = self.encoder.encode_batch(
+                            obs_all[snap_arr, opp_s_arr],
+                            masks_all[snap_arr, opp_s_arr],
+                            delay_pending=delay_feat[snap_arr, opp_s_arr],
+                            opp_obs=None,
+                        )
+                        with torch.no_grad():
+                            with torch.autocast(
+                                device_type=self.device.type, enabled=self.use_amp
+                            ):
+                                opp_dist, _, _, next_opp_hx = self._opp_model.forward_step(
+                                    opp_enc.to_torch(self.device),
+                                    self._opp_hx[:, snap_arr],
+                                    include_critic_full=False,
+                                )
+                            opp_acts_t, _, _ = self._opp_model.action_head.sample(opp_dist)
+                        self._opp_hx = self._opp_hx.clone()
+                        self._opp_hx[:, snap_arr] = next_opp_hx.float()
+                        full_actions[snap_arr, opp_s_arr] = (
+                            opp_acts_t.cpu().numpy().astype(np.int32)
+                        )
 
                 res = self.env.step(full_actions)
                 delay_feat = res.delay_pending
@@ -970,6 +1348,7 @@ class RecurrentPPOLearner:
                     res.reset_flags,
                     res.elixir_leaked,
                     res.inactivity_stall,
+                    high_elixir_wait=res.high_elixir_wait,
                 )
 
                 for s in range(self.num_seats):
@@ -998,6 +1377,14 @@ class RecurrentPPOLearner:
                 reset_hx = res.dones[self.env_indices] | res.reset_flags[self.env_indices]
                 hx_np_mask = torch.from_numpy((~reset_hx).astype(np.float32)).to(self.device)
                 self.hx = next_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
+                if track_anc:
+                    self.anchor_hx = next_anc_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
+                if track_mir:
+                    self.mir_hx = next_mir_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
+                if self._opp_hx is not None:
+                    opp_reset = res.dones | res.reset_flags
+                    opp_mask = torch.from_numpy((~opp_reset).astype(np.float32)).to(self.device)
+                    self._opp_hx = self._opp_hx * opp_mask.view(1, self.env.num_envs, 1)
                 if self.config.mirror_augment:
                     for s_idx in np.flatnonzero(res.reset_flags[self.env_indices]):
                         self._seat_mirrored[s_idx] = bool(self.rng.random() < 0.5)
@@ -1032,9 +1419,17 @@ class RecurrentPPOLearner:
                         for s in np.flatnonzero(last_non_wait & (~window_closed)):
                             env_i = int(self.env_indices[s])
                             seat_i = int(self.seat_indices[s])
-                            if not resetting_now[env_i] and bool(
-                                masks_sub[env_i, seat_i, 1:].any()
-                            ):
+                            if resetting_now[env_i]:
+                                continue
+                            has_play = bool(
+                                masks_sub[env_i, seat_i, 1:FIRST_ABILITY_ACTION].any()
+                            )
+                            has_ab = any(
+                                bool(masks_sub[env_i, seat_i, FIRST_ABILITY_ACTION + ab_k])
+                                and int(obs_sub[env_i, seat_i, ab_cmd_idx[ab_k]]) <= 0
+                                for ab_k in range(ab_slots)
+                            )
+                            if has_play or has_ab:
                                 active_list.append(int(s))
                         active_s = np.asarray(active_list, dtype=np.int64)
                     else:
@@ -1048,6 +1443,16 @@ class RecurrentPPOLearner:
                         t_sub = enc_sub.to_torch(self.device)
                         hx_sub_in = self.hx[:, active_s]
                         hx_sub_before = hx_sub_in.squeeze(0).detach().cpu().numpy()
+                        anc_sub_before = (
+                            self.anchor_hx[:, active_s].squeeze(0).detach().cpu().numpy()
+                            if track_anc
+                            else None
+                        )
+                        mir_sub_before = (
+                            self.mir_hx[:, active_s].squeeze(0).detach().cpu().numpy()
+                            if track_mir
+                            else None
+                        )
                         with torch.no_grad():
                             with torch.autocast(
                                 device_type=self.device.type, enabled=self.use_amp
@@ -1055,6 +1460,19 @@ class RecurrentPPOLearner:
                                 dist_s, vo_s, vf_s, next_hx_s = self.model.forward_step(
                                     t_sub, hx_sub_in, include_critic_full=True
                                 )
+                                if track_anc:
+                                    assert self.anchor_model is not None and self.anchor_hx is not None
+                                    _, _, _, next_anc_s = self.anchor_model.forward_step(
+                                        t_sub, self.anchor_hx[:, active_s], include_critic_full=False
+                                    )
+                                if track_mir:
+                                    assert self.mir_hx is not None
+                                    mir_t_sub = mirror_encoder_batch_np(enc_sub).to_torch(
+                                        self.device
+                                    )
+                                    _, _, _, next_mir_s = self.model.forward_step(
+                                        mir_t_sub, self.mir_hx[:, active_s], include_critic_full=False
+                                    )
                             acts_s_t, lp_s_t, lpt_s_t, lps_s_t, lptl_s_t = (
                                 self.model.action_head.sample_with_parts(dist_s)
                             )
@@ -1069,6 +1487,14 @@ class RecurrentPPOLearner:
 
                         self.hx = self.hx.clone()
                         self.hx[:, active_s] = next_hx_s.float()
+                        if track_anc:
+                            assert self.anchor_hx is not None
+                            self.anchor_hx = self.anchor_hx.clone()
+                            self.anchor_hx[:, active_s] = next_anc_s.float()
+                        if track_mir:
+                            assert self.mir_hx is not None
+                            self.mir_hx = self.mir_hx.clone()
+                            self.mir_hx[:, active_s] = next_mir_s.float()
 
                         for j, s in enumerate(active_s):
                             env_i = int(self.env_indices[s])
@@ -1087,6 +1513,13 @@ class RecurrentPPOLearner:
                                 lp_type=float(lpt_s_np[j]),
                                 lp_slot=float(lps_s_np[j]),
                                 lp_tile=float(lptl_s_np[j]),
+                                opp_tier=encode_opp_tier(self._env_opp_kind[env_i]),
+                                anc_hx_before=anc_sub_before[j]
+                                if anc_sub_before is not None
+                                else None,
+                                mir_hx_before=mir_sub_before[j]
+                                if mir_sub_before is not None
+                                else None,
                             )
                             act_env_j = (
                                 int(mirror_actions_np(act_j))
@@ -1095,7 +1528,6 @@ class RecurrentPPOLearner:
                             )
                             full_actions[env_i, seat_i] = act_env_j
                             decisions_collected += 1
-                            self.env_steps += 1
                             chain_opps += 1
                             if act_j != ACTION_WAIT:
                                 chain_plays += 1
@@ -1113,6 +1545,7 @@ class RecurrentPPOLearner:
                         res.reset_flags,
                         res.elixir_leaked,
                         res.inactivity_stall,
+                        high_elixir_wait=res.high_elixir_wait,
                     )
 
                     for s in range(self.num_seats):
@@ -1120,6 +1553,10 @@ class RecurrentPPOLearner:
                         seat_i = int(self.seat_indices[s])
                         if res.reset_flags[env_i]:
                             self.hx[:, s].zero_()
+                            if track_anc and self.anchor_hx is not None:
+                                self.anchor_hx[:, s].zero_()
+                            if track_mir and self.mir_hx is not None:
+                                self.mir_hx[:, s].zero_()
                             if self.config.mirror_augment:
                                 self._seat_mirrored[s] = bool(self.rng.random() < 0.5)
                         if window_closed[s] or not bool(res.valid_mask[env_i]):
@@ -1138,8 +1575,18 @@ class RecurrentPPOLearner:
                             window_closed[s] = True
                             last_non_wait[s] = False
                             self.hx[:, s].zero_()
+                            if track_anc and self.anchor_hx is not None:
+                                self.anchor_hx[:, s].zero_()
+                            if track_mir and self.mir_hx is not None:
+                                self.mir_hx[:, s].zero_()
                         elif forced:
                             last_non_wait[s] = False
+                    if self._opp_hx is not None:
+                        opp_reset = res.dones | res.reset_flags
+                        opp_mask = torch.from_numpy((~opp_reset).astype(np.float32)).to(
+                            self.device
+                        )
+                        self._opp_hx = self._opp_hx * opp_mask.view(1, self.env.num_envs, 1)
 
                     for i in np.flatnonzero(res.dones & res.valid_mask):
                         ep_total += 1
@@ -1178,7 +1625,11 @@ class RecurrentPPOLearner:
                 self.config.decision_ticks,
             )
             n_seq = seq_data["actions"].shape[0]
-            mb_size = max(1, n_seq // max(1, self.config.num_minibatches))
+            n_mb = min(n_seq, max(1, int(self.config.num_minibatches)))
+            if self.is_distributed:
+                mb_t = torch.tensor([n_mb], dtype=torch.long, device=self.device)
+                torch_dist.all_reduce(mb_t, op=torch_dist.ReduceOp.MIN)
+                n_mb = max(1, int(mb_t.item()))
 
             # Upload rollout tensors to target device once per update (saves 12x host-device copies)
             gpu_seq: dict[str, torch.Tensor] = {}
@@ -1217,8 +1668,7 @@ class RecurrentPPOLearner:
                 epoch_kl_type: list[float] = []
                 epoch_kl_slot: list[float] = []
                 epoch_kl_tile: list[float] = []
-                for start_idx in range(0, n_seq, mb_size):
-                    idx = perm[start_idx : start_idx + mb_size]
+                for idx in np.array_split(perm, n_mb):
                     if len(idx) == 0:
                         continue
                     idx_t = torch.from_numpy(idx).to(self.device)
@@ -1234,6 +1684,7 @@ class RecurrentPPOLearner:
                     mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
                     mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
                     mb_valid = gpu_seq["valid"][idx_t].transpose(0, 1).reshape(-1)
+                    mb_opp_tier = gpu_seq["opp_tier"][idx_t].transpose(0, 1).reshape(-1)
                     mb_dones_gru = gpu_seq["dones_gru"][idx_t].transpose(0, 1).contiguous()
                     mb_hx0 = gpu_seq["hx0"][idx_t].unsqueeze(0).contiguous()
 
@@ -1264,13 +1715,28 @@ class RecurrentPPOLearner:
                     slot_multi_denom = slot_multi_mask.sum().clamp(min=1.0)
 
                     pg_type, kl_type_t, clip_t = _masked_clipped_pg(
-                        lp_t, mb_old_lpt, mb_adv, policy_mask, self.config.clip_coef
+                        lp_t,
+                        mb_old_lpt,
+                        mb_adv,
+                        policy_mask,
+                        self.config.clip_coef,
+                        tier_ids=mb_opp_tier,
                     )
                     pg_slot, kl_slot_t, _ = _masked_clipped_pg(
-                        lp_s, mb_old_lps, mb_adv, slot_act_mask, self.config.clip_coef
+                        lp_s,
+                        mb_old_lps,
+                        mb_adv,
+                        slot_act_mask,
+                        self.config.clip_coef,
+                        tier_ids=mb_opp_tier,
                     )
                     pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
-                        lp_tl, mb_old_lptl, mb_adv, tile_act_mask, self.config.clip_coef
+                        lp_tl,
+                        mb_old_lptl,
+                        mb_adv,
+                        tile_act_mask,
+                        self.config.clip_coef,
+                        tier_ids=mb_opp_tier,
                     )
                     w_type = 0.0 if freeze_type else self.config.pg_type_weight
                     w_slot = 0.0 if freeze_slot else self.config.pg_slot_weight
@@ -1310,12 +1776,17 @@ class RecurrentPPOLearner:
                         self.model.action_head._log_probs(dist)
                     )
                     if self.anchor_model is not None and bc_kl_coef > 0.0:
+                        mb_anc_hx0 = (
+                            gpu_seq["anc_hx0"][idx_t].unsqueeze(0).contiguous()
+                            if "anc_hx0" in gpu_seq
+                            else mb_hx0
+                        )
                         with torch.no_grad():
                             with torch.autocast(
                                 device_type=self.device.type, enabled=self.use_amp
                             ):
                                 anc_raw, _, _, _ = self.anchor_model.forward_sequence(
-                                    mb_batch, mb_hx0, mb_dones_gru, include_critic_full=False
+                                    mb_batch, mb_anc_hx0, mb_dones_gru, include_critic_full=False
                                 )
                             anc_dist = _dist_to_fp32(anc_raw)
                             anc_t, anc_s, anc_tl = self.anchor_model.action_head._log_probs(
@@ -1351,17 +1822,71 @@ class RecurrentPPOLearner:
                     else:
                         bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
+                    if float(self.config.mirror_kl_coef) > 0.0:
+                        mb_mir_hx0 = (
+                            gpu_seq["mir_hx0"][idx_t].unsqueeze(0).contiguous()
+                            if "mir_hx0" in gpu_seq
+                            else mb_hx0
+                        )
+                        with torch.no_grad():
+                            mir_batch = mirror_dict_torch(mb_batch)
+                            with torch.autocast(
+                                device_type=self.device.type, enabled=self.use_amp
+                            ):
+                                mir_raw, _, _, _ = self.model.forward_sequence(
+                                    mir_batch, mb_mir_hx0, mb_dones_gru, include_critic_full=False
+                                )
+                            mir_dist = _dist_to_fp32(mir_raw)
+                            mir_t, mir_s, mir_tl = self.model.action_head._log_probs(mir_dist)
+                            mir_tl_unflip = (
+                                mir_tl.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                                .flip(-1)
+                                .reshape(-1, HAND_SLOTS, NUM_TILES)
+                            )
+                        kl_mir_t = (
+                            _categorical_forward_kl(mir_t, lp_type_cur, dist.type_mask)
+                            * policy_mask
+                        ).sum() / policy_denom
+                        sm_m_active = (slot_multi_mask.sum() >= 1.0).to(kl_mir_t.dtype)
+                        kl_mir_s = (
+                            sm_m_active
+                            * (
+                                _categorical_forward_kl(mir_s, lp_slot_cur, dist.slot_mask)
+                                * slot_multi_mask
+                            ).sum()
+                            / slot_multi_denom
+                        )
+                        p_cur_slot = torch.where(
+                            dist.slot_mask, lp_slot_cur.detach().exp(), torch.zeros_like(lp_slot_cur)
+                        )
+                        kl_mir_tl_row = (
+                            p_cur_slot
+                            * _categorical_forward_kl(mir_tl_unflip, lp_tile_cur, dist.tile_mask)
+                        ).sum(dim=-1)
+                        pl_m_active = (play_legal_mask.sum() >= 1.0).to(kl_mir_t.dtype)
+                        kl_mir_tl = (
+                            pl_m_active
+                            * (kl_mir_tl_row * play_legal_mask).sum()
+                            / play_legal_denom
+                        )
+                        mir_kl_t = kl_mir_t + 0.5 * kl_mir_s + 0.25 * kl_mir_tl
+                    else:
+                        mir_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
                     loss = (
                         pg_loss
                         + self.config.vf_coef * vf_loss
                         + self.config.v_obs_coef * v_obs_loss
                         - ent_coef * ent_loss
                         + bc_kl_coef * bc_kl_t
+                        + float(self.config.mirror_kl_coef) * mir_kl_t
                     )
 
                     self.optimizer.zero_grad()
                     self.grad_scaler.scale(loss).backward()
                     self.grad_scaler.unscale_(self.optimizer)
+                    if self.is_distributed:
+                        _sync_model_grads(self.model, self.world_size)
                     nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
                     self.grad_scaler.step(self.optimizer)
                     self.grad_scaler.update()
@@ -1396,28 +1921,158 @@ class RecurrentPPOLearner:
                     h_tiles.append(float(h_tile_m.item()))
 
                 if self.config.target_kl > 0.0:
+                    kl_stats = torch.tensor(
+                        [
+                            float(sum(epoch_kl_type)),
+                            float(len(epoch_kl_type)),
+                            float(sum(epoch_kl_slot)),
+                            float(len(epoch_kl_slot)),
+                            float(sum(epoch_kl_tile)),
+                            float(len(epoch_kl_tile)),
+                        ],
+                        dtype=torch.float64,
+                        device=self.device,
+                    )
+                    if self.is_distributed:
+                        torch_dist.all_reduce(kl_stats, op=torch_dist.ReduceOp.SUM)
                     if (
                         not freeze_type
-                        and epoch_kl_type
-                        and float(np.mean(epoch_kl_type)) > self.config.target_kl
+                        and float(kl_stats[1].item()) > 0.0
+                        and float((kl_stats[0] / kl_stats[1]).item()) > self.config.target_kl
                     ):
                         freeze_type = True
                     if (
                         not freeze_slot
-                        and epoch_kl_slot
-                        and float(np.mean(epoch_kl_slot)) > self.config.target_kl
+                        and float(kl_stats[3].item()) > 0.0
+                        and float((kl_stats[2] / kl_stats[3]).item()) > self.config.target_kl
                     ):
                         freeze_slot = True
                     if (
                         not freeze_tile
-                        and epoch_kl_tile
-                        and float(np.mean(epoch_kl_tile)) > self.config.target_kl
+                        and float(kl_stats[5].item()) > 0.0
+                        and float((kl_stats[4] / kl_stats[5]).item()) > self.config.target_kl
                     ):
                         freeze_tile = True
                     if freeze_type and freeze_slot and freeze_tile:
                         break
 
             del gpu_seq
+            if self.is_distributed:
+                _broadcast_model(self.model, src=0)
+                gathered_outcomes: list[list[tuple[str, float, int]]] = [
+                    [] for _ in range(self.world_size)
+                ]
+                torch_dist.all_gather_object(gathered_outcomes, rollout_outcomes)
+                all_outcomes = [item for sub in gathered_outcomes for item in sub]
+            else:
+                all_outcomes = list(rollout_outcomes)
+
+            for opp_k, outcome, s_idx in all_outcomes:
+                recent_wins.append(outcome)
+                recent_wins_by_opp.setdefault(opp_k, deque(maxlen=100)).append(outcome)
+                if opp_k == "self_snapshot" and 0 <= s_idx < len(self._snapshot_pool):
+                    self._snapshot_pool[s_idx]["games"] += 1.0
+                    self._snapshot_pool[s_idx]["wins"] += 1.0 - outcome
+
+            if self.is_distributed:
+                cnt_t = torch.tensor(
+                    [
+                        float(ep_wins),
+                        float(ep_losses),
+                        float(ep_draws),
+                        float(ep_truncs),
+                        float(ep_total),
+                        float(ep_faults),
+                        float(decisions_collected),
+                        float(chain_plays),
+                        float(chain_opps),
+                        float(ep_reward_sum),
+                    ],
+                    dtype=torch.float64,
+                    device=self.device,
+                )
+                torch_dist.all_reduce(cnt_t, op=torch_dist.ReduceOp.SUM)
+                (
+                    ep_wins,
+                    ep_losses,
+                    ep_draws,
+                    ep_truncs,
+                    ep_total,
+                    ep_faults,
+                    decisions_collected,
+                    chain_plays,
+                    chain_opps,
+                ) = [int(round(float(x))) for x in cnt_t[:9].tolist()]
+                ep_reward_sum = float(cnt_t[9].item())
+
+                diag_t = torch.tensor(
+                    [
+                        float(np.mean(pg_losses)),
+                        float(np.mean(vf_losses)),
+                        float(np.mean(vo_losses)),
+                        float(np.mean(bc_kls)),
+                        float(gae_stats["explained_variance"]),
+                        float(np.mean(entropies)),
+                        float(np.mean(h_types)),
+                        float(np.mean(h_slots)),
+                        float(np.mean(h_slots_multi)),
+                        float(np.mean(h_tiles)),
+                        float(np.mean(kls)),
+                        float(sum(kl_slots)),
+                        float(len(kl_slots)),
+                        float(sum(kl_tiles)),
+                        float(len(kl_tiles)),
+                        float(np.mean(clip_fracs)),
+                        float(sum(clip_tiles)),
+                        float(len(clip_tiles)),
+                        float(np.mean(p_plays)),
+                    ],
+                    dtype=torch.float64,
+                    device=self.device,
+                )
+                torch_dist.all_reduce(diag_t, op=torch_dist.ReduceOp.SUM)
+                inv_w = 1.0 / float(self.world_size)
+                pg_mean = float(diag_t[0].item()) * inv_w
+                vf_mean = float(diag_t[1].item()) * inv_w
+                vo_mean = float(diag_t[2].item()) * inv_w
+                bc_kl_mean = float(diag_t[3].item()) * inv_w
+                ev_mean = float(diag_t[4].item()) * inv_w
+                ent_mean = float(diag_t[5].item()) * inv_w
+                h_type_mean = float(diag_t[6].item()) * inv_w
+                h_slot_mean = float(diag_t[7].item()) * inv_w
+                h_slot_multi_mean = float(diag_t[8].item()) * inv_w
+                h_tile_mean = float(diag_t[9].item()) * inv_w
+                kl_mean = float(diag_t[10].item()) * inv_w
+                kl_slot_mean = (
+                    float((diag_t[11] / diag_t[12]).item()) if float(diag_t[12].item()) > 0.0 else 0.0
+                )
+                kl_tile_mean = (
+                    float((diag_t[13] / diag_t[14]).item()) if float(diag_t[14].item()) > 0.0 else 0.0
+                )
+                clip_mean = float(diag_t[15].item()) * inv_w
+                clip_tile_mean = (
+                    float((diag_t[16] / diag_t[17]).item()) if float(diag_t[17].item()) > 0.0 else 0.0
+                )
+                p_play_mean = float(diag_t[18].item()) * inv_w
+            else:
+                pg_mean = float(np.mean(pg_losses))
+                vf_mean = float(np.mean(vf_losses))
+                vo_mean = float(np.mean(vo_losses))
+                bc_kl_mean = float(np.mean(bc_kls))
+                ev_mean = float(gae_stats["explained_variance"])
+                ent_mean = float(np.mean(entropies))
+                h_type_mean = float(np.mean(h_types))
+                h_slot_mean = float(np.mean(h_slots))
+                h_slot_multi_mean = float(np.mean(h_slots_multi))
+                h_tile_mean = float(np.mean(h_tiles))
+                kl_mean = float(np.mean(kls))
+                kl_slot_mean = float(np.mean(kl_slots)) if kl_slots else 0.0
+                kl_tile_mean = float(np.mean(kl_tiles)) if kl_tiles else 0.0
+                clip_mean = float(np.mean(clip_fracs))
+                clip_tile_mean = float(np.mean(clip_tiles)) if clip_tiles else 0.0
+                p_play_mean = float(np.mean(p_plays))
+
+            self.env_steps += decisions_collected
             elapsed = time.time() - t_start
             upd_dt = max(1e-6, time.time() - upd_t0)
             steps_per_sec = float(decisions_collected) / upd_dt
@@ -1443,6 +2098,19 @@ class RecurrentPPOLearner:
                 if recent_wins_by_opp.get("scripted")
                 else 0.0
             )
+            wr100_search_d0 = (
+                float(sum(recent_wins_by_opp["search_d0"]))
+                / float(len(recent_wins_by_opp["search_d0"]))
+                if recent_wins_by_opp.get("search_d0")
+                else 0.0
+            )
+            wr100_self_snap = (
+                float(sum(recent_wins_by_opp["self_snapshot"]))
+                / float(len(recent_wins_by_opp["self_snapshot"]))
+                if recent_wins_by_opp.get("self_snapshot")
+                else 0.0
+            )
+            self._maybe_refresh_anchor(wr100_scripted)
             row = {
                 "update": float(self.update_step),
                 "env_steps": float(self.env_steps),
@@ -1458,69 +2126,84 @@ class RecurrentPPOLearner:
                 "win_rate_100": round(wr100, 4),
                 "wr100_random": round(wr100_random, 4),
                 "wr100_scripted": round(wr100_scripted, 4),
+                "wr100_search_d0": round(wr100_search_d0, 4),
+                "wr100_self_snapshot": round(wr100_self_snap, 4),
                 "faults": float(ep_faults),
                 "mean_step_reward": round(ep_reward_sum / float(max(1, decisions_collected)), 5),
-                "policy_loss": round(float(np.mean(pg_losses)), 5),
-                "value_loss": round(float(np.mean(vf_losses)), 5),
-                "v_obs_loss": round(float(np.mean(vo_losses)), 5),
-                "bc_kl": round(float(np.mean(bc_kls)), 5),
+                "policy_loss": round(pg_mean, 5),
+                "value_loss": round(vf_mean, 5),
+                "v_obs_loss": round(vo_mean, 5),
+                "bc_kl": round(bc_kl_mean, 5),
                 "bc_kl_coef": round(bc_kl_coef, 5),
-                "explained_variance": round(gae_stats["explained_variance"], 4),
-                "entropy": round(float(np.mean(entropies)), 4),
-                "h_type": round(float(np.mean(h_types)), 4),
-                "h_slot": round(float(np.mean(h_slots)), 4),
-                "h_slot_multi": round(float(np.mean(h_slots_multi)), 4),
-                "h_tile": round(float(np.mean(h_tiles)), 4),
-                "approx_kl": round(float(np.mean(kls)), 5),
-                "kl_slot": round(float(np.mean(kl_slots)) if kl_slots else 0.0, 5),
-                "kl_tile": round(float(np.mean(kl_tiles)) if kl_tiles else 0.0, 5),
-                "clip_frac": round(float(np.mean(clip_fracs)), 4),
-                "clip_tile": round(float(np.mean(clip_tiles)) if clip_tiles else 0.0, 4),
-                "p_play": round(float(np.mean(p_plays)), 4),
+                "explained_variance": round(ev_mean, 4),
+                "entropy": round(ent_mean, 4),
+                "h_type": round(h_type_mean, 4),
+                "h_slot": round(h_slot_mean, 4),
+                "h_slot_multi": round(h_slot_multi_mean, 4),
+                "h_tile": round(h_tile_mean, 4),
+                "approx_kl": round(kl_mean, 5),
+                "kl_slot": round(kl_slot_mean, 5),
+                "kl_tile": round(kl_tile_mean, 5),
+                "clip_frac": round(clip_mean, 4),
+                "clip_tile": round(clip_tile_mean, 4),
+                "p_play": round(p_play_mean, 4),
                 "chain_plays": float(chain_plays),
                 "chain_opps": float(chain_opps),
                 "lr": lr_now,
             }
             history.append(row)
-            with metrics_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row) + "\n")
+            if self.is_main_process:
+                with metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
 
-            if (
-                self.update_step % self.config.save_every_updates == 0
-                or self.update_step == target_updates
-            ):
-                ckpt_path = self.save_checkpoint(self.out_dir / "latest.pt", metrics=row)
-                if self.syncer is not None and (
-                    self.syncer.should_sync(self.config.sync_interval_minutes)
+                if (
+                    self.update_step % self.config.save_every_updates == 0
                     or self.update_step == target_updates
                 ):
-                    self.syncer.save_checkpoint(
-                        step=self.env_steps,
-                        source_path=ckpt_path,
-                        metrics={"win_rate": wr100, "elo": 800.0 + 400.0 * wr100},
-                    )
-            opp_str = (
-                f" wrR/S=({wr100_random:.2f}/{wr100_scripted:.2f})"
-                if self.config.opponent == "mixed"
-                else ""
-            )
-            print(
-                f"[PPO] upd={self.update_step:4d}/{target_updates} steps={self.env_steps:8d} "
-                f"({steps_per_sec:5.0f}/s) ep={ep_total:3d} wr={win_rate:.2f} wr100={wr100:.2f}"
-                f"{opp_str} "
-                f"pg={row['policy_loss']:+.4f} vf={row['value_loss']:.4f} "
-                f"ev={row['explained_variance']:+.2f} "
-                f"kl=({row['approx_kl']:.4f},{row['kl_slot']:.4f},{row['kl_tile']:.4f}) "
-                f"clip={row['clip_frac']:.2f} "
-                f"pP={row['p_play']:.2f} "
-                f"H=({row['h_type']:.2f},{row['h_slot_multi']:.2f},{row['h_tile']:.2f}) "
-                f"bcKL={row['bc_kl']:.3f} ch={chain_plays}/{chain_opps} t={elapsed:.1f}s",
-                flush=True,
-            )
+                    ckpt_path = self.save_checkpoint(self.out_dir / "latest.pt", metrics=row)
+                    if self.syncer is not None and (
+                        self.syncer.should_sync(self.config.sync_interval_minutes)
+                        or self.update_step == target_updates
+                    ):
+                        self.syncer.save_checkpoint(
+                            step=self.env_steps,
+                            source_path=ckpt_path,
+                            metrics={
+                                "win_rate": wr100,
+                                "wr100_random": wr100_random,
+                                "wr100_scripted": wr100_scripted,
+                                "wr100_search_d0": wr100_search_d0,
+                                "wr100_self_snapshot": wr100_self_snap,
+                                "elo": 800.0 + 400.0 * wr100,
+                            },
+                        )
+                        self.syncer.sync_auxiliary_file(metrics_path, "metrics.jsonl")
+                opp_str = (
+                    f" wrR/S/T/P=({wr100_random:.2f}/{wr100_scripted:.2f}/{wr100_search_d0:.2f}/{wr100_self_snap:.2f})"
+                    if self.config.opponent == "mixed"
+                    else ""
+                )
+                print(
+                    f"[PPO] upd={self.update_step:4d}/{target_updates} steps={self.env_steps:8d} "
+                    f"({steps_per_sec:5.0f}/s) ep={ep_total:3d} wr={win_rate:.2f} wr100={wr100:.2f}"
+                    f"{opp_str} "
+                    f"pg={row['policy_loss']:+.4f} vf={row['value_loss']:.4f} "
+                    f"ev={row['explained_variance']:+.2f} "
+                    f"kl=({row['approx_kl']:.4f},{row['kl_slot']:.4f},{row['kl_tile']:.4f}) "
+                    f"clip={row['clip_frac']:.2f} "
+                    f"pP={row['p_play']:.2f} "
+                    f"H=({row['h_type']:.2f},{row['h_slot_multi']:.2f},{row['h_tile']:.2f}) "
+                    f"bcKL={row['bc_kl']:.3f} ch={chain_plays}/{chain_opps} t={elapsed:.1f}s",
+                    flush=True,
+                )
 
         return history
 
     def close(self) -> None:
+        for opp in self._opp_callables.values():
+            close_fn = getattr(opp, "close", None)
+            if callable(close_fn):
+                close_fn()
         self.env.close()
 
     def __enter__(self) -> RecurrentPPOLearner:
@@ -1548,11 +2231,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.init_checkpoint is not None:
         cfg.init_checkpoint = args.init_checkpoint
 
-    with RecurrentPPOLearner(cfg) as learner:
-        if args.resume:
-            resumed = learner.try_resume()
-            print(f"[PPO] resume={resumed} update={learner.update_step} steps={learner.env_steps}")
-        learner.train(updates=args.updates)
+    try:
+        with RecurrentPPOLearner(cfg) as learner:
+            if args.resume:
+                resumed = learner.try_resume()
+                if learner.is_main_process:
+                    print(
+                        f"[PPO] resume={resumed} update={learner.update_step} "
+                        f"steps={learner.env_steps}"
+                    )
+            learner.train(updates=args.updates)
+    finally:
+        if torch_dist.is_available() and torch_dist.is_initialized():
+            torch_dist.destroy_process_group()
     return 0
 
 

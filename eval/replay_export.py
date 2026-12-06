@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from crforge_env import LadderConfig, SideSetup, VectorBattle
 
+from eval.gauntlet import _has_non_pending_fast_chain
 from sim.action_space import ACTION_WAIT, FactorizedActionSpace
 from sim.crforge_snapshot import SnapshotManager, default_arena
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
@@ -100,6 +101,8 @@ def record_match_replay(
             setup1=SideSetup(towers=deck1.tower_troop),
         )
         s = vb.schema
+        ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
+        ab_slots = min(s.ability_slots, len(ab_cmd_idx))
         act_space = FactorizedActionSpace.from_schema(s)
         elixir_scale = float(s.scales.get("elixir_scale", 10_000))
 
@@ -133,7 +136,12 @@ def record_match_replay(
                     last1_nw = True
                     ch1_cnt = 1
             else:
-                if p0_chain and last0_nw and ch0_cnt < max_ch and bool(mask0[1:].any()):
+                if (
+                    p0_chain
+                    and last0_nw
+                    and ch0_cnt < max_ch
+                    and _has_non_pending_fast_chain(obs0, mask0, ab_cmd_idx, ab_slots)
+                ):
                     a0 = int(policy0(obs0, mask0, rng0))
                     queried0 = True
                     if a0 != ACTION_WAIT:
@@ -144,7 +152,12 @@ def record_match_replay(
                     a0 = ACTION_WAIT
                     last0_nw = False
 
-                if p1_chain and last1_nw and ch1_cnt < max_ch and bool(mask1[1:].any()):
+                if (
+                    p1_chain
+                    and last1_nw
+                    and ch1_cnt < max_ch
+                    and _has_non_pending_fast_chain(obs1, mask1, ab_cmd_idx, ab_slots)
+                ):
                     a1 = int(policy1(obs1, mask1, rng1))
                     queried1 = True
                     if a1 != ACTION_WAIT:

@@ -8,12 +8,23 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from features.encoder import (
+    ABILITY_CTX_START,
+    EXTRA_PENDING_OFFSET,
+    NATIVE_PENDING_OFFSET,
+    PRIV_PENDING_OFFSET,
+)
 from sim.action_space import (
     ACTION_PLAY_CARD,
     ARENA_COLS,
     ARENA_ROWS,
     FIRST_ABILITY_ACTION,
     NUM_TILES,
+)
+from sim.delay_wrapper import (
+    EXTRA_PENDING_COL_IDX,
+    EXTRA_PENDING_TYPE_START,
+    EXTRA_PENDING_VALID_IDX,
 )
 
 if TYPE_CHECKING:
@@ -24,16 +35,16 @@ _OWN_LEFT_TOWER_IDX = 12
 _OWN_RIGHT_TOWER_IDX = 13
 _ENEMY_LEFT_TOWER_IDX = 15
 _ENEMY_RIGHT_TOWER_IDX = 16
-_NATIVE_PENDING_OFFSET = 43
+_NATIVE_PENDING_OFFSET = NATIVE_PENDING_OFFSET
 _NATIVE_PENDING_SLOTS = 4
 _NATIVE_PENDING_STRIDE = 4
-_EXTRA_PENDING_VALID_IDX = 59
-_EXTRA_PENDING_TYPE_IDX = 60
-_EXTRA_PENDING_COL_IDX = 62
-_ABILITY_UNIT_OFFSET = 65
+_EXTRA_PENDING_VALID_IDX = EXTRA_PENDING_OFFSET + EXTRA_PENDING_VALID_IDX
+_EXTRA_PENDING_PLAY_IDX = EXTRA_PENDING_OFFSET + EXTRA_PENDING_TYPE_START + ACTION_PLAY_CARD
+_EXTRA_PENDING_COL_IDX = EXTRA_PENDING_OFFSET + EXTRA_PENDING_COL_IDX
+_ABILITY_UNIT_OFFSET = ABILITY_CTX_START
 _ABILITY_UNIT_SLOTS = 2
 _ABILITY_UNIT_STRIDE = 9
-_PRIV_PENDING_OFFSET = 28
+_PRIV_PENDING_OFFSET = PRIV_PENDING_OFFSET
 _PRIV_PENDING_SLOTS = 4
 _PRIV_PENDING_STRIDE = 4
 
@@ -109,7 +120,7 @@ def _mirror_global_scalars(arr: np.ndarray) -> np.ndarray:
         out[..., x_i] = np.where(out[..., a_i] > 0.5, 1.0 - out[..., x_i], 0.0)
 
     is_extra_play = (out[..., _EXTRA_PENDING_VALID_IDX] > 0.5) & (
-        np.abs(out[..., _EXTRA_PENDING_TYPE_IDX] - (1.0 / 3.0)) < 0.05
+        out[..., _EXTRA_PENDING_PLAY_IDX] > 0.5
     )
     out[..., _EXTRA_PENDING_COL_IDX] = np.where(
         is_extra_play,
@@ -210,3 +221,60 @@ def mirror_encoder_batch_np(
             copied[mask_arr] = fn(copied[mask_arr])
             updates[key] = copied
     return replace(batch, **updates)
+
+
+def mirror_dict_torch(obs_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Horizontally mirror spatial and scalar PyTorch tensors `(..., C, 32, 18)` / `(..., D)`."""
+    out = dict(obs_dict)
+    if "grid_base" in obs_dict:
+        gb = obs_dict["grid_base"].flip(-1).clone()
+        dx = gb[..., _DX_CHANNEL, :, :]
+        gb[..., _DX_CHANNEL, :, :] = torch.where(dx != 0.0, -dx, torch.zeros_like(dx))
+        out["grid_base"] = gb
+    if "grid_friendly_ids" in obs_dict:
+        out["grid_friendly_ids"] = obs_dict["grid_friendly_ids"].flip(-1)
+    if "grid_enemy_ids" in obs_dict:
+        out["grid_enemy_ids"] = obs_dict["grid_enemy_ids"].flip(-1)
+    if "tile_mask" in obs_dict:
+        tm = obs_dict["tile_mask"]
+        *prefix, slots, n_tiles = tm.shape
+        out["tile_mask"] = tm.reshape(*prefix, slots, ARENA_ROWS, ARENA_COLS).flip(-1).reshape(
+            *prefix, slots, n_tiles
+        )
+    if "global_scalars" in obs_dict:
+        gs = obs_dict["global_scalars"].clone()
+        own_l = gs[..., _OWN_LEFT_TOWER_IDX].clone()
+        gs[..., _OWN_LEFT_TOWER_IDX] = gs[..., _OWN_RIGHT_TOWER_IDX]
+        gs[..., _OWN_RIGHT_TOWER_IDX] = own_l
+        en_l = gs[..., _ENEMY_LEFT_TOWER_IDX].clone()
+        gs[..., _ENEMY_LEFT_TOWER_IDX] = gs[..., _ENEMY_RIGHT_TOWER_IDX]
+        gs[..., _ENEMY_RIGHT_TOWER_IDX] = en_l
+        for k in range(_NATIVE_PENDING_SLOTS):
+            a_i = _NATIVE_PENDING_OFFSET + _NATIVE_PENDING_STRIDE * k
+            x_i = a_i + 1
+            gs[..., x_i] = torch.where(
+                gs[..., a_i] > 0.5, 1.0 - gs[..., x_i], torch.zeros_like(gs[..., x_i])
+            )
+        is_extra = (gs[..., _EXTRA_PENDING_VALID_IDX] > 0.5) & (
+            gs[..., _EXTRA_PENDING_PLAY_IDX] > 0.5
+        )
+        gs[..., _EXTRA_PENDING_COL_IDX] = torch.where(
+            is_extra, 1.0 - gs[..., _EXTRA_PENDING_COL_IDX], gs[..., _EXTRA_PENDING_COL_IDX]
+        )
+        for k in range(_ABILITY_UNIT_SLOTS):
+            al_i = _ABILITY_UNIT_OFFSET + _ABILITY_UNIT_STRIDE * k + 1
+            x_i = al_i + 1
+            gs[..., x_i] = torch.where(
+                gs[..., al_i] > 0.5, 1.0 - gs[..., x_i], torch.zeros_like(gs[..., x_i])
+            )
+        out["global_scalars"] = gs
+    if "priv_scalars" in obs_dict:
+        ps = obs_dict["priv_scalars"].clone()
+        for k in range(_PRIV_PENDING_SLOTS):
+            a_i = _PRIV_PENDING_OFFSET + _PRIV_PENDING_STRIDE * k
+            x_i = a_i + 1
+            ps[..., x_i] = torch.where(
+                ps[..., a_i] > 0.5, 1.0 - ps[..., x_i], torch.zeros_like(ps[..., x_i])
+            )
+        out["priv_scalars"] = ps
+    return out

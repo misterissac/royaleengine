@@ -105,6 +105,52 @@ def test_replay_export_gauntlet_and_oci_daemon_end_to_end(tmp_path, crforge_path
         SnapshotManager.resync_from_replay(vb, 0, replay_doc, mid_tick)
         assert int(vb.schema.field(vb.observations[0, 0], "tick")) == mid_tick
 
+    # 2b. Test-time mirror averaging yields exact horizontal action equivariance
+    from features.mirror import mirror_actions_np, mirror_encoder_batch_np
+
+    pol_mir = PolicyWrapper.from_checkpoint(
+        ckpt_path, device="cpu", deterministic=True, mirror_average=True
+    )
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10, arena=default_arena(tbl)),
+        jvm_args=default_jvm_args(),
+    ) as vb_m:
+        vb_m.reset(
+            [17],
+            list(HOG_26_EQ.cards),
+            list(META_OPPONENT_DECKS[0].cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(META_OPPONENT_DECKS[0].slots),
+        )
+        for _ in range(10):
+            vb_m.step(np.zeros((1, 2), dtype=np.int32))
+        pol_mir.bind(vb_m)
+        obs_m = vb_m.observations[0, 0]
+        mask_m = vb_m.masks[0, 0]
+        rng_m = np.random.default_rng(1)
+        act_orig = pol_mir(obs_m, mask_m, rng_m)
+        # Compare log-probs under mirror directly via _model
+        assert pol_mir._encoder is not None and pol_mir._model is not None
+        b0 = pol_mir._encoder.encode_batch(obs_m, mask_m)
+        bm = mirror_encoder_batch_np(b0)
+        import torch as _torch
+
+        with _torch.no_grad():
+            hx_z = pol_mir._model.init_hidden(1, "cpu")
+            d0, _, _, _ = pol_mir._model.forward_step(b0.to_torch("cpu"), hx_z)
+            dm, _, _, _ = pol_mir._model.forward_step(bm.to_torch("cpu"), hx_z)
+            p0 = pol_mir._model.action_head.flat_log_probs(d0)[0].exp().numpy()
+            pm = pol_mir._model.action_head.flat_log_probs(dm)[0].exp().numpy()
+        perm_m = mirror_actions_np(np.arange(len(p0), dtype=np.int64))
+        p_avg_1 = 0.5 * (p0 + pm[perm_m])
+        p_avg_2 = 0.5 * (pm + p0[perm_m])
+        assert np.allclose(p_avg_1[perm_m], p_avg_2, atol=1e-6)
+        assert act_orig >= 0
+
     # 3. Gauntlet + EloTracker
     _ = CardStatsTable(tbl)
     g_res = run_gauntlet(

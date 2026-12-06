@@ -68,8 +68,9 @@ class StepResult:
     inactivity_stall: np.ndarray  # (N, 2) bool
     forced_action: np.ndarray  # (N, 2) bool
     dt_ticks: int
-    delay_pending: np.ndarray  # (N, 2, 6) float32
+    delay_pending: np.ndarray  # (N, 2, 12) float32
     infos: np.ndarray  # (N, info_ints) int32
+    high_elixir_wait: np.ndarray | None = None  # (N, 2) float32
 
 
 class CrforgeVecEnv:
@@ -215,6 +216,7 @@ class CrforgeVecEnv:
 
         self._opening_threat_vocab = np.zeros(n_vocab, dtype=bool)
         self._opening_blocked_vocab = np.zeros(n_vocab, dtype=bool)
+        self._is_spell_vocab = np.zeros(n_vocab, dtype=bool)
         self._opening_spell_tile_masks: dict[int, tuple[np.ndarray, bool]] = {}
 
         grid_r, grid_c = np.divmod(np.arange(NUM_TILES, dtype=np.float32), ARENA_COLS)
@@ -231,6 +233,7 @@ class CrforgeVecEnv:
             u = unit_facts.get(cid)
             sp = spell_facts.get(cid)
             if ct == "spell":
+                self._is_spell_vocab[cid] = True
                 if name in ("Clone", "Mirror"):
                     self._opening_blocked_vocab[cid] = True
                     continue
@@ -530,6 +533,30 @@ class CrforgeVecEnv:
                         forced_action[i, seat] = True
                         self._stall_decisions[i, seat] = 0
 
+        high_elixir_wait = np.zeros((self.num_envs, 2), dtype=np.float32)
+        hew_weight = float(self.vb_decision_ticks) / 10.0
+        n_vocab = len(self._is_spell_vocab)
+        for i in np.flatnonzero(valid_mask & self._opening_done):
+            for seat in (0, 1):
+                if (
+                    raw_actions[i, seat] == ACTION_WAIT
+                    and int(obs_before[i, seat, self._elixir_idx]) >= 97_000
+                    and int(obs_before[i, seat, self._pending_count_idx]) == 0
+                    and int(obs_before[i, seat, self._play_open_idx]) == 0
+                ):
+                    legal_non_spell = 0
+                    for sl in range(HAND_SLOTS):
+                        if int(obs_before[i, seat, self._hand_pending_idx + sl]) != 0:
+                            continue
+                        cid = int(obs_before[i, seat, self._hand_card_idx + sl])
+                        if 0 <= cid < n_vocab and not bool(self._is_spell_vocab[cid]):
+                            if np.any(
+                                eff_masks_before[i, seat, 1 + sl * NUM_TILES : 1 + (sl + 1) * NUM_TILES]
+                            ):
+                                legal_non_spell += 1
+                    if legal_non_spell >= 2:
+                        high_elixir_wait[i, seat] = hew_weight
+
         # 2. Optional extra reaction jitter (disabled in Phase 1-2)
         env_actions = self.delay_buffer.step(raw_actions, masks_before, active_envs=valid_mask)
         if np.any(~valid_mask):
@@ -602,6 +629,7 @@ class CrforgeVecEnv:
             dt_ticks=self.vb_decision_ticks,
             delay_pending=self.delay_buffer.pending_features(),
             infos=infos,
+            high_elixir_wait=high_elixir_wait,
         )
 
     def close(self) -> None:

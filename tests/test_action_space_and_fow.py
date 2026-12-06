@@ -17,7 +17,17 @@ from sim.action_space import (
 )
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, SLOT_EVOLUTION, SLOT_HERO, DeckSpec
-from sim.delay_wrapper import DelayWrapperConfig, ExtraDelayBuffer
+from sim.delay_wrapper import (
+    EXTRA_PENDING_COL_IDX,
+    EXTRA_PENDING_DIM,
+    EXTRA_PENDING_ROW_IDX,
+    EXTRA_PENDING_SLOT_START,
+    EXTRA_PENDING_TICKS_IDX,
+    EXTRA_PENDING_TYPE_START,
+    EXTRA_PENDING_VALID_IDX,
+    DelayWrapperConfig,
+    ExtraDelayBuffer,
+)
 from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 
@@ -81,6 +91,25 @@ def test_factorized_action_roundtrip_and_dual_abilities(crforge_paths) -> None:
         assert bool(fm_force.type_mask[0, ACTION_PLAY_CARD])
         assert bool(fm_force.type_mask[1, ACTION_WAIT])
         assert not bool(fm_force.type_mask[1, ACTION_PLAY_CARD])
+
+        # Pending ability_command_ticks masks ABILITY_0 / ABILITY_1 cleanly & falls back to WAIT
+        raw_ab = np.zeros((2, TOTAL_ACTIONS), dtype=np.uint8)
+        raw_ab[:, 0] = 1
+        raw_ab[:, s.ability(0)] = 1
+        raw_ab[1, s.ability(1)] = 1
+        fm_ab = space.factorize_masks(
+            raw_ab, ability_command_ticks=np.array([[10, 0], [0, 5]], dtype=np.int32)
+        )
+        assert list(fm_ab.type_mask[0]) == [True, False, False, False]
+        assert list(fm_ab.type_mask[1]) == [True, False, True, False]
+
+        # When ability is the only non-wait action and gets masked by pending cmd, WAIT stays True
+        raw_ab_only = np.zeros((1, TOTAL_ACTIONS), dtype=np.uint8)
+        raw_ab_only[0, s.ability(0)] = 1
+        fm_ab_only = space.factorize_masks(
+            raw_ab_only, ability_command_ticks=np.array([[12, 0]], dtype=np.int32)
+        )
+        assert list(fm_ab_only.type_mask[0]) == [True, False, False, False]
 
 
 def test_fow_four_card_cycle_with_live_mighty_miner(crforge_paths) -> None:
@@ -225,8 +254,25 @@ def test_extra_delay_buffer_and_vec_env_invariants() -> None:
     out0 = buf.step(np.array([[act, 0]], dtype=np.int32), masks)
     assert out0[0, 0] == ACTION_WAIT  # queued on first step
     feat = buf.pending_features()
-    assert feat[0, 0, 0] == 1.0  # has_extra_pending
-    assert feat[0, 1, 0] == 0.0
+    assert feat.shape == (1, 2, EXTRA_PENDING_DIM)
+    assert EXTRA_PENDING_DIM == 12
+    assert feat[0, 0, EXTRA_PENDING_VALID_IDX] == 1.0
+    assert list(feat[0, 0, EXTRA_PENDING_TYPE_START : EXTRA_PENDING_TYPE_START + 4]) == [
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+    ]
+    assert list(feat[0, 0, EXTRA_PENDING_SLOT_START : EXTRA_PENDING_SLOT_START + 4]) == [
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+    ]
+    assert feat[0, 0, EXTRA_PENDING_COL_IDX] > 0.0
+    assert feat[0, 0, EXTRA_PENDING_ROW_IDX] > 0.0
+    assert feat[0, 0, EXTRA_PENDING_TICKS_IDX] > 0.0
+    assert feat[0, 1, EXTRA_PENDING_VALID_IDX] == 0.0
 
     # Step until emitted
     emitted = 0
@@ -236,6 +282,29 @@ def test_extra_delay_buffer_and_vec_env_invariants() -> None:
             emitted += 1
     assert emitted == 1
     assert buf.pending_features()[0, 0, 0] == 0.0
+
+    # Verify one-hot slot encoding across all 4 slots and zeroed slot one-hot for ability actions
+    for sl in range(4):
+        sl_act = buf.action_space.encode(ACTION_PLAY_CARD, sl, 50)
+        buf.step(np.array([[sl_act, 0]], dtype=np.int32), masks)
+        f_sl = buf.pending_features()[0, 0]
+        expected_slot = [1.0 if i == sl else 0.0 for i in range(4)]
+        assert list(f_sl[EXTRA_PENDING_SLOT_START : EXTRA_PENDING_SLOT_START + 4]) == expected_slot
+        buf.reset_all()
+    buf.step(np.array([[FIRST_ABILITY_ACTION, 0]], dtype=np.int32), masks)
+    f_ab = buf.pending_features()[0, 0]
+    assert list(f_ab[EXTRA_PENDING_TYPE_START : EXTRA_PENDING_TYPE_START + 4]) == [
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+    assert list(f_ab[EXTRA_PENDING_SLOT_START : EXTRA_PENDING_SLOT_START + 4]) == [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]
 
     # CrforgeVecEnv leak & stall safeguard test (fixed 5-tick cadence)
     env_cfg = EnvConfig(

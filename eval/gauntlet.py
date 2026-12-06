@@ -15,6 +15,7 @@ from crforge_env import LadderConfig, SideSetup, VectorBattle
 
 from features.card_stats import CardStatsTable
 from features.encoder import ObsEncoder
+from features.mirror import mirror_actions_np, mirror_encoder_batch_np
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
 from sim.action_space import (
     ACTION_ABILITY_0,
@@ -25,6 +26,7 @@ from sim.action_space import (
     HAND_SLOTS,
     NUM_ACTION_TYPES,
     NUM_TILES,
+    TOTAL_ACTIONS,
 )
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
@@ -84,6 +86,21 @@ ANCHOR_RATINGS: dict[str, float] = {
     "everlight": 1800.0,
 }
 
+_MIRROR_ACTION_PERM = np.asarray(
+    mirror_actions_np(np.arange(TOTAL_ACTIONS, dtype=np.int64)), dtype=np.int64
+)
+
+
+def _has_non_pending_fast_chain(
+    obs: np.ndarray, mask: np.ndarray, ab_cmd_idx: np.ndarray, ab_slots: int
+) -> bool:
+    if bool(mask[1:FIRST_ABILITY_ACTION].any()):
+        return True
+    for k in range(ab_slots):
+        if bool(mask[FIRST_ABILITY_ACTION + k]) and int(obs[ab_cmd_idx[k]]) <= 0:
+            return True
+    return False
+
 
 class PolicyWrapper:
     """Unified `policy(obs, mask, rng) -> int` wrapper for PyTorch, ONNX, and callable bots."""
@@ -98,11 +115,13 @@ class PolicyWrapper:
         callable_fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int] | None = None,
         device: str | torch.device = "cpu",
         deterministic: bool = True,
+        mirror_average: bool = False,
         tables_dir: str | Path | None = None,
     ) -> None:
         self.backend = backend
         self.device = torch.device(device)
         self.deterministic = bool(deterministic)
+        self.mirror_average = bool(mirror_average)
         self.tables_dir = tables_dir
         self._model = model
         self._ckpt_path = Path(ckpt_path).expanduser().resolve() if ckpt_path else None
@@ -112,7 +131,9 @@ class PolicyWrapper:
         self._ort_session = None
         self._encoder: ObsEncoder | None = None
         self._hx_torch: torch.Tensor | None = None
+        self._hx_mir_torch: torch.Tensor | None = None
         self._hx_np: np.ndarray | None = None
+        self._hx_mir_np: np.ndarray | None = None
         self.last_v_obs: float | None = None
 
         if self.backend == "onnx":
@@ -133,8 +154,15 @@ class PolicyWrapper:
         *,
         device: str = "cpu",
         deterministic: bool = True,
+        mirror_average: bool = False,
     ) -> PolicyWrapper:
-        return cls("torch", ckpt_path=ckpt_path, device=device, deterministic=deterministic)
+        return cls(
+            "torch",
+            ckpt_path=ckpt_path,
+            device=device,
+            deterministic=deterministic,
+            mirror_average=mirror_average,
+        )
 
     @classmethod
     def from_onnx(
@@ -142,8 +170,14 @@ class PolicyWrapper:
         onnx_path: str | Path,
         *,
         deterministic: bool = True,
+        mirror_average: bool = False,
     ) -> PolicyWrapper:
-        return cls("onnx", onnx_path=onnx_path, deterministic=deterministic)
+        return cls(
+            "onnx",
+            onnx_path=onnx_path,
+            deterministic=deterministic,
+            mirror_average=mirror_average,
+        )
 
     @classmethod
     def from_model(
@@ -152,8 +186,15 @@ class PolicyWrapper:
         *,
         device: str = "cpu",
         deterministic: bool = True,
+        mirror_average: bool = False,
     ) -> PolicyWrapper:
-        return cls("torch", model=model, device=device, deterministic=deterministic)
+        return cls(
+            "torch",
+            model=model,
+            device=device,
+            deterministic=deterministic,
+            mirror_average=mirror_average,
+        )
 
     @classmethod
     def from_callable(
@@ -197,10 +238,31 @@ class PolicyWrapper:
         self.last_v_obs = None
         if self.backend == "torch" and self._model is not None:
             self._hx_torch = self._model.init_hidden(1, self.device)
+            self._hx_mir_torch = self._model.init_hidden(1, self.device)
         elif self.backend == "onnx" and self._ort_session is not None:
             hx_in = next(i for i in self._ort_session.get_inputs() if i.name == "hx")
             gru_dim = int(hx_in.shape[-1])
             self._hx_np = np.zeros((1, 1, gru_dim), dtype=np.float32)
+            self._hx_mir_np = np.zeros((1, 1, gru_dim), dtype=np.float32)
+
+    @staticmethod
+    def _onnx_inputs(batch: Any, hx: np.ndarray) -> dict[str, Any]:
+        return {
+            "grid_base": batch.grid_base,
+            "grid_friendly_ids": batch.grid_friendly_ids,
+            "grid_enemy_ids": batch.grid_enemy_ids,
+            "global_scalars": batch.global_scalars,
+            "hand_meta": batch.hand_meta,
+            "hand_ids": batch.hand_ids,
+            "next_id": batch.next_id,
+            "queue_ids": batch.queue_ids,
+            "ability_champ_ids": batch.ability_champ_ids,
+            "enemy_seen_ids": batch.enemy_seen_ids,
+            "type_mask": batch.type_mask,
+            "slot_mask": batch.slot_mask,
+            "tile_mask": batch.tile_mask,
+            "hx": hx,
+        }
 
     def __call__(
         self,
@@ -220,11 +282,44 @@ class PolicyWrapper:
             assert self._model is not None
             if self._hx_torch is None:
                 self._hx_torch = self._model.init_hidden(1, self.device)
+            if self._hx_mir_torch is None:
+                self._hx_mir_torch = self._model.init_hidden(1, self.device)
             t_batch = batch.to_torch(self.device)
             with torch.no_grad():
                 dist, v_obs, _, next_hx = self._model.forward_step(
                     t_batch, self._hx_torch, include_critic_full=False
                 )
+                if self.mirror_average:
+                    mir_batch = mirror_encoder_batch_np(batch)
+                    dist_mir, v_obs_mir, _, next_hx_mir = self._model.forward_step(
+                        mir_batch.to_torch(self.device),
+                        self._hx_mir_torch,
+                        include_critic_full=False,
+                    )
+                    self._hx_torch = next_hx
+                    self._hx_mir_torch = next_hx_mir
+                    self.last_v_obs = 0.5 * (float(v_obs.item()) + float(v_obs_mir.item()))
+                    lp0 = self._model.action_head.flat_log_probs(dist)[0].cpu().numpy().astype(
+                        np.float64
+                    )
+                    lp1 = (
+                        self._model.action_head.flat_log_probs(dist_mir)[0]
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
+                    p_avg = 0.5 * (np.exp(lp0) + np.exp(lp1[_MIRROR_ACTION_PERM]))
+                    avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
+                    if self.deterministic:
+                        return _hierarchical_greedy_from_flat_lp(
+                            avg_lp, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+                        )
+                    probs = np.where(mask.astype(bool), p_avg, 0.0)
+                    s = probs.sum()
+                    if s <= 0.0:
+                        return 0
+                    return int(rng.choice(len(probs), p=probs / s))
+
                 if self.deterministic:
                     act = int(self._model.action_head.greedy(dist).item())
                 else:
@@ -236,26 +331,32 @@ class PolicyWrapper:
 
         # ONNX Runtime inference
         assert self._ort_session is not None
-        if self._hx_np is None:
+        if self._hx_np is None or self._hx_mir_np is None:
             self.reset_state()
-        ort_inputs = {
-            "grid_base": batch.grid_base,
-            "grid_friendly_ids": batch.grid_friendly_ids,
-            "grid_enemy_ids": batch.grid_enemy_ids,
-            "global_scalars": batch.global_scalars,
-            "hand_meta": batch.hand_meta,
-            "hand_ids": batch.hand_ids,
-            "next_id": batch.next_id,
-            "queue_ids": batch.queue_ids,
-            "ability_champ_ids": batch.ability_champ_ids,
-            "enemy_seen_ids": batch.enemy_seen_ids,
-            "type_mask": batch.type_mask,
-            "slot_mask": batch.slot_mask,
-            "tile_mask": batch.tile_mask,
-            "hx": self._hx_np,
-        }
-        flat_lp, v_obs, next_hx = self._ort_session.run(None, ort_inputs)
+        assert self._hx_np is not None and self._hx_mir_np is not None
+        flat_lp, v_obs, next_hx = self._ort_session.run(None, self._onnx_inputs(batch, self._hx_np))
         self._hx_np = next_hx
+        if self.mirror_average:
+            mir_batch = mirror_encoder_batch_np(batch)
+            flat_lp_mir, v_obs_mir, next_hx_mir = self._ort_session.run(
+                None, self._onnx_inputs(mir_batch, self._hx_mir_np)
+            )
+            self._hx_mir_np = next_hx_mir
+            self.last_v_obs = 0.5 * (float(v_obs[0]) + float(v_obs_mir[0]))
+            lp0 = flat_lp[0].astype(np.float64)
+            lp1 = flat_lp_mir[0].astype(np.float64)[_MIRROR_ACTION_PERM]
+            p_avg = 0.5 * (np.exp(lp0) + np.exp(lp1))
+            avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
+            if self.deterministic:
+                return _hierarchical_greedy_from_flat_lp(
+                    avg_lp, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+                )
+            probs = np.where(mask.astype(bool), p_avg, 0.0)
+            s = probs.sum()
+            if s <= 0.0:
+                return 0
+            return int(rng.choice(len(probs), p=probs / s))
+
         self.last_v_obs = float(v_obs[0])
         if self.deterministic:
             return _hierarchical_greedy_from_flat_lp(
@@ -412,6 +513,8 @@ def run_gauntlet(
     ) as vb:
         vb.set_autoreset(False)
         s = vb.schema
+        ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
+        ab_slots = min(s.ability_slots, len(ab_cmd_idx))
         cand_bind = getattr(candidate, "bind", None)
         if callable(cand_bind):
             cand_bind(vb)
@@ -478,7 +581,12 @@ def run_gauntlet(
                             use_chain
                             and cand_last_non_wait
                             and cand_chain_count < max_ch
-                            and bool(vb.masks[0, cand_seat, 1:].any())
+                            and _has_non_pending_fast_chain(
+                                vb.observations[0, cand_seat],
+                                vb.masks[0, cand_seat],
+                                ab_cmd_idx,
+                                ab_slots,
+                            )
                         ):
                             a_cand = int(
                                 candidate(

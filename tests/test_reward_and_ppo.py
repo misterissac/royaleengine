@@ -99,6 +99,24 @@ def test_reward_shaper_king_tick0_and_annealing(crforge_paths) -> None:
         )
         assert float(info_trunc["shaping"][0, 0]) == 0.0
 
+        # High-elixir wait shaping penalty applies cleanly when configured
+        shaper_hew = RewardShaper(
+            s, num_envs=1, config=RewardConfig(lambda_high_elixir_wait=0.01)
+        )
+        shaper_hew.reset(vb.observations)
+        _, info_hew = shaper_hew.step(
+            vb.observations,
+            np.zeros((1, 2), dtype=np.float32),
+            np.array([False]),
+            np.array([False]),
+            np.array([0], dtype=np.int32),
+            np.array([False]),
+            np.zeros((1, 2), dtype=np.float32),
+            high_elixir_wait=np.array([[1.0, 0.0]], dtype=np.float32),
+        )
+        assert float(info_hew["high_elixir_wait"][0, 0]) == pytest.approx(1.0)
+        assert float(info_hew["shaping"][0, 0]) == pytest.approx(-0.01)
+
         # Annealing check & tower_hp_potential bounds
         assert shaper.linear_anneal_alpha(50, 0, 100) == pytest.approx(0.5)
         assert shaper.linear_anneal_alpha(100, 0, 100) == pytest.approx(0.0)
@@ -284,6 +302,14 @@ def test_bc_warmstart_and_kl_anchored_mixed_ppo(tmp_path) -> None:
         model=mcfg,
     )
     with RecurrentPPOLearner(cfg) as learner:
+        # Verify tile_prior_lr_scale throttles ONLY tile_prior_basis (tile_conv/spatial_proj at 1.0x)
+        scaled_names = [
+            name
+            for name, p in learner.model.named_parameters()
+            if p in set(learner.optimizer.param_groups[1]["params"])
+        ]
+        assert scaled_names == ["action_head.tile_prior_basis"]
+
         hist = learner.train()
         assert len(hist) == 2
         assert (tmp_path / "bc_ppo" / "bc_init.pt").is_file()
@@ -294,3 +320,166 @@ def test_bc_warmstart_and_kl_anchored_mixed_ppo(tmp_path) -> None:
                 assert key in row and np.isfinite(row[key]), f"Missing/non-finite {key}"
             assert row["bc_kl_coef"] > 0.0
             assert row["bc_kl"] >= 0.0
+
+
+def test_curriculum_pfsp_snapshots_and_aux_sync(tmp_path) -> None:
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "curr_ppo"),
+        sync_local_dir=str(tmp_path / "curr_remote"),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=4,
+        threads=2,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opponent="mixed",
+        opponent_mix={"random": 0.4, "scripted": 0.3, "search_d0": 0.3},
+        opponent_curriculum=[
+            {
+                "min_update": 2,
+                "mix": {"scripted": 0.4, "search_d0": 0.3, "self_snapshot": 0.3},
+            }
+        ],
+        snapshot_interval_updates=1,
+        max_snapshots=3,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=2,
+        update_epochs=1,
+        save_every_updates=1,
+        reward=RewardConfig(lambda_stall=0.0, beta_hp=0.30, lambda_leak=0.10, lambda_high_elixir_wait=0.005),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        assert learner.syncer is not None
+        assert learner.syncer.primary_metric == "wr100_scripted"
+        hist = learner.train()
+        assert len(hist) == 2
+        assert len(learner._snapshot_pool) >= 1
+        assert (tmp_path / "curr_remote" / "metrics.jsonl").is_file()
+        for row in hist:
+            assert "wr100_search_d0" in row and "wr100_self_snapshot" in row
+
+
+def test_distributed_two_rank_bc_and_ppo_gloo(tmp_path) -> None:
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    import yaml
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    out_dir = tmp_path / "dist_ppo"
+    remote_dir = tmp_path / "dist_remote"
+    cfg_path = tmp_path / "dist_cfg.yaml"
+    cfg_dict = {
+        "out_dir": str(out_dir),
+        "device": "cpu",
+        "seed": 11,
+        "opponent": "mixed",
+        "opponent_mix": {"random": 0.5, "scripted": 0.5},
+        "opponent_curriculum": [
+            {"min_update": 2, "mix": {"scripted": 0.5, "self_snapshot": 0.5}}
+        ],
+        "snapshot_interval_updates": 1,
+        "max_snapshots": 2,
+        "mirror_augment": True,
+        "bc_kl_coef_start": 0.05,
+        "bc_kl_coef_end": 0.015,
+        "bc_kl_anneal_updates": 4,
+        "env": {
+            "num_envs": 4,
+            "threads": 2,
+            "decision_ticks": 10,
+            "fast_chain_ticks": 1,
+            "max_fast_chain": 3,
+            "max_ticks": None,
+            "inactivity_mode": "none",
+            "force_opening_play": True,
+        },
+        "model": DilatedResNetGRUConfig.smoke().to_dict(),
+        "bc_warmstart": {
+            "enabled": True,
+            "episodes": 2,
+            "epochs": 1,
+            "batch_episodes": 4,
+            "seq_len": 16,
+            "lr": 5.0e-4,
+            "mirror_augment": True,
+            "opponent_mix": {"random": 0.5, "scripted": 0.5},
+        },
+        "reward": {"beta_hp": 0.30, "lambda_leak": 0.10, "lambda_stall": 0.0},
+        "ppo": {
+            "steps_per_rollout": 16,
+            "seq_len": 8,
+            "total_updates": 2,
+            "num_minibatches": 2,
+            "update_epochs": 2,
+            "save_every_updates": 1,
+        },
+        "checkpoint_sync": {
+            "sync_backend": "local",
+            "sync_local_dir": str(remote_dir),
+            "sync_interval_minutes": 0.01,
+        },
+    }
+    cfg_dict["model"]["wait_bias"] = 0.0
+    cfg_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False), encoding="utf-8")
+
+    env = os.environ.copy()
+    env.setdefault("MASTER_ADDR", "127.0.0.1")
+    if sys.platform == "darwin":
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--nproc_per_node=2",
+            "--master_addr=127.0.0.1",
+            f"--master_port={port}",
+            "--local_addr=127.0.0.1",
+            "-m",
+            "training.ppo_learner",
+            "--config",
+            str(cfg_path),
+            "--out-dir",
+            str(out_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert (out_dir / "bc_init.pt").is_file()
+    assert (out_dir / "latest.pt").is_file()
+    assert (out_dir / "metrics.jsonl").is_file()
+    assert (remote_dir / "manifest.json").is_file()
+    assert (remote_dir / "metrics.jsonl").is_file()
+    assert (remote_dir / "bc_init.pt").is_file()
+
+    lines = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 2
+    assert lines[-1]["env_steps"] > 0
+    for key in ("policy_loss", "value_loss", "bc_kl", "wr100_scripted"):
+        assert np.isfinite(lines[-1][key])

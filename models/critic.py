@@ -42,8 +42,8 @@ class DualCriticHead(nn.Module):
         nn.init.zeros_(self.v_obs_head[2].bias)
 
         # Privileged opponent feature encoder:
-        # 4 hand + 1 next + 1 queue_mean + 1 deck_mean + 2 ability_champ = 9 card slots
-        priv_in_dim = priv_scalar_dim + 9 * card_feat_dim
+        # 2 hand pooled (mean, max) + 1 next + 1 queue_mean + 1 deck_mean + 2 ability_champ = 7
+        priv_in_dim = priv_scalar_dim + 7 * card_feat_dim
         self.priv_encoder = nn.Sequential(
             nn.LayerNorm(priv_in_dim),
             nn.Linear(priv_in_dim, hidden_dim),
@@ -68,9 +68,11 @@ class DualCriticHead(nn.Module):
         gru_out: torch.Tensor,
         priv_scalars: torch.Tensor,
         priv_card_feats: torch.Tensor,
+        *,
+        detach_v_obs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(v_full, v_obs)` of shapes `(B,), (B,)` during CTDE training."""
-        v_obs = self.forward_obs(gru_out)
+        v_obs = self.forward_obs(gru_out.detach() if detach_v_obs else gru_out)
         priv_emb = self.priv_encoder(torch.cat([priv_scalars, priv_card_feats], dim=-1))
         v_full = self.v_full_head(torch.cat([gru_out, priv_emb], dim=-1)).squeeze(-1)
         return v_full, v_obs
