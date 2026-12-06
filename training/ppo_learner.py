@@ -219,7 +219,17 @@ def _init_distributed_if_needed(requested_device: str) -> tuple[int, int, int, t
     else:
         device = base_dev
     if not torch_dist.is_initialized():
-        torch_dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
+        if base_dev.type == "cuda":
+            try:
+                torch_dist.init_process_group(
+                    backend=backend,
+                    timeout=timedelta(minutes=30),
+                    device_id=device,
+                )
+            except TypeError:
+                torch_dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
+        else:
+            torch_dist.init_process_group(backend=backend, timeout=timedelta(minutes=30))
     return torch_dist.get_rank(), torch_dist.get_world_size(), local_rank, device
 
 
@@ -239,8 +249,59 @@ def _sync_model_grads(model: nn.Module, world_size: int) -> None:
             continue
         if p.grad is None:
             p.grad = torch.zeros_like(p.data)
+        else:
+            p.grad.mul_(inv)
         torch_dist.all_reduce(p.grad, op=torch_dist.ReduceOp.SUM)
-        p.grad.mul_(inv)
+
+
+def _distributed_amp_step(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    grad_scaler: torch.amp.GradScaler,
+    loss: torch.Tensor,
+    *,
+    max_grad_norm: float,
+    use_amp: bool,
+    world_size: int,
+) -> bool:
+    """Backward, sync grads across ranks BEFORE unscaling, skip step if any rank is non-finite."""
+    optimizer.zero_grad(set_to_none=True)
+    if use_amp:
+        grad_scaler.scale(loss).backward()
+    else:
+        loss.backward()
+
+    is_dist = (
+        world_size > 1
+        and torch_dist.is_available()
+        and torch_dist.is_initialized()
+    )
+    if is_dist:
+        _sync_model_grads(model, world_size)
+    if use_amp:
+        grad_scaler.unscale_(optimizer)
+
+    grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    nonfinite = (~torch.isfinite(grad_norm)).to(device=loss.device, dtype=torch.int32)
+    if is_dist:
+        torch_dist.all_reduce(nonfinite, op=torch_dist.ReduceOp.MAX)
+
+    if int(nonfinite.item()) > 0:
+        optimizer.zero_grad(set_to_none=True)
+        if use_amp:
+            next_scale = max(
+                1.0,
+                float(grad_scaler.get_scale()) * float(grad_scaler.get_backoff_factor()),
+            )
+            grad_scaler.update(new_scale=next_scale)
+        return False
+
+    if use_amp:
+        grad_scaler.step(optimizer)
+        grad_scaler.update()
+    else:
+        optimizer.step()
+    return True
 
 
 def _masked_norm(
@@ -636,7 +697,9 @@ class RecurrentPPOLearner:
             _broadcast_model(self.model, src=0)
         self.optimizer = self._build_optimizer()
         self.use_amp = bool(config.use_amp and self.device.type == "cuda")
-        self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+        self.grad_scaler = torch.amp.GradScaler(
+            "cuda", init_scale=16384.0, enabled=self.use_amp
+        )
         self.reward_shaper = RewardShaper(self.env.schema, self.env.num_envs, config.reward)
 
         n_envs = self.env.num_envs
@@ -1882,14 +1945,15 @@ class RecurrentPPOLearner:
                         + float(self.config.mirror_kl_coef) * mir_kl_t
                     )
 
-                    self.optimizer.zero_grad()
-                    self.grad_scaler.scale(loss).backward()
-                    self.grad_scaler.unscale_(self.optimizer)
-                    if self.is_distributed:
-                        _sync_model_grads(self.model, self.world_size)
-                    nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-                    self.grad_scaler.step(self.optimizer)
-                    self.grad_scaler.update()
+                    _distributed_amp_step(
+                        self.model,
+                        self.optimizer,
+                        self.grad_scaler,
+                        loss,
+                        max_grad_norm=self.config.max_grad_norm,
+                        use_amp=self.use_amp,
+                        world_size=self.world_size,
+                    )
 
                     with torch.no_grad():
                         p_play_t = (

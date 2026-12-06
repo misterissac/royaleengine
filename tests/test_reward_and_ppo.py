@@ -483,3 +483,100 @@ def test_distributed_two_rank_bc_and_ppo_gloo(tmp_path) -> None:
     assert lines[-1]["env_steps"] > 0
     for key in ("policy_loss", "value_loss", "bc_kl", "wr100_scripted"):
         assert np.isfinite(lines[-1][key])
+
+
+def test_distributed_amp_step_asymmetric_overflow_gloo(tmp_path) -> None:
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    worker_script = tmp_path / "amp_overflow_worker.py"
+    worker_script.write_text(
+        """
+import os
+import torch
+import torch.distributed as dist
+from training.ppo_learner import _broadcast_model, _distributed_amp_step
+
+def main() -> None:
+    dist.init_process_group(backend="gloo")
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    _broadcast_model(model, src=0)
+    init_params = [p.detach().clone() for p in model.parameters()]
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    scaler = torch.amp.GradScaler("cpu", init_scale=16384.0, enabled=True)
+
+    x = torch.ones((3, 4), dtype=torch.float32) * (1.0 + 0.25 * rank)
+
+    # Step 1: rank 0 has finite loss, rank 1 has inf gradients
+    loss1 = model(x).sum()
+    if rank == 1:
+        loss1 = loss1 * float("inf")
+    stepped1 = _distributed_amp_step(
+        model, opt, scaler, loss1, max_grad_norm=1.0, use_amp=True, world_size=world_size
+    )
+    assert stepped1 is False, f"rank {rank} unexpectedly stepped on asymmetric overflow"
+    assert float(scaler.get_scale()) == 8192.0, f"rank {rank} scale={scaler.get_scale()}"
+    for p, p0 in zip(model.parameters(), init_params, strict=True):
+        assert torch.isfinite(p).all()
+        assert torch.allclose(p, p0), f"rank {rank} params mutated on skipped step"
+
+    # Step 2: both ranks have finite losses and must step cleanly in lockstep
+    loss2 = model(x).sum()
+    stepped2 = _distributed_amp_step(
+        model, opt, scaler, loss2, max_grad_norm=1.0, use_amp=True, world_size=world_size
+    )
+    assert stepped2 is True, f"rank {rank} failed to step on finite recovery step"
+    changed = any(not torch.allclose(p, p0) for p, p0 in zip(model.parameters(), init_params, strict=True))
+    assert changed
+
+    # Verify rank 0 and rank 1 parameters match identically after step 2
+    for p in model.parameters():
+        assert torch.isfinite(p).all()
+        other = p.detach().clone()
+        dist.broadcast(other, src=0)
+        assert torch.allclose(p, other, atol=1e-6), f"rank {rank} diverged from rank 0"
+
+    dist.barrier()
+    dist.destroy_process_group()
+
+if __name__ == "__main__":
+    main()
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    env = os.environ.copy()
+    env.setdefault("MASTER_ADDR", "127.0.0.1")
+    if sys.platform == "darwin":
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--nproc_per_node=2",
+            "--master_addr=127.0.0.1",
+            f"--master_port={port}",
+            "--local_addr=127.0.0.1",
+            str(worker_script),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

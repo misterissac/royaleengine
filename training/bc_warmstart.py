@@ -643,8 +643,9 @@ def _sync_model_grads(model: nn.Module, world_size: int) -> None:
             continue
         if p.grad is None:
             p.grad = torch.zeros_like(p.data)
+        else:
+            p.grad.mul_(inv)
         torch_dist.all_reduce(p.grad, op=torch_dist.ReduceOp.SUM)
-        p.grad.mul_(inv)
 
 
 def train_bc_warmstart(
@@ -882,8 +883,14 @@ def train_bc_warmstart(
                 loss.backward()
                 if is_dist:
                     _sync_model_grads(model, world_size)
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                optimizer.step()
+                grad_norm = nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                nonfinite = (~torch.isfinite(grad_norm)).to(device=dev, dtype=torch.int32)
+                if is_dist:
+                    torch_dist.all_reduce(nonfinite, op=torch_dist.ReduceOp.MAX)
+                if int(nonfinite.item()) > 0:
+                    optimizer.zero_grad(set_to_none=True)
+                else:
+                    optimizer.step()
                 if optim_step < total_optim_steps:
                     scheduler.step()
                     optim_step += 1
