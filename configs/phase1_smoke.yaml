@@ -1,4 +1,4 @@
-# Fast Phase 1 smoke config (v7) for M1 Air verification & Kaggle T4 audit gates
+# Fast Phase 1 smoke config (v8) for M1 Air verification & Kaggle 2x T4 DDP audit gates
 out_dir: "runs/phase1_smoke"
 device: "auto"
 seed: 7
@@ -20,14 +20,16 @@ snapshot_interval_updates: 25
 max_snapshots: 8
 mirror_prob: 0.0
 mirror_augment: true
-mirror_kl_coef: 0.05
+mirror_kl_coef: 0.12
+mirror_kl_tile_weight: 0.50
+mirror_kl_epochs: 1
 use_meta_pool: true
 init_checkpoint: ""
 bc_kl_coef_start: 0.05
-bc_kl_coef_end: 0.0
+bc_kl_coef_end: 0.01
 bc_kl_anneal_updates: 350
-anchor_refresh_interval: 100
-anchor_refresh_min_wr: 0.50
+anchor_refresh_interval: 50
+anchor_refresh_min_wr: 0.60
 
 env:
   num_envs: 32
@@ -106,10 +108,10 @@ ppo:
   vf_coef: 0.5
   v_obs_coef: 0.50
   entropy_coef_start: 0.008
-  entropy_coef_end: 0.002
+  entropy_coef_end: 0.0015
   ent_slot_weight: 0.50
-  ent_tile_weight: 0.005
-  slot_uniform_kl_coef: 0.005
+  ent_tile_weight: 0.0015
+  slot_uniform_kl_coef: 0.015
   pg_type_weight: 1.0
   pg_slot_weight: 1.2
   pg_tile_weight: 0.60
@@ -132,5 +134,5 @@ checkpoint_sync:
   keep_top_k: 3
   milestone_interval: 1000
   save_every_updates: 10
-  det_eval_interval: 50
-  det_eval_episodes: 8
+  det_eval_interval: 25
+  det_eval_episodes: 12

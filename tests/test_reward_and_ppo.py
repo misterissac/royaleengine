@@ -633,6 +633,7 @@ def test_distributed_two_rank_bc_and_ppo_gloo(tmp_path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
     assert (out_dir / "bc_init.pt").is_file()
     assert (out_dir / "latest.pt").is_file()
     assert (out_dir / "metrics.jsonl").is_file()
@@ -748,3 +749,56 @@ if __name__ == "__main__":
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_v8_configs_and_mirror_kl_epoch_cadence(tmp_path) -> None:
+    smoke = PPOConfig.from_yaml("configs/phase1_smoke.yaml")
+    default = PPOConfig.from_yaml("configs/phase1_default.yaml")
+    for cfg_obj in (smoke, default):
+        assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.50)
+        assert cfg_obj.mirror_kl_epochs == 1
+        assert cfg_obj.bc_kl_coef_end == pytest.approx(0.01)
+        assert cfg_obj.anchor_refresh_interval == 50
+        assert cfg_obj.anchor_refresh_min_wr == pytest.approx(0.60)
+        assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
+        assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
+        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.015)
+        assert cfg_obj.det_eval_interval == 25
+        assert cfg_obj.det_eval_episodes == 12
+    assert default.num_minibatches == 8
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    run_cfg = PPOConfig(
+        out_dir=str(tmp_path / "v8_ppo"),
+        sync_local_dir=str(tmp_path / "v8_remote"),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=4,
+        threads=2,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        mirror_augment=True,
+        mirror_kl_coef=0.12,
+        mirror_kl_tile_weight=0.50,
+        mirror_kl_epochs=1,
+        slot_uniform_kl_coef=0.015,
+        ent_tile_weight=0.0015,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=1,
+        num_minibatches=2,
+        update_epochs=2,
+        save_every_updates=1,
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(run_cfg) as learner:
+        hist = learner.train()
+    assert len(hist) == 1
+    assert hist[0]["mir_kl"] > 0.0 and np.isfinite(hist[0]["mir_kl"])
+

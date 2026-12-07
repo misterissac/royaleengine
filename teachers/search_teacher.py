@@ -8,6 +8,7 @@ Depth 2: `SnapshotManager.fork_fair_determinized` + 20-tick advance + batched mi
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -107,7 +108,74 @@ class SearchTeacher:
         self.building_dmg_spells = frozenset(
             vector.card_id(n) for n in eq_names if n in vector._ids
         )
+        self._populate_aoe_spell_facts(vector)
         return self
+
+    def _populate_aoe_spell_facts(self, vector: VectorBattle) -> None:
+        """Backfill `SpellFacts` for multi-tick area spells (`Earthquake`, `Poison`)."""
+        missing = [
+            cid
+            for cid, fact in self.spell_facts.items()
+            if fact.damage == 0 and fact.tower_damage == 0 and 0 <= cid < len(self.vocab_names)
+        ]
+        if not missing:
+            return
+        try:
+            _, tbl = resolve_crforge_paths(self._install, self._tables)
+        except Exception:
+            return
+        spells_p = tbl / "spells_other.json"
+        aeo_p = tbl / "area_effect_objects.json"
+        buffs_p = tbl / "character_buffs.json"
+        if not (spells_p.is_file() and aeo_p.is_file() and buffs_p.is_file()):
+            return
+        try:
+            spells_rows = json.loads(spells_p.read_text(encoding="utf-8")).get("rows", {})
+            aeo_rows = json.loads(aeo_p.read_text(encoding="utf-8")).get("rows", {})
+            buff_rows = json.loads(buffs_p.read_text(encoding="utf-8")).get("rows", {})
+        except Exception:
+            return
+
+        level = int(vector.metadata.get("config", {}).get("level", 11))
+        rarity_base = {"Common": 1, "Rare": 3, "Epic": 6, "Legendary": 9, "Champion": 11}
+
+        for cid in missing:
+            name = self.vocab_names[cid]
+            sp_cols = (spells_rows.get(name) or {}).get("columns", {})
+            aeo_name = sp_cols.get("AreaEffectObject")
+            if not aeo_name:
+                continue
+            aeo_cols = (aeo_rows.get(aeo_name) or {}).get("columns", {})
+            buff_name = aeo_cols.get("Buff")
+            if not buff_name:
+                continue
+            buff_cols = (buff_rows.get(buff_name) or {}).get("columns", {})
+            dmg_info = buff_cols.get("Damage") or {}
+            base_dmg = float(dmg_info.get("BaseDamage") or 0)
+            tower_dmg = float(dmg_info.get("TowerDamage") or 0)
+            if base_dmg <= 0 and tower_dmg <= 0:
+                continue
+
+            life_ms = float(aeo_cols.get("LifeDuration") or 0)
+            hit_freq = float(buff_cols.get("HitFrequency") or 1000)
+            ticks = max(1, int(round(life_ms / max(1.0, hit_freq)))) if life_ms > 0 else 1
+            rarity = str(buff_cols.get("Rarity") or aeo_cols.get("Rarity") or "Common")
+            base_lvl = rarity_base.get(rarity, 1)
+            scale = 1.1 ** max(0, level - base_lvl)
+
+            fact = self.spell_facts[cid]
+            filt = str(aeo_cols.get("Filter") or "").lower()
+            hits_air = False if "ground" in filt else fact.hits_air
+            radius = fact.radius or int(aeo_cols.get("Radius") or sp_cols.get("Radius") or 0)
+            self.spell_facts[cid] = SpellFacts(
+                radius=radius,
+                damage=int(round(base_dmg * scale)) * ticks,
+                tower_damage=int(round(tower_dmg * scale)) * ticks,
+                hits_air=hits_air,
+                hits_ground=True,
+                roll=fact.roll,
+                max_targets=fact.max_targets,
+            )
 
     def close(self) -> None:
         if self._scratch_vb is not None:
@@ -244,12 +312,12 @@ class SearchTeacher:
                         dx = enemy_chars[:, e["x"]].astype(np.int64) - ux
                         dy = enemy_chars[:, e["y"]].astype(np.int64) - uy
                         nearby_enemies = int((dx * dx + dy * dy <= 4500 * 4500).sum())
-                    # Use lane-switch/hero ability when low HP, swarmed, or deep across river
+                    # Use lane-switch/hero ability when low HP, swarmed, or meaningfully engaged
                     if (
-                        uhp < 0.45
+                        (uhp < 0.45 and (nearby_enemies >= 1 or uy > 16_000))
                         or nearby_enemies >= 2
-                        or (uy > 16_000 and (nearby_enemies >= 1 or uhp < 0.70))
-                        or (uy > 20_000 and uhp < 0.85)
+                        or (uy > 16_000 and nearby_enemies >= 1)
+                        or (uy > 20_000 and uhp < 0.55)
                     ):
                         score = 4.5 + 0.5 * nearby_enemies
             _add(ab_act, score)
@@ -418,6 +486,20 @@ class SearchTeacher:
                         if len(enemy_buildings) > 0:
                             hog_score -= 0.8
                         _add(self._nearest_open_tile(mask, s, sl, bridge_col, 14), hog_score)
+                elif cid in self.building_dmg_spells and costs[sl] <= 4:
+                    fact = self.spell_facts.get(cid)
+                    if fact is not None and fact.tower_damage > 0:
+                        target_hp = en_left if target_lane == 0 else en_right
+                        if elixir >= 50_000 or (0 < target_hp <= fact.tower_damage):
+                            eq_score = 3.1 if elixir < 70_000 else 3.4
+                            if 0 < target_hp <= fact.tower_damage:
+                                eq_score = 4.3
+                            _add(
+                                self._nearest_open_tile(
+                                    mask, s, sl, bridge_col, tower_row_en
+                                ),
+                                eq_score,
+                            )
                 elif elixir >= 85_000 and self.card_types.get(cid) in ("troop", "building"):
                     row = 1 if self.card_types.get(cid) == "troop" else 10
                     col = bridge_col if self.card_types.get(cid) == "troop" else 8

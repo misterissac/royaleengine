@@ -188,3 +188,35 @@ def test_search_teacher_d0_hog_gating_and_gated_ability(crforge_paths) -> None:
             vb.actions[0, 1] = s.wait
             vb.step()
         teacher.close()
+
+
+def test_search_teacher_aoe_spell_facts_and_eq_tower_finish(crforge_paths) -> None:
+    from eval.micro_tests import MicroTestSuite
+
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        teacher = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl).bind(vb)
+        eq_id = vb.card_id("Earthquake")
+        po_id = vb.card_id("Poison")
+        eq_fact = teacher.spell_facts.get(eq_id)
+        po_fact = teacher.spell_facts.get(po_id)
+        assert eq_fact is not None and eq_fact.tower_damage >= 120 and not eq_fact.hits_air
+        assert po_fact is not None and po_fact.tower_damage > 0
+        teacher.close()
+
+    suite = MicroTestSuite(install=inst, tables=tbl)
+    teacher = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl)
+    try:
+        res = suite.run(teacher, drill_ids=["eq_spell_finish_low_tower"])
+    finally:
+        teacher.close()
+    assert res.passed == 1, f"eq_spell_finish_low_tower failed: {res.outcomes}"
+

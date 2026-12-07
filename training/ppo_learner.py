@@ -112,6 +112,8 @@ class PPOConfig:
     mirror_prob: float = 0.0
     mirror_augment: bool = True
     mirror_kl_coef: float = 0.0
+    mirror_kl_tile_weight: float = 0.50
+    mirror_kl_epochs: int = 1
     use_meta_pool: bool = True
 
     # Model & initialization
@@ -1793,9 +1795,13 @@ class RecurrentPPOLearner:
             freeze_slot = False
             freeze_tile = False
 
-            for _ in range(self.config.update_epochs):
+            for epoch_idx in range(self.config.update_epochs):
                 if freeze_type and freeze_slot and freeze_tile:
                     break
+                apply_mir_kl = float(self.config.mirror_kl_coef) > 0.0 and (
+                    int(self.config.mirror_kl_epochs) <= 0
+                    or epoch_idx < int(self.config.mirror_kl_epochs)
+                )
                 perm = self.rng.permutation(n_seq)
                 epoch_kl_type: list[float] = []
                 epoch_kl_slot: list[float] = []
@@ -1954,7 +1960,7 @@ class RecurrentPPOLearner:
                     else:
                         bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
-                    if float(self.config.mirror_kl_coef) > 0.0:
+                    if apply_mir_kl:
                         mb_mir_hx0 = (
                             gpu_seq["mir_hx0"][idx_t].unsqueeze(0).contiguous()
                             if "mir_hx0" in gpu_seq
@@ -2003,7 +2009,11 @@ class RecurrentPPOLearner:
                             * (kl_mir_tl_row * play_legal_mask).sum()
                             / play_legal_denom
                         )
-                        mir_kl_t = kl_mir_t + 0.5 * kl_mir_s + 0.25 * kl_mir_tl
+                        mir_kl_t = (
+                            kl_mir_t
+                            + 0.5 * kl_mir_s
+                            + float(self.config.mirror_kl_tile_weight) * kl_mir_tl
+                        )
                     else:
                         mir_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
@@ -2053,7 +2063,8 @@ class RecurrentPPOLearner:
                     vf_losses.append(float(vf_loss.item()))
                     vo_losses.append(float(v_obs_loss.item()))
                     bc_kls.append(float(bc_kl_t.item()))
-                    mir_kls.append(float(mir_kl_t.item()))
+                    if apply_mir_kl or float(self.config.mirror_kl_coef) <= 0.0:
+                        mir_kls.append(float(mir_kl_t.item()))
                     entropies.append(float(ent_loss.item()))
                     kls.append(kl_val)
                     if float(slot_act_mask.sum().item()) >= 1.0:
@@ -2164,7 +2175,7 @@ class RecurrentPPOLearner:
                         float(np.mean(vf_losses)),
                         float(np.mean(vo_losses)),
                         float(np.mean(bc_kls)),
-                        float(np.mean(mir_kls)),
+                        float(np.mean(mir_kls)) if mir_kls else 0.0,
                         float(gae_stats["explained_variance"]),
                         float(np.mean(entropies)),
                         float(np.mean(h_types)),
@@ -2220,7 +2231,7 @@ class RecurrentPPOLearner:
                 vf_mean = float(np.mean(vf_losses))
                 vo_mean = float(np.mean(vo_losses))
                 bc_kl_mean = float(np.mean(bc_kls))
-                mir_kl_mean = float(np.mean(mir_kls))
+                mir_kl_mean = float(np.mean(mir_kls)) if mir_kls else 0.0
                 ev_mean = float(gae_stats["explained_variance"])
                 ent_mean = float(np.mean(entropies))
                 h_type_mean = float(np.mean(h_types))
