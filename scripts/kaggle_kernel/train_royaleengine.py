@@ -232,6 +232,7 @@ def main() -> int:
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if use_ddp:
         env.setdefault("NCCL_IB_DISABLE", "1")
         env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")

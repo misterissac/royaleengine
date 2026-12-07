@@ -912,6 +912,8 @@ class RecurrentPPOLearner:
                     out_path=bc_path,
                     device=self.device,
                 )
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
                 self.optimizer = self._build_optimizer()
                 self.update_step = 0
                 self.env_steps = 0

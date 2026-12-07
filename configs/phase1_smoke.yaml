@@ -117,7 +117,7 @@ ppo:
   weight_decay: 0.0
   max_grad_norm: 1.0
   update_epochs: 3
-  num_minibatches: 2
+  num_minibatches: 4
   use_amp: true
   use_cuda_graphs: false
 
