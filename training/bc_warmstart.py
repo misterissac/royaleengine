@@ -18,12 +18,20 @@ import torch.distributed as torch_dist
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
-from features.card_stats import CardStatsTable
+from features.card_stats import STAT_NAMES, CardStatsTable
 from features.encoder import ENCODER_VERSION, ObsEncoder, encode_opp_tier
-from features.mirror import mirror_actions_np, mirror_dict_np
+from features.mirror import mirror_actions_np, mirror_dict_np, mirror_dict_torch
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
-from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION
+from sim.action_space import (
+    ACTION_PLAY_CARD,
+    ACTION_WAIT,
+    ARENA_COLS,
+    ARENA_ROWS,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_TILES,
+)
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.delay_wrapper import DelayWrapperConfig
@@ -53,6 +61,48 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "priv_deck_ids",
     "priv_ability_ids",
 )
+_ACTOR_OBS_KEYS: tuple[str, ...] = tuple(k for k in _ENCODER_KEYS if not k.startswith("priv_"))
+
+
+def masked_centered_logit_mse(
+    mir_logits: torch.Tensor,
+    cur_logits: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    peak_weight: float = 0.5,
+) -> torch.Tensor:
+    """Compute shift-invariant centered MSE blended with probability-weighted peak-tile MSE."""
+    cur_f = cur_logits.float()
+    mir_f = mir_logits.float()
+    m_f = mask.to(dtype=torch.float32)
+    zeros = torch.zeros_like(cur_f)
+    safe_cur = torch.where(mask, cur_f, zeros)
+    safe_mir = torch.where(mask, mir_f, zeros)
+    n_legal = m_f.sum(dim=-1, keepdim=True)
+    denom = n_legal.clamp_min(1.0)
+    cur_mean = (safe_cur * m_f).sum(dim=-1, keepdim=True) / denom
+    mir_mean = (safe_mir * m_f).sum(dim=-1, keepdim=True) / denom
+    diff = torch.where(mask, (safe_cur - cur_mean) - (safe_mir - mir_mean), zeros)
+    diff_sq = diff * diff
+    uniform_mse = 0.5 * diff_sq.sum(dim=-1) / denom.squeeze(-1)
+    pw = float(np.clip(peak_weight, 0.0, 1.0))
+    if pw > 0.0:
+        p_cur = torch.where(
+            mask,
+            torch.softmax(cur_f.detach().masked_fill(~mask, -1e9), dim=-1),
+            zeros,
+        )
+        p_mir = torch.where(
+            mask,
+            torch.softmax(mir_f.detach().masked_fill(~mask, -1e9), dim=-1),
+            zeros,
+        )
+        p_mix = 0.5 * (p_cur + p_mir)
+        peak_mse = 0.5 * (p_mix * diff_sq).sum(dim=-1)
+        mse = (1.0 - pw) * uniform_mse + pw * peak_mse
+    else:
+        mse = uniform_mse
+    return torch.where(n_legal.squeeze(-1) >= 2.0, mse, torch.zeros_like(mse))
 
 
 @dataclass
@@ -75,6 +125,8 @@ class BCWarmstartConfig:
     slot_label_smoothing: float = 0.05
     max_grad_norm: float = 2.0
     mirror_augment: bool = True
+    bc_mirror_logit_mse_coef: float = 0.0
+    bc_mirror_tile_peak_weight: float = 0.5
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
@@ -745,6 +797,113 @@ def _dist_fp32(dist: ActionDist) -> ActionDist:
     )
 
 
+def extract_bc_aux_chunks(
+    raw_episodes: list[dict[str, Any]],
+    card_stats_matrix: np.ndarray,
+    *,
+    seq_len: int = 32,
+    max_chunks: int = 128,
+    seed: int = 0,
+) -> list[dict[str, np.ndarray]]:
+    """Select compact BC chunks for PPO auxiliary replay (spell/building priority)."""
+    if max_chunks <= 0 or not raw_episodes:
+        return []
+    sl = max(1, int(seq_len))
+    i_bldg = STAT_NAMES.index("is_building")
+    i_spell = STAT_NAMES.index("is_spell")
+    is_bldg_lut = np.asarray(card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
+    is_spell_lut = np.asarray(card_stats_matrix[:, i_spell], dtype=np.float32) > 0.5
+    n_vocab = max(1, len(is_spell_lut))
+
+    candidates: list[tuple[int, int, int, int, int, int, np.ndarray]] = []
+    cand_id = 0
+    for ep_idx, ep in enumerate(raw_episodes):
+        acts_ep = ep["actions"]
+        valid_ep = ep["valid"]
+        hand_ids_ep = ep["hand_ids"]
+        ep_len = len(acts_ep)
+        for t0 in range(0, ep_len, sl):
+            t1 = min(ep_len, t0 + sl)
+            valid_sl = valid_ep[t0:t1]
+            if not np.any(valid_sl):
+                continue
+            acts_sl = acts_ep[t0:t1]
+            is_play_sl = valid_sl & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
+            is_spell_play = np.zeros(len(acts_sl), dtype=bool)
+            is_bldg_play = np.zeros(len(acts_sl), dtype=bool)
+            if np.any(is_play_sl):
+                play_idx = np.flatnonzero(is_play_sl)
+                slots = np.clip(
+                    (acts_sl[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
+                )
+                cids = np.clip(hand_ids_ep[t0:t1][play_idx, slots], 0, n_vocab - 1)
+                is_spell_play[play_idx] = is_spell_lut[cids]
+                is_bldg_play[play_idx] = is_bldg_lut[cids]
+            is_sb_play = is_spell_play | is_bldg_play
+            sb_score = int(2 * int(is_spell_play.sum()) + int(is_bldg_play.sum()))
+            n_play = int(is_play_sl.sum())
+            candidates.append((cand_id, ep_idx, t0, t1, sb_score, n_play, is_sb_play))
+            cand_id += 1
+
+    if not candidates:
+        return []
+
+    rng = np.random.default_rng(int(seed))
+    perm = rng.permutation(len(candidates))
+    shuffled = [candidates[int(i)] for i in perm]
+    sb_cands = sorted((c for c in shuffled if c[4] > 0), key=lambda c: c[4], reverse=True)
+    sb_cap = int(0.75 * max_chunks)
+    selected: list[tuple[int, int, int, int, int, int, np.ndarray]] = list(sb_cands[:sb_cap])
+    used = {c[0] for c in selected}
+
+    for c in shuffled:
+        if len(selected) >= max_chunks:
+            break
+        if c[0] not in used and c[5] > 0:
+            selected.append(c)
+            used.add(c[0])
+    for c in sb_cands[sb_cap:]:
+        if len(selected) >= max_chunks:
+            break
+        if c[0] not in used:
+            selected.append(c)
+            used.add(c[0])
+    for c in shuffled:
+        if len(selected) >= max_chunks:
+            break
+        if c[0] not in used:
+            selected.append(c)
+            used.add(c[0])
+
+    chunks: list[dict[str, np.ndarray]] = []
+    for _, ep_idx, t0, t1, _, _, is_sb_sl in selected:
+        ep = raw_episodes[ep_idx]
+        cur_len = t1 - t0
+        chunk: dict[str, np.ndarray] = {}
+        for k in _ACTOR_OBS_KEYS:
+            src = ep[k][t0:t1]
+            dt = _COMPACT_DTYPES.get(k, src.dtype)
+            arr = np.zeros((sl, *src.shape[1:]), dtype=dt)
+            arr[:cur_len] = src
+            if cur_len < sl and k in ("type_mask", "slot_mask", "tile_mask"):
+                arr[cur_len:, ..., 0] = True
+            chunk[k] = arr
+        acts_arr = np.zeros(sl, dtype=np.int64)
+        acts_arr[:cur_len] = ep["actions"][t0:t1]
+        dones_arr = np.ones(sl, dtype=np.float32)
+        dones_arr[:cur_len] = ep["dones"][t0:t1]
+        valid_arr = np.zeros(sl, dtype=bool)
+        valid_arr[:cur_len] = ep["valid"][t0:t1]
+        sb_arr = np.zeros(sl, dtype=bool)
+        sb_arr[:cur_len] = is_sb_sl
+        chunk["actions"] = acts_arr
+        chunk["dones"] = dones_arr
+        chunk["valid"] = valid_arr
+        chunk["is_sb_play"] = sb_arr
+        chunks.append(chunk)
+    return chunks
+
+
 def _dist_info() -> tuple[int, int]:
     if torch_dist.is_available() and torch_dist.is_initialized():
         return torch_dist.get_rank(), torch_dist.get_world_size()
@@ -786,6 +945,8 @@ def train_bc_warmstart(
     reward_cfg: RewardConfig | None = None,
     out_path: str | Path | None = None,
     device: str | torch.device = "auto",
+    aux_max_chunks: int = 0,
+    aux_seq_len: int | None = None,
 ) -> dict[str, Any]:
     """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
     rank, world_size = _dist_info()
@@ -902,17 +1063,20 @@ def train_bc_warmstart(
             )
 
         epoch_history: list[dict[str, float]] = []
+        mir_coef = float(cfg.bc_mirror_logit_mse_coef)
         for epoch in range(1, max(1, int(cfg.epochs)) + 1):
             ep_t0 = time.time()
             model.train()
             stream_plans, t_max = _plan_streams(raw_episodes, ep_specs, bsz, rng)
             cursors = [0] * bsz
             hx = model.init_hidden(bsz, dev)
+            mir_hx = model.init_hidden(bsz, dev) if mir_coef > 0.0 else None
 
             sum_loss = 0.0
             sum_type = 0.0
             sum_slot = 0.0
             sum_tile = 0.0
+            sum_mir = 0.0
             sum_vf = 0.0
             sum_vo = 0.0
             n_chunks = 0
@@ -942,6 +1106,14 @@ def train_bc_warmstart(
                     seq_obs, hx, dones_t, include_critic_full=True
                 )
                 hx = next_hx.detach()
+                mir_raw: ActionDist | None = None
+                if mir_coef > 0.0 and mir_hx is not None:
+                    with torch.no_grad():
+                        mir_seq_obs = mirror_dict_torch(seq_obs)
+                        mir_raw, _, _, next_mir_hx = model.forward_sequence(
+                            mir_seq_obs, mir_hx, dones_t, include_critic_full=False
+                        )
+                        mir_hx = next_mir_hx.detach()
 
                 if not bool(valid_t.any()):
                     if is_dist:
@@ -1012,6 +1184,59 @@ def train_bc_warmstart(
                 else:
                     tile_nll = torch.zeros((), device=dev, dtype=torch.float32)
 
+                if mir_coef > 0.0 and mir_raw is not None:
+                    mir_dist = _dist_fp32(mir_raw)
+                    mir_tl_unflip = (
+                        mir_dist.tile_logits.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                        .flip(-1)
+                        .reshape(-1, HAND_SLOTS, NUM_TILES)
+                    )
+                    if bool(policy_valid.any()):
+                        pv_f = policy_valid.float()
+                        mir_type_vec = masked_centered_logit_mse(
+                            mir_dist.type_logits,
+                            dist_f.type_logits,
+                            dist_f.type_mask,
+                            peak_weight=0.0,
+                        )
+                        mir_type = (mir_type_vec * pv_f).sum() / pv_f.sum().clamp_min(1.0)
+                    else:
+                        mir_type = torch.zeros((), device=dev, dtype=torch.float32)
+                    play_legal = valid_flat & dist_f.type_mask[:, ACTION_PLAY_CARD]
+                    slot_multi_legal = play_legal & (dist_f.slot_mask.sum(dim=-1) > 1)
+                    if bool(slot_multi_legal.any()):
+                        sml_f = slot_multi_legal.float()
+                        mir_slot_vec = masked_centered_logit_mse(
+                            mir_dist.slot_logits,
+                            dist_f.slot_logits,
+                            dist_f.slot_mask,
+                            peak_weight=0.0,
+                        )
+                        mir_slot = (mir_slot_vec * sml_f).sum() / sml_f.sum().clamp_min(1.0)
+                    else:
+                        mir_slot = torch.zeros((), device=dev, dtype=torch.float32)
+                    if bool(play_legal.any()):
+                        pl_l_f = play_legal.float()
+                        _, lp_slot_cur_all, _ = model.action_head._log_probs(dist_f)
+                        p_cur_slot = torch.where(
+                            dist_f.slot_mask,
+                            lp_slot_cur_all.detach().exp(),
+                            torch.zeros_like(lp_slot_cur_all),
+                        )
+                        tile_mse_per_slot = masked_centered_logit_mse(
+                            mir_tl_unflip,
+                            dist_f.tile_logits,
+                            dist_f.tile_mask,
+                            peak_weight=float(cfg.bc_mirror_tile_peak_weight),
+                        )
+                        mir_tile_row = (p_cur_slot * tile_mse_per_slot).sum(dim=-1)
+                        mir_tile = (mir_tile_row * pl_l_f).sum() / pl_l_f.sum().clamp_min(1.0)
+                    else:
+                        mir_tile = torch.zeros((), device=dev, dtype=torch.float32)
+                    mir_loss = mir_type + 0.5 * mir_slot + mir_tile
+                else:
+                    mir_loss = torch.zeros((), device=dev, dtype=torch.float32)
+
                 rets_obs = rets_flat.clamp(-1.0, 1.0)
                 vf_loss = 0.5 * ((vf_flat - rets_flat).pow(2) * valid_f).sum() / valid_cnt
                 vo_loss = 0.5 * ((vo_flat - rets_obs).pow(2) * valid_f).sum() / valid_cnt
@@ -1020,6 +1245,7 @@ def train_bc_warmstart(
                     cfg.type_loss_weight * type_nll
                     + cfg.slot_loss_weight * slot_nll
                     + cfg.tile_loss_weight * tile_nll
+                    + mir_coef * mir_loss
                     + cfg.value_coef * vf_loss
                     + cfg.v_obs_coef * vo_loss
                 )
@@ -1044,6 +1270,7 @@ def train_bc_warmstart(
                 sum_type += float(type_nll.item())
                 sum_slot += float(slot_nll.item())
                 sum_tile += float(tile_nll.item())
+                sum_mir += float(mir_loss.item())
                 sum_vf += float(vf_loss.item())
                 sum_vo += float(vo_loss.item())
                 n_chunks += 1
@@ -1058,18 +1285,21 @@ def train_bc_warmstart(
                 "type_nll": sum_type / denom,
                 "slot_nll": sum_slot / denom,
                 "tile_nll": sum_tile / denom,
+                "mir_loss": sum_mir / denom,
                 "vf_loss": sum_vf / denom,
                 "vo_loss": sum_vo / denom,
                 "elapsed_s": float(time.time() - ep_t0),
             }
             epoch_history.append(ep_metrics)
             if is_main:
+                mir_str = f" mir={ep_metrics['mir_loss']:.3f}" if mir_coef > 0.0 else ""
                 print(
                     f"[BC epoch {epoch}/{cfg.epochs}] "
                     f"loss={ep_metrics['loss']:.4f} "
                     f"type_nll={ep_metrics['type_nll']:.3f} "
                     f"slot_nll={ep_metrics['slot_nll']:.3f} "
-                    f"tile_nll={ep_metrics['tile_nll']:.3f} "
+                    f"tile_nll={ep_metrics['tile_nll']:.3f}"
+                    f"{mir_str} "
                     f"vf={ep_metrics['vf_loss']:.3f} vo={ep_metrics['vo_loss']:.3f} "
                     f"({ep_metrics['elapsed_s']:.1f}s)",
                     flush=True,
@@ -1094,11 +1324,21 @@ def train_bc_warmstart(
                     "bc_type_nll": float(epoch_history[-1]["type_nll"]),
                     "bc_slot_nll": float(epoch_history[-1]["slot_nll"]),
                     "bc_tile_nll": float(epoch_history[-1]["tile_nll"]),
+                    "bc_mir_loss": float(epoch_history[-1]["mir_loss"]),
                 },
             }
             torch.save(payload, target_ckpt)
         if is_dist:
             torch_dist.barrier()
+        aux_chunks: list[dict[str, np.ndarray]] = []
+        if int(aux_max_chunks) > 0:
+            aux_chunks = extract_bc_aux_chunks(
+                raw_episodes,
+                encoder.card_stats_matrix,
+                seq_len=int(aux_seq_len or cfg.seq_len),
+                max_chunks=int(aux_max_chunks),
+                seed=int(cfg.seed) + 17 + 100_000 * rank,
+            )
         del raw_episodes
         gc.collect()
         return {
@@ -1106,6 +1346,7 @@ def train_bc_warmstart(
             "collect_stats": collect_stats,
             "epochs": epoch_history,
             "total_episodes": total_ep_views,
+            "aux_chunks": aux_chunks,
         }
     finally:
         if owns_env:

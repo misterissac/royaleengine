@@ -1,4 +1,4 @@
-# Fast Phase 1 smoke config (v10) for M1 Air verification & Kaggle 2x T4 DDP audit gates
+# Fast Phase 1 smoke config (v11) for M1 Air verification & Kaggle 2x T4 DDP audit gates
 out_dir: "runs/phase1_smoke"
 device: "auto"
 seed: 7
@@ -25,15 +25,22 @@ mirror_kl_tile_weight: 0.50
 mirror_kl_tile_mode: "logit_mse"
 mirror_kl_epochs: 0
 mirror_kl_mb_stride: 1
+mirror_kl_tile_peak_weight: 0.5
 use_meta_pool: true
 init_checkpoint: ""
 bc_kl_coef_start: 0.035
 bc_kl_coef_end: 0.010
 bc_kl_anneal_updates: 250
 frozen_bc_kl_coef: 0.015
+anchor_kl_slot_weight: 1.5
 anchor_refresh_interval: 100
 anchor_refresh_ema: 0.85
 anchor_refresh_min_wr: 0.60
+bc_aux_coef: 0.05
+bc_aux_interval: 1
+bc_aux_max_chunks: 128
+bc_aux_batch_chunks: 8
+bc_aux_sb_weight: 2.0
 
 env:
   num_envs: 32
@@ -82,6 +89,8 @@ bc_warmstart:
   batch_episodes: 16
   seq_len: 32
   mirror_augment: true
+  bc_mirror_logit_mse_coef: 0.05
+  bc_mirror_tile_peak_weight: 0.5
   teacher_depth: 0
   teacher_d1_prob: 0.25
   opponent_mix:
@@ -90,7 +99,7 @@ bc_warmstart:
     search_d0: 0.25
 
 reward:
-  beta_hp: 0.40
+  beta_hp: 0.35
   lambda_leak: 0.10
   lambda_king: 0.15
   lambda_stall: 0.0
@@ -115,8 +124,8 @@ ppo:
   entropy_coef_end: 0.0015
   ent_slot_weight: 0.50
   ent_tile_weight: 0.0015
-  slot_uniform_kl_coef: 0.030
-  slot_logit_l2_coef: 0.006
+  slot_uniform_kl_coef: 0.010
+  slot_logit_l2_coef: 0.002
   pg_type_weight: 1.0
   pg_slot_weight: 1.0
   pg_tile_weight: 0.60
@@ -140,4 +149,4 @@ checkpoint_sync:
   milestone_interval: 1000
   save_every_updates: 10
   det_eval_interval: 25
-  det_eval_episodes: 16
+  det_eval_episodes: 24

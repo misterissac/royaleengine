@@ -166,8 +166,8 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v10")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v10")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v11")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v11")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
     use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()

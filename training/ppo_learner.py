@@ -27,7 +27,12 @@ from features.encoder import (
     ObsEncoder,
     encode_opp_tier,
 )
-from features.mirror import mirror_actions_np, mirror_dict_torch, mirror_encoder_batch_np
+from features.mirror import (
+    mirror_actions_np,
+    mirror_dict_np,
+    mirror_dict_torch,
+    mirror_encoder_batch_np,
+)
 from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
@@ -44,7 +49,15 @@ from sim.crforge_env import CrforgeVecEnv, EnvConfig
 from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 from sim.delay_wrapper import DelayWrapperConfig
 
-from .bc_warmstart import BCWarmstartConfig, train_bc_warmstart
+from .bc_warmstart import (
+    _ACTOR_OBS_KEYS,
+    _RUNTIME_DTYPES,
+    BCWarmstartConfig,
+    train_bc_warmstart,
+)
+from .bc_warmstart import (
+    masked_centered_logit_mse as _masked_centered_logit_mse,
+)
 from .reward import RewardConfig, RewardShaper
 
 _ENCODER_KEYS: tuple[str, ...] = (
@@ -116,6 +129,7 @@ class PPOConfig:
     mirror_kl_tile_mode: str = "logit_mse"
     mirror_kl_epochs: int = 0
     mirror_kl_mb_stride: int = 1
+    mirror_kl_tile_peak_weight: float = 0.5
     use_meta_pool: bool = True
 
     # Model & initialization
@@ -126,9 +140,15 @@ class PPOConfig:
     bc_kl_coef_end: float = 0.015
     bc_kl_anneal_updates: int = 400
     frozen_bc_kl_coef: float = 0.0
+    anchor_kl_slot_weight: float = 1.5
     anchor_refresh_interval: int = 0
     anchor_refresh_ema: float = 0.5
     anchor_refresh_min_wr: float = 0.55
+    bc_aux_coef: float = 0.0
+    bc_aux_interval: int = 1
+    bc_aux_max_chunks: int = 128
+    bc_aux_batch_chunks: int = 8
+    bc_aux_sb_weight: float = 2.0
 
     # Reward
     reward: RewardConfig = field(default_factory=RewardConfig)
@@ -277,13 +297,21 @@ def _distributed_amp_step(
     max_grad_norm: float,
     use_amp: bool,
     world_size: int,
+    aux_loss_fn: Any | None = None,
 ) -> bool:
-    """Backward, sync grads across ranks BEFORE unscaling, skip step if any rank is non-finite."""
+    """Backward, optionally accumulate aux grad, sync across ranks BEFORE unscaling, and step."""
     optimizer.zero_grad(set_to_none=True)
     if use_amp:
         grad_scaler.scale(loss).backward()
     else:
         loss.backward()
+    if aux_loss_fn is not None:
+        aux_loss = aux_loss_fn()
+        if aux_loss is not None and aux_loss.requires_grad:
+            if use_amp:
+                grad_scaler.scale(aux_loss).backward()
+            else:
+                aux_loss.backward()
 
     is_dist = (
         world_size > 1
@@ -399,24 +427,6 @@ def _categorical_js_div(
     kl_a = (p_anc * torch.where(mask, anc_lp - log_mid, torch.zeros_like(anc_lp))).sum(dim=-1)
     kl_c = (p_cur * torch.where(mask, cur_lp - log_mid, torch.zeros_like(cur_lp))).sum(dim=-1)
     return (0.5 * (kl_a + kl_c)).clamp_min(0.0)
-
-
-def _masked_centered_logit_mse(
-    mir_logits: torch.Tensor,
-    cur_logits: torch.Tensor,
-    mask: torch.Tensor,
-) -> torch.Tensor:
-    """Compute shift-invariant centered MSE `0.5 * mean((c_cur - c_mir)^2)` over legal entries."""
-    cur_f = cur_logits.float()
-    mir_f = mir_logits.float()
-    m_f = mask.to(dtype=torch.float32)
-    n_legal = m_f.sum(dim=-1, keepdim=True)
-    denom = n_legal.clamp_min(1.0)
-    cur_mean = (cur_f * m_f).sum(dim=-1, keepdim=True) / denom
-    mir_mean = (mir_f * m_f).sum(dim=-1, keepdim=True) / denom
-    diff = torch.where(mask, (cur_f - cur_mean) - (mir_f - mir_mean), torch.zeros_like(cur_f))
-    mse = 0.5 * (diff * diff).sum(dim=-1) / denom.squeeze(-1)
-    return torch.where(n_legal.squeeze(-1) >= 2.0, mse, torch.zeros_like(mse))
 
 
 def _masked_centered_slot_l2(
@@ -820,6 +830,8 @@ class RecurrentPPOLearner:
         self._last_det_min_wr: float = 0.0
         self._last_det_mean_wr: float = 0.0
         self._det_improved_since_anchor_refresh: bool = False
+        self._bc_aux_chunks: list[dict[str, np.ndarray]] = []
+        self._has_bc_aux: bool = False
         self._initialized = False
         self.syncer = self._build_syncer() if self.is_main_process else None
         if self.is_distributed and self.is_main_process:
@@ -971,7 +983,7 @@ class RecurrentPPOLearner:
                     }
                 )
                 bc_path = self.out_dir / "bc_init.pt"
-                train_bc_warmstart(
+                bc_res = train_bc_warmstart(
                     bc_cfg,
                     model=self.model,
                     model_config=self.config.model,
@@ -980,7 +992,14 @@ class RecurrentPPOLearner:
                     reward_cfg=self.config.reward,
                     out_path=bc_path,
                     device=self.device,
+                    aux_max_chunks=(
+                        int(self.config.bc_aux_max_chunks)
+                        if float(self.config.bc_aux_coef) > 0.0
+                        else 0
+                    ),
+                    aux_seq_len=int(self.config.seq_len),
                 )
+                self._bc_aux_chunks = list(bc_res.get("aux_chunks") or [])
                 if self.device.type == "cuda":
                     torch.cuda.empty_cache()
                 self.optimizer = self._build_optimizer()
@@ -1000,6 +1019,19 @@ class RecurrentPPOLearner:
         if self.is_distributed:
             torch_dist.barrier()
             _broadcast_model(self.model, src=0)
+        has_aux_local = int(float(self.config.bc_aux_coef) > 0.0 and len(self._bc_aux_chunks) > 0)
+        if self.is_distributed:
+            aux_flag_t = torch.tensor([has_aux_local], dtype=torch.int32, device=self.device)
+            torch_dist.all_reduce(aux_flag_t, op=torch_dist.ReduceOp.MIN)
+            has_aux_local = int(aux_flag_t.item())
+        self._has_bc_aux = has_aux_local > 0
+        if self._has_bc_aux and self.is_main_process:
+            print(
+                f"[PPO] cached {len(self._bc_aux_chunks)} BC aux replay chunks "
+                f"(coef={float(self.config.bc_aux_coef):.3f}, "
+                f"sb_weight={float(self.config.bc_aux_sb_weight):.1f})",
+                flush=True,
+            )
 
         need_anchor = self._anchor_source is not None and (
             self.config.bc_kl_coef_end > 0.0
@@ -1217,7 +1249,99 @@ class RecurrentPPOLearner:
         ).sum(dim=-1)
         pl_active = (play_legal_mask.sum() >= 1.0).to(kl_type.dtype)
         kl_tile = pl_active * (kl_tile_row * play_legal_mask).sum() / play_legal_denom
-        return kl_type + 0.5 * kl_slot + 0.25 * kl_tile
+        return kl_type + float(self.config.anchor_kl_slot_weight) * kl_slot + 0.25 * kl_tile
+
+    def _compute_bc_aux_loss(self) -> torch.Tensor:
+        """Compute spell/building-prioritized BC policy NLL on cached teacher replay chunks."""
+        n_avail = len(self._bc_aux_chunks)
+        if n_avail == 0:
+            return torch.zeros((), device=self.device, dtype=torch.float32)
+        b_aux = min(max(1, int(self.config.bc_aux_batch_chunks)), n_avail)
+        chosen = self.rng.choice(n_avail, size=b_aux, replace=False)
+
+        sel_obs: list[dict[str, np.ndarray]] = []
+        sel_acts: list[np.ndarray] = []
+        sel_dones: list[np.ndarray] = []
+        sel_valid: list[np.ndarray] = []
+        sel_sb: list[np.ndarray] = []
+        for ci in chosen:
+            ch = self._bc_aux_chunks[int(ci)]
+            obs_d = {
+                k: np.asarray(ch[k], dtype=_RUNTIME_DTYPES.get(k, ch[k].dtype))
+                for k in _ACTOR_OBS_KEYS
+            }
+            acts_i = ch["actions"]
+            if self.config.mirror_augment and bool(self.rng.random() < 0.5):
+                obs_d = mirror_dict_np(obs_d, mask=None)
+                acts_i = mirror_actions_np(acts_i)
+            sel_obs.append(obs_d)
+            sel_acts.append(acts_i)
+            sel_dones.append(ch["dones"])
+            sel_valid.append(ch["valid"])
+            sel_sb.append(ch["is_sb_play"])
+
+        aux_obs: dict[str, torch.Tensor] = {}
+        for k in _ACTOR_OBS_KEYS:
+            t_arr = torch.from_numpy(
+                np.ascontiguousarray(np.stack([o[k] for o in sel_obs], axis=1))
+            ).to(self.device)
+            if self.use_amp and k == "grid_base":
+                t_arr = t_arr.half()
+            aux_obs[k] = t_arr
+        aux_acts = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_acts, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
+        aux_dones = torch.from_numpy(np.ascontiguousarray(np.stack(sel_dones, axis=1))).to(
+            self.device
+        )
+        aux_valid = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_valid, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
+        aux_sb = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_sb, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
+
+        aux_hx = self.model.init_hidden(b_aux, self.device)
+        with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+            dist_raw, _, _, _ = self.model.forward_sequence(
+                aux_obs, aux_hx, aux_dones, include_critic_full=False
+            )
+        dist_f = _dist_to_fp32(dist_raw)
+        _, lp_t, lp_s, lp_tl, _, _, _ = self.model.action_head.evaluate_actions_parts(
+            dist_f, aux_acts
+        )
+        sb_w = torch.where(
+            aux_sb,
+            torch.full_like(lp_t, float(self.config.bc_aux_sb_weight)),
+            torch.ones_like(lp_t),
+        )
+        is_play = aux_valid & (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
+        policy_valid = aux_valid & (dist_f.type_mask.sum(dim=-1) > 1)
+        if bool(policy_valid.any()):
+            w_type = policy_valid.float() * torch.where(
+                is_play, 1.5 * sb_w, torch.ones_like(sb_w)
+            )
+            type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
+        else:
+            type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+        slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
+        if bool(slot_multi.any()):
+            w_slot = slot_multi.float() * sb_w
+            slot_nll = (-lp_s * w_slot).sum() / w_slot.sum().clamp_min(1.0)
+        else:
+            slot_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+        if bool(is_play.any()):
+            w_tile = is_play.float() * sb_w
+            tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1.0)
+        else:
+            tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+        return 0.25 * type_nll + 1.5 * slot_nll + 0.5 * tile_nll
 
     def _reset_env(self) -> None:
         opp_pool = META_OPPONENT_DECKS if self.config.use_meta_pool else ()
@@ -1960,6 +2084,7 @@ class RecurrentPPOLearner:
             bc_kls: list[float] = []
             fbc_kls: list[float] = []
             mir_kls: list[float] = []
+            bc_aux_losses: list[float] = []
             entropies: list[float] = []
             kls: list[float] = []
             kl_slots: list[float] = []
@@ -1976,6 +2101,12 @@ class RecurrentPPOLearner:
             freeze_slot = False
             freeze_tile = False
 
+            aux_interval = max(1, int(self.config.bc_aux_interval))
+            run_bc_aux_upd = (
+                self._has_bc_aux
+                and float(self.config.bc_aux_coef) > 0.0
+                and ((self.update_step - 1) % aux_interval == 0)
+            )
             mb_stride = max(1, int(self.config.mirror_kl_mb_stride))
             for epoch_idx in range(self.config.update_epochs):
                 if freeze_type and freeze_slot and freeze_tile:
@@ -2198,7 +2329,10 @@ class RecurrentPPOLearner:
                         tile_mode = str(self.config.mirror_kl_tile_mode).strip().lower()
                         if tile_mode == "logit_mse":
                             tile_sym_per_slot = _masked_centered_logit_mse(
-                                mir_tl_logits_unflip, dist.tile_logits, dist.tile_mask
+                                mir_tl_logits_unflip,
+                                dist.tile_logits,
+                                dist.tile_mask,
+                                peak_weight=float(self.config.mirror_kl_tile_peak_weight),
                             )
                         elif tile_mode == "js":
                             tile_sym_per_slot = _categorical_js_div(
@@ -2263,6 +2397,18 @@ class RecurrentPPOLearner:
                         + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
                     )
 
+                    aux_fn = None
+                    if run_bc_aux_upd and epoch_idx == 0 and mb_idx == 0:
+
+                        def _aux_loss_fn(
+                            _losses: list[float] = bc_aux_losses,
+                        ) -> torch.Tensor:
+                            raw_aux = self._compute_bc_aux_loss()
+                            _losses.append(float(raw_aux.detach().item()))
+                            return float(self.config.bc_aux_coef) * raw_aux
+
+                        aux_fn = _aux_loss_fn
+
                     _distributed_amp_step(
                         self.model,
                         self.optimizer,
@@ -2271,6 +2417,7 @@ class RecurrentPPOLearner:
                         max_grad_norm=self.config.max_grad_norm,
                         use_amp=self.use_amp,
                         world_size=self.world_size,
+                        aux_loss_fn=aux_fn,
                     )
 
                     with torch.no_grad():
@@ -2414,6 +2561,7 @@ class RecurrentPPOLearner:
                         float(sum(clip_tiles)),
                         float(len(clip_tiles)),
                         float(np.mean(p_plays)),
+                        float(np.mean(bc_aux_losses)) if bc_aux_losses else 0.0,
                     ],
                     dtype=torch.float64,
                     device=self.device,
@@ -2450,6 +2598,7 @@ class RecurrentPPOLearner:
                     else 0.0
                 )
                 p_play_mean = float(diag_t[20].item()) * inv_w
+                bc_aux_mean = float(diag_t[21].item()) * inv_w
             else:
                 pg_mean = float(np.mean(pg_losses))
                 vf_mean = float(np.mean(vf_losses))
@@ -2469,6 +2618,7 @@ class RecurrentPPOLearner:
                 clip_mean = float(np.mean(clip_fracs))
                 clip_tile_mean = float(np.mean(clip_tiles)) if clip_tiles else 0.0
                 p_play_mean = float(np.mean(p_plays))
+                bc_aux_mean = float(np.mean(bc_aux_losses)) if bc_aux_losses else 0.0
 
             self.env_steps += decisions_collected
             elapsed = time.time() - t_start
@@ -2611,6 +2761,7 @@ class RecurrentPPOLearner:
                 "bc_kl_coef": round(bc_kl_coef, 5),
                 "frozen_bc_kl": round(fbc_kl_mean, 5),
                 "mir_kl": round(mir_kl_mean, 5),
+                "bc_aux_loss": round(bc_aux_mean, 5),
                 "explained_variance": round(ev_mean, 4),
                 "entropy": round(ent_mean, 4),
                 "h_type": round(h_type_mean, 4),
