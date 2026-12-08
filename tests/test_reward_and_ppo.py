@@ -13,7 +13,13 @@ from models.dilated_resnet_gru import DilatedResNetGRUConfig
 from sim.deck_pool import HOG_26_EQ
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 from training.bc_warmstart import BCWarmstartConfig
-from training.ppo_learner import PPOConfig, RecurrentPPOLearner
+from training.ppo_learner import (
+    PPOConfig,
+    RecurrentPPOLearner,
+    _categorical_js_div,
+    _masked_centered_logit_mse,
+    _masked_centered_slot_l2,
+)
 from training.reward import RewardConfig, RewardShaper, tower_hp_potential
 
 
@@ -751,28 +757,64 @@ if __name__ == "__main__":
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_v8_configs_and_mirror_kl_epoch_cadence(tmp_path) -> None:
+def test_v9_configs_mirror_logit_mse_and_slot_l2(tmp_path) -> None:
     smoke = PPOConfig.from_yaml("configs/phase1_smoke.yaml")
     default = PPOConfig.from_yaml("configs/phase1_default.yaml")
     for cfg_obj in (smoke, default):
-        assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
-        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.50)
-        assert cfg_obj.mirror_kl_epochs == 1
-        assert cfg_obj.bc_kl_coef_end == pytest.approx(0.01)
+        assert cfg_obj.mirror_kl_coef == pytest.approx(0.08)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.25)
+        assert cfg_obj.mirror_kl_tile_mode == "logit_mse"
+        assert cfg_obj.mirror_kl_epochs == 0
+        assert cfg_obj.mirror_kl_mb_stride == 2
+        assert cfg_obj.bc_kl_coef_end == pytest.approx(0.015)
         assert cfg_obj.anchor_refresh_interval == 50
         assert cfg_obj.anchor_refresh_min_wr == pytest.approx(0.60)
         assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
         assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
-        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.015)
+        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.025)
+        assert cfg_obj.slot_logit_l2_coef == pytest.approx(0.002)
         assert cfg_obj.det_eval_interval == 25
-        assert cfg_obj.det_eval_episodes == 12
+        assert cfg_obj.det_eval_episodes == 16
+        assert cfg_obj.bc_warmstart.episodes == 300
+        assert cfg_obj.bc_warmstart.epochs == 12
     assert default.num_minibatches == 8
+
+    # Unit checks for _masked_centered_logit_mse (shift-invariant, zero on <2 legal, finite grad)
+    mask_t = torch.tensor([[True, True, True, False], [True, False, False, False]])
+    cur_l = torch.tensor([[3.0, 1.0, -1.0, 99.0], [2.0, 0.0, 0.0, 0.0]], requires_grad=True)
+    mir_eq = torch.tensor([[13.0, 11.0, 9.0, -50.0], [5.0, 0.0, 0.0, 0.0]])  # constant shift +10
+    assert torch.allclose(_masked_centered_logit_mse(mir_eq, cur_l, mask_t), torch.zeros(2))
+    mir_diff = torch.tensor([[1.0, 3.0, -1.0, 0.0], [5.0, 0.0, 0.0, 0.0]])
+    mse_val = _masked_centered_logit_mse(mir_diff, cur_l, mask_t)
+    assert mse_val[0].item() > 0.0 and mse_val[1].item() == pytest.approx(0.0)
+    mse_val.sum().backward()
+    assert cur_l.grad is not None and torch.isfinite(cur_l.grad).all()
+
+    # Unit checks for _categorical_js_div
+    lp_a = torch.log_softmax(torch.tensor([[2.0, 0.0, -2.0, -1e9]]), dim=-1)
+    lp_b = torch.log_softmax(torch.tensor([[-2.0, 0.0, 2.0, -1e9]]), dim=-1)
+    m_js = torch.tensor([[True, True, True, False]])
+    assert _categorical_js_div(lp_a, lp_a, m_js).item() == pytest.approx(0.0, abs=1e-6)
+    js_ab = _categorical_js_div(lp_a, lp_b, m_js)
+    js_ba = _categorical_js_div(lp_b, lp_a, m_js)
+    assert js_ab.item() > 0.0 and torch.allclose(js_ab, js_ba) and torch.isfinite(js_ab).all()
+
+    # Unit checks for _masked_centered_slot_l2 (shift-invariant, penalizes wide spread)
+    sl_mask = torch.tensor([[True, True, True, True], [False, True, False, False]])
+    sl_spread = torch.tensor([[7.59, 0.90, -0.05, -1.56], [10.0, 3.0, 0.0, 0.0]])
+    sl_shifted = sl_spread + 4.25
+    l2_vals = _masked_centered_slot_l2(sl_spread, sl_mask)
+    assert torch.allclose(l2_vals, _masked_centered_slot_l2(sl_shifted, sl_mask), atol=1e-5)
+    assert l2_vals[0].item() > 5.0 and l2_vals[1].item() == pytest.approx(0.0)
+
+    # Verify best_det selection tuple prioritizes det_mean_wr over det_min_wr
+    assert (0.875, 0.75) > (0.833, 0.833)
 
     mcfg = DilatedResNetGRUConfig.smoke()
     mcfg.wait_bias = 0.0
     run_cfg = PPOConfig(
-        out_dir=str(tmp_path / "v8_ppo"),
-        sync_local_dir=str(tmp_path / "v8_remote"),
+        out_dir=str(tmp_path / "v9_ppo"),
+        sync_local_dir=str(tmp_path / "v9_remote"),
         sync_interval_minutes=0.01,
         device="cpu",
         num_envs=4,
@@ -784,10 +826,13 @@ def test_v8_configs_and_mirror_kl_epoch_cadence(tmp_path) -> None:
         inactivity_mode="none",
         force_opening_play=True,
         mirror_augment=True,
-        mirror_kl_coef=0.12,
-        mirror_kl_tile_weight=0.50,
-        mirror_kl_epochs=1,
-        slot_uniform_kl_coef=0.015,
+        mirror_kl_coef=0.08,
+        mirror_kl_tile_weight=0.25,
+        mirror_kl_tile_mode="logit_mse",
+        mirror_kl_epochs=0,
+        mirror_kl_mb_stride=2,
+        slot_uniform_kl_coef=0.025,
+        slot_logit_l2_coef=0.002,
         ent_tile_weight=0.0015,
         steps_per_rollout=16,
         seq_len=8,

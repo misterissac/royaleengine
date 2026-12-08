@@ -112,8 +112,10 @@ class PPOConfig:
     mirror_prob: float = 0.0
     mirror_augment: bool = True
     mirror_kl_coef: float = 0.0
-    mirror_kl_tile_weight: float = 0.50
-    mirror_kl_epochs: int = 1
+    mirror_kl_tile_weight: float = 0.25
+    mirror_kl_tile_mode: str = "logit_mse"
+    mirror_kl_epochs: int = 0
+    mirror_kl_mb_stride: int = 1
     use_meta_pool: bool = True
 
     # Model & initialization
@@ -147,6 +149,7 @@ class PPOConfig:
     ent_slot_weight: float = 0.15
     ent_tile_weight: float = 0.005
     slot_uniform_kl_coef: float = 0.0
+    slot_logit_l2_coef: float = 0.0
     pg_type_weight: float = 1.0
     pg_slot_weight: float = 1.2
     pg_tile_weight: float = 0.60
@@ -380,6 +383,53 @@ def _categorical_forward_kl(
     p_anc = torch.where(mask, anc_lp.exp(), torch.zeros_like(anc_lp))
     diff = torch.where(mask, anc_lp - cur_lp, torch.zeros_like(anc_lp))
     return (p_anc * diff).sum(dim=-1)
+
+
+def _categorical_js_div(
+    anc_lp: torch.Tensor,
+    cur_lp: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute per-row masked Jensen-Shannon divergence `0.5 * (KL(anc||m) + KL(cur||m))`."""
+    p_anc = torch.where(mask, anc_lp.exp(), torch.zeros_like(anc_lp))
+    p_cur = torch.where(mask, cur_lp.exp(), torch.zeros_like(cur_lp))
+    log_mid = torch.log((0.5 * (p_anc + p_cur)).clamp_min(1e-12))
+    kl_a = (p_anc * torch.where(mask, anc_lp - log_mid, torch.zeros_like(anc_lp))).sum(dim=-1)
+    kl_c = (p_cur * torch.where(mask, cur_lp - log_mid, torch.zeros_like(cur_lp))).sum(dim=-1)
+    return (0.5 * (kl_a + kl_c)).clamp_min(0.0)
+
+
+def _masked_centered_logit_mse(
+    mir_logits: torch.Tensor,
+    cur_logits: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute shift-invariant centered MSE `0.5 * mean((c_cur - c_mir)^2)` over legal entries."""
+    cur_f = cur_logits.float()
+    mir_f = mir_logits.float()
+    m_f = mask.to(dtype=torch.float32)
+    n_legal = m_f.sum(dim=-1, keepdim=True)
+    denom = n_legal.clamp_min(1.0)
+    cur_mean = (cur_f * m_f).sum(dim=-1, keepdim=True) / denom
+    mir_mean = (mir_f * m_f).sum(dim=-1, keepdim=True) / denom
+    diff = torch.where(mask, (cur_f - cur_mean) - (mir_f - mir_mean), torch.zeros_like(cur_f))
+    mse = 0.5 * (diff * diff).sum(dim=-1) / denom.squeeze(-1)
+    return torch.where(n_legal.squeeze(-1) >= 2.0, mse, torch.zeros_like(mse))
+
+
+def _masked_centered_slot_l2(
+    slot_logits: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute centered L2 variance over legal hand slots when `>= 2` slots are legal."""
+    sl_f = slot_logits.float()
+    m_f = mask.to(dtype=torch.float32)
+    n_legal = m_f.sum(dim=-1, keepdim=True)
+    denom = n_legal.clamp_min(1.0)
+    sl_mean = (sl_f * m_f).sum(dim=-1, keepdim=True) / denom
+    centered = torch.where(mask, sl_f - sl_mean, torch.zeros_like(sl_f))
+    l2 = (centered * centered).sum(dim=-1) / denom.squeeze(-1)
+    return torch.where(n_legal.squeeze(-1) >= 2.0, l2, torch.zeros_like(l2))
 
 
 def _dist_to_fp32(dist: ActionDist) -> ActionDist:
@@ -1795,10 +1845,11 @@ class RecurrentPPOLearner:
             freeze_slot = False
             freeze_tile = False
 
+            mb_stride = max(1, int(self.config.mirror_kl_mb_stride))
             for epoch_idx in range(self.config.update_epochs):
                 if freeze_type and freeze_slot and freeze_tile:
                     break
-                apply_mir_kl = float(self.config.mirror_kl_coef) > 0.0 and (
+                epoch_mir_kl_enabled = float(self.config.mirror_kl_coef) > 0.0 and (
                     int(self.config.mirror_kl_epochs) <= 0
                     or epoch_idx < int(self.config.mirror_kl_epochs)
                 )
@@ -1806,9 +1857,12 @@ class RecurrentPPOLearner:
                 epoch_kl_type: list[float] = []
                 epoch_kl_slot: list[float] = []
                 epoch_kl_tile: list[float] = []
-                for idx in np.array_split(perm, n_mb):
+                for mb_idx, idx in enumerate(np.array_split(perm, n_mb)):
                     if len(idx) == 0:
                         continue
+                    apply_mir_kl = epoch_mir_kl_enabled and (
+                        mb_stride <= 1 or ((epoch_idx * n_mb + mb_idx) % mb_stride == 0)
+                    )
                     idx_t = torch.from_numpy(idx).to(self.device)
 
                     mb_batch = {
@@ -1981,6 +2035,11 @@ class RecurrentPPOLearner:
                                 .flip(-1)
                                 .reshape(-1, HAND_SLOTS, NUM_TILES)
                             )
+                            mir_tl_logits_unflip = (
+                                mir_dist.tile_logits.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                                .flip(-1)
+                                .reshape(-1, HAND_SLOTS, NUM_TILES)
+                            )
                         kl_mir_t = (
                             _categorical_forward_kl(mir_t, lp_type_cur, dist.type_mask)
                             * policy_mask
@@ -1999,10 +2058,22 @@ class RecurrentPPOLearner:
                             lp_slot_cur.detach().exp(),
                             torch.zeros_like(lp_slot_cur),
                         )
-                        kl_mir_tl_row = (
-                            p_cur_slot
-                            * _categorical_forward_kl(mir_tl_unflip, lp_tile_cur, dist.tile_mask)
-                        ).sum(dim=-1)
+                        tile_mode = str(self.config.mirror_kl_tile_mode).strip().lower()
+                        if tile_mode == "logit_mse":
+                            tile_sym_per_slot = _masked_centered_logit_mse(
+                                mir_tl_logits_unflip, dist.tile_logits, dist.tile_mask
+                            )
+                        elif tile_mode == "js":
+                            tile_sym_per_slot = _categorical_js_div(
+                                mir_tl_unflip, lp_tile_cur, dist.tile_mask
+                            )
+                        elif tile_mode == "kl":
+                            tile_sym_per_slot = _categorical_forward_kl(
+                                mir_tl_unflip, lp_tile_cur, dist.tile_mask
+                            )
+                        else:
+                            raise ValueError(f"Unknown mirror_kl_tile_mode: {tile_mode!r}")
+                        kl_mir_tl_row = (p_cur_slot * tile_sym_per_slot).sum(dim=-1)
                         pl_m_active = (play_legal_mask.sum() >= 1.0).to(kl_mir_t.dtype)
                         kl_mir_tl = (
                             pl_m_active
@@ -2032,6 +2103,17 @@ class RecurrentPPOLearner:
                     else:
                         slot_unif_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
+                    if float(self.config.slot_logit_l2_coef) > 0.0:
+                        sl_l2_row = _masked_centered_slot_l2(dist.slot_logits, dist.slot_mask)
+                        sm_l2_active = (slot_multi_mask.sum() >= 1.0).to(sl_l2_row.dtype)
+                        slot_logit_l2_t = (
+                            sm_l2_active
+                            * (sl_l2_row * slot_multi_mask).sum()
+                            / slot_multi_denom
+                        )
+                    else:
+                        slot_logit_l2_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
                     loss = (
                         pg_loss
                         + self.config.vf_coef * vf_loss
@@ -2040,6 +2122,7 @@ class RecurrentPPOLearner:
                         + bc_kl_coef * bc_kl_t
                         + float(self.config.mirror_kl_coef) * mir_kl_t
                         + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
+                        + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
                     )
 
                     _distributed_amp_step(
@@ -2313,7 +2396,7 @@ class RecurrentPPOLearner:
                         use_amp=self.use_amp,
                         threads=max(1, min(4, int(self.config.threads))),
                     )
-                    cur_key = (float(det_res["det_min_wr"]), float(det_res["det_mean_wr"]))
+                    cur_key = (float(det_res["det_mean_wr"]), float(det_res["det_min_wr"]))
                     improved = cur_key > self._best_det_key
                     if improved:
                         self._best_det_key = cur_key
@@ -2349,8 +2432,9 @@ class RecurrentPPOLearner:
                         f"[DET_EVAL] upd={self.update_step} "
                         f"detS={self._last_det_wr_scripted:.2f} "
                         f"detT={self._last_det_wr_search_d0:.2f} "
-                        f"detMin={self._last_det_min_wr:.2f} "
-                        f"bestMin={self._best_det_key[0]:.2f}",
+                        f"detMean={self._last_det_mean_wr:.2f} "
+                        f"bestMean={self._best_det_key[0]:.2f} "
+                        f"detMin={self._last_det_min_wr:.2f}",
                         flush=True,
                     )
 

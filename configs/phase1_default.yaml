@@ -1,4 +1,4 @@
-# Production Phase 1 Backbone A (~2.42M params, v8) configuration for Kaggle 2x T4 GPU
+# Production Phase 1 Backbone A (~2.42M params, v9) configuration for Kaggle 2x T4 GPU
 out_dir: "runs/phase1_default"
 device: "auto"
 seed: 42
@@ -20,13 +20,15 @@ snapshot_interval_updates: 25
 max_snapshots: 8
 mirror_prob: 0.0
 mirror_augment: true
-mirror_kl_coef: 0.12
-mirror_kl_tile_weight: 0.50
-mirror_kl_epochs: 1
+mirror_kl_coef: 0.08
+mirror_kl_tile_weight: 0.25
+mirror_kl_tile_mode: "logit_mse"
+mirror_kl_epochs: 0
+mirror_kl_mb_stride: 2
 use_meta_pool: true
 init_checkpoint: ""
 bc_kl_coef_start: 0.05
-bc_kl_coef_end: 0.01
+bc_kl_coef_end: 0.015
 bc_kl_anneal_updates: 400
 anchor_refresh_interval: 50
 anchor_refresh_min_wr: 0.60
@@ -69,8 +71,8 @@ model:
 
 bc_warmstart:
   enabled: true
-  episodes: 240
-  epochs: 8
+  episodes: 300
+  epochs: 12
   lr: 1.0e-3
   type_play_pos_weight: 1.5
   slot_label_smoothing: 0.05
@@ -111,7 +113,8 @@ ppo:
   entropy_coef_end: 0.0015
   ent_slot_weight: 0.50
   ent_tile_weight: 0.0015
-  slot_uniform_kl_coef: 0.015
+  slot_uniform_kl_coef: 0.025
+  slot_logit_l2_coef: 0.002
   pg_type_weight: 1.0
   pg_slot_weight: 1.2
   pg_tile_weight: 0.60
@@ -135,4 +138,4 @@ checkpoint_sync:
   milestone_interval: 1000
   save_every_updates: 20
   det_eval_interval: 25
-  det_eval_episodes: 12
+  det_eval_episodes: 16
