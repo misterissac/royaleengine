@@ -757,26 +757,35 @@ if __name__ == "__main__":
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_v9_configs_mirror_logit_mse_and_slot_l2(tmp_path) -> None:
+def test_v10_configs_dual_anchor_symmetry_and_slot_l2(tmp_path) -> None:
     smoke = PPOConfig.from_yaml("configs/phase1_smoke.yaml")
     default = PPOConfig.from_yaml("configs/phase1_default.yaml")
     for cfg_obj in (smoke, default):
-        assert cfg_obj.mirror_kl_coef == pytest.approx(0.08)
-        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.25)
+        assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.50)
         assert cfg_obj.mirror_kl_tile_mode == "logit_mse"
         assert cfg_obj.mirror_kl_epochs == 0
-        assert cfg_obj.mirror_kl_mb_stride == 2
-        assert cfg_obj.bc_kl_coef_end == pytest.approx(0.015)
-        assert cfg_obj.anchor_refresh_interval == 50
+        assert cfg_obj.mirror_kl_mb_stride == 1
+        assert cfg_obj.bc_kl_coef_start == pytest.approx(0.035)
+        assert cfg_obj.bc_kl_coef_end == pytest.approx(0.010)
+        assert cfg_obj.frozen_bc_kl_coef == pytest.approx(0.015)
+        assert cfg_obj.anchor_refresh_interval == 100
+        assert cfg_obj.anchor_refresh_ema == pytest.approx(0.85)
         assert cfg_obj.anchor_refresh_min_wr == pytest.approx(0.60)
+        assert cfg_obj.reward.beta_hp == pytest.approx(0.40)
         assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
         assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
-        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.025)
-        assert cfg_obj.slot_logit_l2_coef == pytest.approx(0.002)
+        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.030)
+        assert cfg_obj.slot_logit_l2_coef == pytest.approx(0.006)
+        assert cfg_obj.pg_slot_weight == pytest.approx(1.0)
         assert cfg_obj.det_eval_interval == 25
         assert cfg_obj.det_eval_episodes == 16
         assert cfg_obj.bc_warmstart.episodes == 300
         assert cfg_obj.bc_warmstart.epochs == 12
+    assert smoke.bc_kl_anneal_updates == 250
+    assert smoke.total_updates == 300
+    assert default.bc_kl_anneal_updates == 400
+    assert default.total_updates == 1000
     assert default.num_minibatches == 8
 
     # Unit checks for _masked_centered_logit_mse (shift-invariant, zero on <2 legal, finite grad)
@@ -813,8 +822,8 @@ def test_v9_configs_mirror_logit_mse_and_slot_l2(tmp_path) -> None:
     mcfg = DilatedResNetGRUConfig.smoke()
     mcfg.wait_bias = 0.0
     run_cfg = PPOConfig(
-        out_dir=str(tmp_path / "v9_ppo"),
-        sync_local_dir=str(tmp_path / "v9_remote"),
+        out_dir=str(tmp_path / "v10_ppo"),
+        sync_local_dir=str(tmp_path / "v10_remote"),
         sync_interval_minutes=0.01,
         device="cpu",
         num_envs=4,
@@ -825,14 +834,33 @@ def test_v9_configs_mirror_logit_mse_and_slot_l2(tmp_path) -> None:
         max_ticks=None,
         inactivity_mode="none",
         force_opening_play=True,
+        opponent="mixed",
+        opponent_mix={"random": 0.5, "scripted": 0.5},
         mirror_augment=True,
-        mirror_kl_coef=0.08,
-        mirror_kl_tile_weight=0.25,
+        mirror_kl_coef=0.12,
+        mirror_kl_tile_weight=0.50,
         mirror_kl_tile_mode="logit_mse",
         mirror_kl_epochs=0,
-        mirror_kl_mb_stride=2,
-        slot_uniform_kl_coef=0.025,
-        slot_logit_l2_coef=0.002,
+        mirror_kl_mb_stride=1,
+        bc_warmstart=BCWarmstartConfig(
+            enabled=True,
+            episodes=2,
+            epochs=1,
+            batch_episodes=2,
+            seq_len=16,
+            lr=5e-4,
+            mirror_augment=True,
+            opponent_mix={"random": 0.5, "scripted": 0.5},
+        ),
+        bc_kl_coef_start=0.035,
+        bc_kl_coef_end=0.010,
+        bc_kl_anneal_updates=2,
+        frozen_bc_kl_coef=0.015,
+        anchor_refresh_interval=1,
+        anchor_refresh_ema=0.85,
+        anchor_refresh_min_wr=0.0,
+        slot_uniform_kl_coef=0.030,
+        slot_logit_l2_coef=0.006,
         ent_tile_weight=0.0015,
         steps_per_rollout=16,
         seq_len=8,
@@ -844,6 +872,27 @@ def test_v9_configs_mirror_logit_mse_and_slot_l2(tmp_path) -> None:
     )
     with RecurrentPPOLearner(run_cfg) as learner:
         hist = learner.train()
+        assert learner.anchor_model is not None and learner.frozen_bc_model is not None
+        bc_ckpt = torch.load(tmp_path / "v10_ppo" / "bc_init.pt", map_location="cpu")
+        bc_state = bc_ckpt["model_state"]
+        for name, p in learner.frozen_bc_model.named_parameters():
+            assert torch.allclose(p.cpu(), bc_state[name].cpu(), atol=1e-6), (
+                f"frozen_bc drifted on {name}"
+            )
+        # Trigger explicit anchor refresh: anchor blends 0.85/0.15, frozen_bc_model stays exact
+        prev_anc = {n: p.detach().clone() for n, p in learner.anchor_model.named_parameters()}
+        learner._maybe_refresh_anchor(1.0)
+        any_anc_changed = False
+        for name, p_anc in learner.anchor_model.named_parameters():
+            p_cur = dict(learner.model.named_parameters())[name]
+            expected = 0.85 * prev_anc[name] + 0.15 * p_cur.detach()
+            assert torch.allclose(p_anc, expected, atol=1e-6)
+            if not torch.allclose(p_anc, prev_anc[name], atol=1e-7):
+                any_anc_changed = True
+        assert any_anc_changed
+        for name, p in learner.frozen_bc_model.named_parameters():
+            assert torch.allclose(p.cpu(), bc_state[name].cpu(), atol=1e-6)
     assert len(hist) == 1
     assert hist[0]["mir_kl"] > 0.0 and np.isfinite(hist[0]["mir_kl"])
+    assert hist[0]["frozen_bc_kl"] >= 0.0 and np.isfinite(hist[0]["frozen_bc_kl"])
 

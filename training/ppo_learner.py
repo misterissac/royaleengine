@@ -125,7 +125,9 @@ class PPOConfig:
     bc_kl_coef_start: float = 0.05
     bc_kl_coef_end: float = 0.015
     bc_kl_anneal_updates: int = 400
+    frozen_bc_kl_coef: float = 0.0
     anchor_refresh_interval: int = 0
+    anchor_refresh_ema: float = 0.5
     anchor_refresh_min_wr: float = 0.55
 
     # Reward
@@ -459,6 +461,7 @@ class _RolloutStorage:
         ]
         self._hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
         self._anc_hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
+        self._fbc_hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
         self._mir_hx_init: list[list[np.ndarray]] = [[] for _ in range(self.num_seats)]
         self._actions: list[list[int]] = [[] for _ in range(self.num_seats)]
         self._log_probs: list[list[float]] = [[] for _ in range(self.num_seats)]
@@ -491,6 +494,7 @@ class _RolloutStorage:
         lp_tile: float = 0.0,
         opp_tier: int = 0,
         anc_hx_before: np.ndarray | None = None,
+        fbc_hx_before: np.ndarray | None = None,
         mir_hx_before: np.ndarray | None = None,
     ) -> int:
         """Append one decision transition for `seat_idx` and return its transition index."""
@@ -501,6 +505,8 @@ class _RolloutStorage:
         self._hx_init[seat_idx].append(hx_before)
         if anc_hx_before is not None:
             self._anc_hx_init[seat_idx].append(anc_hx_before)
+        if fbc_hx_before is not None:
+            self._fbc_hx_init[seat_idx].append(fbc_hx_before)
         if mir_hx_before is not None:
             self._mir_hx_init[seat_idx].append(mir_hx_before)
         self._actions[seat_idx].append(int(action))
@@ -560,6 +566,7 @@ class _RolloutStorage:
         chunk_opp_tier: list[np.ndarray] = []
         chunk_hx0: list[np.ndarray] = []
         chunk_anc_hx0: list[np.ndarray] = []
+        chunk_fbc_hx0: list[np.ndarray] = []
         chunk_mir_hx0: list[np.ndarray] = []
 
         all_ret_valid: list[np.ndarray] = []
@@ -656,6 +663,12 @@ class _RolloutStorage:
                         np.float32
                     )
                 )
+            if len(self._fbc_hx_init[s]) == l_len:
+                chunk_fbc_hx0.append(
+                    np.stack([self._fbc_hx_init[s][idx] for idx in hx_indices], axis=0).astype(
+                        np.float32
+                    )
+                )
             if len(self._mir_hx_init[s]) == l_len:
                 chunk_mir_hx0.append(
                     np.stack([self._mir_hx_init[s][idx] for idx in hx_indices], axis=0).astype(
@@ -680,6 +693,8 @@ class _RolloutStorage:
         out["hx0"] = np.concatenate(chunk_hx0, axis=0)
         if len(chunk_anc_hx0) == len(chunk_hx0):
             out["anc_hx0"] = np.concatenate(chunk_anc_hx0, axis=0)
+        if len(chunk_fbc_hx0) == len(chunk_hx0):
+            out["fbc_hx0"] = np.concatenate(chunk_fbc_hx0, axis=0)
         if len(chunk_mir_hx0) == len(chunk_hx0):
             out["mir_hx0"] = np.concatenate(chunk_mir_hx0, axis=0)
 
@@ -790,6 +805,8 @@ class RecurrentPPOLearner:
         self.hx = self.model.init_hidden(self.num_seats, self.device)
         self.anchor_model: DilatedResNetGRU | None = None
         self.anchor_hx: torch.Tensor | None = None
+        self.frozen_bc_model: DilatedResNetGRU | None = None
+        self.frozen_bc_hx: torch.Tensor | None = None
         self.mir_hx: torch.Tensor | None = None
         self._anchor_source: Path | None = None
         self._snapshot_pool: dict[int, dict[str, Any]] = {}
@@ -1006,6 +1023,24 @@ class RecurrentPPOLearner:
             self.anchor_hx = anc.init_hidden(self.num_seats, self.device)
             if self.is_main_process:
                 print(f"[PPO] initialized frozen BC KL anchor from {self._anchor_source.name}")
+        if self._anchor_source is not None and float(self.config.frozen_bc_kl_coef) > 0.0:
+            fbc = DilatedResNetGRU(self.encoder.card_stats_matrix, self.config.model).to(
+                self.device
+            )
+            fbc_ckpt = torch.load(self._anchor_source, map_location=self.device)
+            fbc.load_state_dict(fbc_ckpt["model_state"])
+            if self.is_distributed:
+                _broadcast_model(fbc, src=0)
+            fbc.eval()
+            for p in fbc.parameters():
+                p.requires_grad_(False)
+            self.frozen_bc_model = fbc
+            self.frozen_bc_hx = fbc.init_hidden(self.num_seats, self.device)
+            if self.is_main_process:
+                print(
+                    f"[PPO] initialized permanent frozen BC KL floor from "
+                    f"{self._anchor_source.name} (coef={float(self.config.frozen_bc_kl_coef):.4f})"
+                )
         if self.config.mirror_kl_coef > 0.0:
             self.mir_hx = self.model.init_hidden(self.num_seats, self.device)
         self._initialized = True
@@ -1129,11 +1164,60 @@ class RecurrentPPOLearner:
             self._det_improved_since_anchor_refresh = False
         elif wr100_scripted < float(self.config.anchor_refresh_min_wr):
             return
+        ema = float(np.clip(self.config.anchor_refresh_ema, 0.0, 1.0))
         with torch.no_grad():
             for p_anc, p_cur in zip(
                 self.anchor_model.parameters(), self.model.parameters(), strict=True
             ):
-                p_anc.data.mul_(0.5).add_(0.5 * p_cur.data)
+                p_anc.data.mul_(ema).add_((1.0 - ema) * p_cur.data)
+        if self.is_main_process:
+            print(
+                f"[ANCHOR_REFRESH] upd={self.update_step} ema={ema:.2f} "
+                f"detMean={self._last_det_mean_wr:.2f}",
+                flush=True,
+            )
+
+    def _compute_anchor_kl(
+        self,
+        anc_model: DilatedResNetGRU,
+        mb_batch: dict[str, torch.Tensor],
+        mb_anc_hx0: torch.Tensor,
+        mb_dones_gru: torch.Tensor,
+        dist: ActionDist,
+        lp_type_cur: torch.Tensor,
+        lp_slot_cur: torch.Tensor,
+        lp_tile_cur: torch.Tensor,
+        policy_mask: torch.Tensor,
+        policy_denom: torch.Tensor,
+        slot_multi_mask: torch.Tensor,
+        slot_multi_denom: torch.Tensor,
+        play_legal_mask: torch.Tensor,
+        play_legal_denom: torch.Tensor,
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+                anc_raw, _, _, _ = anc_model.forward_sequence(
+                    mb_batch, mb_anc_hx0, mb_dones_gru, include_critic_full=False
+                )
+            anc_dist = _dist_to_fp32(anc_raw)
+            anc_t, anc_s, anc_tl = anc_model.action_head._log_probs(anc_dist)
+        kl_type = (
+            (_categorical_forward_kl(anc_t, lp_type_cur, dist.type_mask) * policy_mask).sum()
+            / policy_denom
+        )
+        sm_active = (slot_multi_mask.sum() >= 1.0).to(kl_type.dtype)
+        kl_slot = (
+            sm_active
+            * (_categorical_forward_kl(anc_s, lp_slot_cur, dist.slot_mask) * slot_multi_mask).sum()
+            / slot_multi_denom
+        )
+        p_anc_slot = torch.where(dist.slot_mask, anc_s.exp(), torch.zeros_like(anc_s))
+        kl_tile_row = (
+            p_anc_slot * _categorical_forward_kl(anc_tl, lp_tile_cur, dist.tile_mask)
+        ).sum(dim=-1)
+        pl_active = (play_legal_mask.sum() >= 1.0).to(kl_type.dtype)
+        kl_tile = pl_active * (kl_tile_row * play_legal_mask).sum() / play_legal_denom
+        return kl_type + 0.5 * kl_slot + 0.25 * kl_tile
 
     def _reset_env(self) -> None:
         opp_pool = META_OPPONENT_DECKS if self.config.use_meta_pool else ()
@@ -1152,6 +1236,8 @@ class RecurrentPPOLearner:
         self.hx = self.model.init_hidden(self.num_seats, self.device)
         if self.anchor_model is not None:
             self.anchor_hx = self.anchor_model.init_hidden(self.num_seats, self.device)
+        if self.frozen_bc_model is not None:
+            self.frozen_bc_hx = self.frozen_bc_model.init_hidden(self.num_seats, self.device)
         if self.config.mirror_kl_coef > 0.0:
             self.mir_hx = self.model.init_hidden(self.num_seats, self.device)
         if self._opp_hx is not None:
@@ -1359,6 +1445,11 @@ class RecurrentPPOLearner:
             track_anc = (
                 self.anchor_model is not None and self.anchor_hx is not None and bc_kl_coef > 0.0
             )
+            track_fbc = (
+                self.frozen_bc_model is not None
+                and self.frozen_bc_hx is not None
+                and float(self.config.frozen_bc_kl_coef) > 0.0
+            )
             track_mir = float(self.config.mirror_kl_coef) > 0.0 and self.mir_hx is not None
 
             # 1. Collect rollout (500 ms macro windows with 1-tick/50 ms intra-window fast chains)
@@ -1392,6 +1483,9 @@ class RecurrentPPOLearner:
                 anc_hx_before_np = (
                     self.anchor_hx.squeeze(0).detach().cpu().numpy() if track_anc else None
                 )
+                fbc_hx_before_np = (
+                    self.frozen_bc_hx.squeeze(0).detach().cpu().numpy() if track_fbc else None
+                )
                 mir_hx_before_np = (
                     self.mir_hx.squeeze(0).detach().cpu().numpy() if track_mir else None
                 )
@@ -1405,6 +1499,13 @@ class RecurrentPPOLearner:
                             assert self.anchor_model is not None and self.anchor_hx is not None
                             _, _, _, next_anc_hx = self.anchor_model.forward_step(
                                 t_batch, self.anchor_hx, include_critic_full=False
+                            )
+                        if track_fbc:
+                            assert (
+                                self.frozen_bc_model is not None and self.frozen_bc_hx is not None
+                            )
+                            _, _, _, next_fbc_hx = self.frozen_bc_model.forward_step(
+                                t_batch, self.frozen_bc_hx, include_critic_full=False
                             )
                         if track_mir:
                             assert self.mir_hx is not None
@@ -1442,6 +1543,7 @@ class RecurrentPPOLearner:
                         lp_tile=float(lptl_np[s]),
                         opp_tier=encode_opp_tier(self._env_opp_kind[env_i]),
                         anc_hx_before=anc_hx_before_np[s] if anc_hx_before_np is not None else None,
+                        fbc_hx_before=fbc_hx_before_np[s] if fbc_hx_before_np is not None else None,
                         mir_hx_before=mir_hx_before_np[s] if mir_hx_before_np is not None else None,
                     )
                     if is_v:
@@ -1555,6 +1657,8 @@ class RecurrentPPOLearner:
                 self.hx = next_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
                 if track_anc:
                     self.anchor_hx = next_anc_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
+                if track_fbc:
+                    self.frozen_bc_hx = next_fbc_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
                 if track_mir:
                     self.mir_hx = next_mir_hx.float() * hx_np_mask.view(1, self.num_seats, 1)
                 if self._opp_hx is not None:
@@ -1624,6 +1728,11 @@ class RecurrentPPOLearner:
                             if track_anc
                             else None
                         )
+                        fbc_sub_before = (
+                            self.frozen_bc_hx[:, active_s].squeeze(0).detach().cpu().numpy()
+                            if track_fbc
+                            else None
+                        )
                         mir_sub_before = (
                             self.mir_hx[:, active_s].squeeze(0).detach().cpu().numpy()
                             if track_mir
@@ -1644,6 +1753,16 @@ class RecurrentPPOLearner:
                                     _, _, _, next_anc_s = self.anchor_model.forward_step(
                                         t_sub,
                                         self.anchor_hx[:, active_s],
+                                        include_critic_full=False,
+                                    )
+                                if track_fbc:
+                                    assert (
+                                        self.frozen_bc_model is not None
+                                        and self.frozen_bc_hx is not None
+                                    )
+                                    _, _, _, next_fbc_s = self.frozen_bc_model.forward_step(
+                                        t_sub,
+                                        self.frozen_bc_hx[:, active_s],
                                         include_critic_full=False,
                                     )
                                 if track_mir:
@@ -1674,6 +1793,10 @@ class RecurrentPPOLearner:
                             assert self.anchor_hx is not None
                             self.anchor_hx = self.anchor_hx.clone()
                             self.anchor_hx[:, active_s] = next_anc_s.float()
+                        if track_fbc:
+                            assert self.frozen_bc_hx is not None
+                            self.frozen_bc_hx = self.frozen_bc_hx.clone()
+                            self.frozen_bc_hx[:, active_s] = next_fbc_s.float()
                         if track_mir:
                             assert self.mir_hx is not None
                             self.mir_hx = self.mir_hx.clone()
@@ -1699,6 +1822,9 @@ class RecurrentPPOLearner:
                                 opp_tier=encode_opp_tier(self._env_opp_kind[env_i]),
                                 anc_hx_before=anc_sub_before[j]
                                 if anc_sub_before is not None
+                                else None,
+                                fbc_hx_before=fbc_sub_before[j]
+                                if fbc_sub_before is not None
                                 else None,
                                 mir_hx_before=mir_sub_before[j]
                                 if mir_sub_before is not None
@@ -1738,6 +1864,8 @@ class RecurrentPPOLearner:
                             self.hx[:, s].zero_()
                             if track_anc and self.anchor_hx is not None:
                                 self.anchor_hx[:, s].zero_()
+                            if track_fbc and self.frozen_bc_hx is not None:
+                                self.frozen_bc_hx[:, s].zero_()
                             if track_mir and self.mir_hx is not None:
                                 self.mir_hx[:, s].zero_()
                             if self.config.mirror_augment:
@@ -1760,6 +1888,8 @@ class RecurrentPPOLearner:
                             self.hx[:, s].zero_()
                             if track_anc and self.anchor_hx is not None:
                                 self.anchor_hx[:, s].zero_()
+                            if track_fbc and self.frozen_bc_hx is not None:
+                                self.frozen_bc_hx[:, s].zero_()
                             if track_mir and self.mir_hx is not None:
                                 self.mir_hx[:, s].zero_()
                         elif forced:
@@ -1828,6 +1958,7 @@ class RecurrentPPOLearner:
             vf_losses: list[float] = []
             vo_losses: list[float] = []
             bc_kls: list[float] = []
+            fbc_kls: list[float] = []
             mir_kls: list[float] = []
             entropies: list[float] = []
             kls: list[float] = []
@@ -1973,46 +2104,52 @@ class RecurrentPPOLearner:
                             if "anc_hx0" in gpu_seq
                             else mb_hx0
                         )
-                        with torch.no_grad():
-                            with torch.autocast(
-                                device_type=self.device.type, enabled=self.use_amp
-                            ):
-                                anc_raw, _, _, _ = self.anchor_model.forward_sequence(
-                                    mb_batch, mb_anc_hx0, mb_dones_gru, include_critic_full=False
-                                )
-                            anc_dist = _dist_to_fp32(anc_raw)
-                            anc_t, anc_s, anc_tl = self.anchor_model.action_head._log_probs(
-                                anc_dist
-                            )
-                        kl_bc_type = (
-                            _categorical_forward_kl(anc_t, lp_type_cur, dist.type_mask)
-                            * policy_mask
-                        ).sum() / policy_denom
-                        sm_active = (slot_multi_mask.sum() >= 1.0).to(kl_bc_type.dtype)
-                        kl_bc_slot = (
-                            sm_active
-                            * (
-                                _categorical_forward_kl(anc_s, lp_slot_cur, dist.slot_mask)
-                                * slot_multi_mask
-                            ).sum()
-                            / slot_multi_denom
+                        bc_kl_t = self._compute_anchor_kl(
+                            self.anchor_model,
+                            mb_batch,
+                            mb_anc_hx0,
+                            mb_dones_gru,
+                            dist,
+                            lp_type_cur,
+                            lp_slot_cur,
+                            lp_tile_cur,
+                            policy_mask,
+                            policy_denom,
+                            slot_multi_mask,
+                            slot_multi_denom,
+                            play_legal_mask,
+                            play_legal_denom,
                         )
-                        p_anc_slot = torch.where(
-                            dist.slot_mask, anc_s.exp(), torch.zeros_like(anc_s)
-                        )
-                        kl_tile_row = (
-                            p_anc_slot
-                            * _categorical_forward_kl(anc_tl, lp_tile_cur, dist.tile_mask)
-                        ).sum(dim=-1)
-                        pl_active = (play_legal_mask.sum() >= 1.0).to(kl_bc_type.dtype)
-                        kl_bc_tile = (
-                            pl_active
-                            * (kl_tile_row * play_legal_mask).sum()
-                            / play_legal_denom
-                        )
-                        bc_kl_t = kl_bc_type + 0.5 * kl_bc_slot + 0.25 * kl_bc_tile
                     else:
                         bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+                    if (
+                        self.frozen_bc_model is not None
+                        and float(self.config.frozen_bc_kl_coef) > 0.0
+                    ):
+                        mb_fbc_hx0 = (
+                            gpu_seq["fbc_hx0"][idx_t].unsqueeze(0).contiguous()
+                            if "fbc_hx0" in gpu_seq
+                            else mb_hx0
+                        )
+                        frozen_bc_kl_t = self._compute_anchor_kl(
+                            self.frozen_bc_model,
+                            mb_batch,
+                            mb_fbc_hx0,
+                            mb_dones_gru,
+                            dist,
+                            lp_type_cur,
+                            lp_slot_cur,
+                            lp_tile_cur,
+                            policy_mask,
+                            policy_denom,
+                            slot_multi_mask,
+                            slot_multi_denom,
+                            play_legal_mask,
+                            play_legal_denom,
+                        )
+                    else:
+                        frozen_bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
                     if apply_mir_kl:
                         mb_mir_hx0 = (
@@ -2120,6 +2257,7 @@ class RecurrentPPOLearner:
                         + self.config.v_obs_coef * v_obs_loss
                         - ent_coef * ent_loss
                         + bc_kl_coef * bc_kl_t
+                        + float(self.config.frozen_bc_kl_coef) * frozen_bc_kl_t
                         + float(self.config.mirror_kl_coef) * mir_kl_t
                         + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
                         + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
@@ -2146,6 +2284,7 @@ class RecurrentPPOLearner:
                     vf_losses.append(float(vf_loss.item()))
                     vo_losses.append(float(v_obs_loss.item()))
                     bc_kls.append(float(bc_kl_t.item()))
+                    fbc_kls.append(float(frozen_bc_kl_t.item()))
                     if apply_mir_kl or float(self.config.mirror_kl_coef) <= 0.0:
                         mir_kls.append(float(mir_kl_t.item()))
                     entropies.append(float(ent_loss.item()))
@@ -2258,6 +2397,7 @@ class RecurrentPPOLearner:
                         float(np.mean(vf_losses)),
                         float(np.mean(vo_losses)),
                         float(np.mean(bc_kls)),
+                        float(np.mean(fbc_kls)),
                         float(np.mean(mir_kls)) if mir_kls else 0.0,
                         float(gae_stats["explained_variance"]),
                         float(np.mean(entropies)),
@@ -2284,36 +2424,38 @@ class RecurrentPPOLearner:
                 vf_mean = float(diag_t[1].item()) * inv_w
                 vo_mean = float(diag_t[2].item()) * inv_w
                 bc_kl_mean = float(diag_t[3].item()) * inv_w
-                mir_kl_mean = float(diag_t[4].item()) * inv_w
-                ev_mean = float(diag_t[5].item()) * inv_w
-                ent_mean = float(diag_t[6].item()) * inv_w
-                h_type_mean = float(diag_t[7].item()) * inv_w
-                h_slot_mean = float(diag_t[8].item()) * inv_w
-                h_slot_multi_mean = float(diag_t[9].item()) * inv_w
-                h_tile_mean = float(diag_t[10].item()) * inv_w
-                kl_mean = float(diag_t[11].item()) * inv_w
+                fbc_kl_mean = float(diag_t[4].item()) * inv_w
+                mir_kl_mean = float(diag_t[5].item()) * inv_w
+                ev_mean = float(diag_t[6].item()) * inv_w
+                ent_mean = float(diag_t[7].item()) * inv_w
+                h_type_mean = float(diag_t[8].item()) * inv_w
+                h_slot_mean = float(diag_t[9].item()) * inv_w
+                h_slot_multi_mean = float(diag_t[10].item()) * inv_w
+                h_tile_mean = float(diag_t[11].item()) * inv_w
+                kl_mean = float(diag_t[12].item()) * inv_w
                 kl_slot_mean = (
-                    float((diag_t[12] / diag_t[13]).item())
-                    if float(diag_t[13].item()) > 0.0
+                    float((diag_t[13] / diag_t[14]).item())
+                    if float(diag_t[14].item()) > 0.0
                     else 0.0
                 )
                 kl_tile_mean = (
-                    float((diag_t[14] / diag_t[15]).item())
-                    if float(diag_t[15].item()) > 0.0
+                    float((diag_t[15] / diag_t[16]).item())
+                    if float(diag_t[16].item()) > 0.0
                     else 0.0
                 )
-                clip_mean = float(diag_t[16].item()) * inv_w
+                clip_mean = float(diag_t[17].item()) * inv_w
                 clip_tile_mean = (
-                    float((diag_t[17] / diag_t[18]).item())
-                    if float(diag_t[18].item()) > 0.0
+                    float((diag_t[18] / diag_t[19]).item())
+                    if float(diag_t[19].item()) > 0.0
                     else 0.0
                 )
-                p_play_mean = float(diag_t[19].item()) * inv_w
+                p_play_mean = float(diag_t[20].item()) * inv_w
             else:
                 pg_mean = float(np.mean(pg_losses))
                 vf_mean = float(np.mean(vf_losses))
                 vo_mean = float(np.mean(vo_losses))
                 bc_kl_mean = float(np.mean(bc_kls))
+                fbc_kl_mean = float(np.mean(fbc_kls))
                 mir_kl_mean = float(np.mean(mir_kls)) if mir_kls else 0.0
                 ev_mean = float(gae_stats["explained_variance"])
                 ent_mean = float(np.mean(entropies))
@@ -2467,6 +2609,7 @@ class RecurrentPPOLearner:
                 "v_obs_loss": round(vo_mean, 5),
                 "bc_kl": round(bc_kl_mean, 5),
                 "bc_kl_coef": round(bc_kl_coef, 5),
+                "frozen_bc_kl": round(fbc_kl_mean, 5),
                 "mir_kl": round(mir_kl_mean, 5),
                 "explained_variance": round(ev_mean, 4),
                 "entropy": round(ent_mean, 4),
