@@ -771,16 +771,16 @@ if __name__ == "__main__":
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
+def test_v12_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     smoke = PPOConfig.from_yaml("configs/phase1_smoke.yaml")
     default = PPOConfig.from_yaml("configs/phase1_default.yaml")
     for cfg_obj in (smoke, default):
         assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
-        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.50)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.30)
         assert cfg_obj.mirror_kl_tile_mode == "logit_mse"
         assert cfg_obj.mirror_kl_epochs == 0
         assert cfg_obj.mirror_kl_mb_stride == 1
-        assert cfg_obj.mirror_kl_tile_peak_weight == pytest.approx(0.5)
+        assert cfg_obj.mirror_kl_tile_peak_weight == pytest.approx(0.10)
         assert cfg_obj.bc_kl_coef_start == pytest.approx(0.035)
         assert cfg_obj.bc_kl_coef_end == pytest.approx(0.010)
         assert cfg_obj.frozen_bc_kl_coef == pytest.approx(0.015)
@@ -788,26 +788,35 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         assert cfg_obj.anchor_refresh_interval == 100
         assert cfg_obj.anchor_refresh_ema == pytest.approx(0.85)
         assert cfg_obj.anchor_refresh_min_wr == pytest.approx(0.60)
-        assert cfg_obj.bc_aux_coef == pytest.approx(0.05)
-        assert cfg_obj.bc_aux_interval == 1
+        assert cfg_obj.bc_aux_coef == pytest.approx(0.030)
+        assert cfg_obj.bc_aux_coef_end == pytest.approx(0.008)
+        assert cfg_obj.bc_aux_interval == 2
         assert cfg_obj.bc_aux_max_chunks == 128
         assert cfg_obj.bc_aux_batch_chunks == 8
-        assert cfg_obj.bc_aux_sb_weight == pytest.approx(2.0)
+        assert cfg_obj.bc_aux_sb_weight == pytest.approx(1.5)
+        assert cfg_obj.bc_aux_sb_cap == pytest.approx(0.50)
+        assert cfg_obj.bc_aux_type_weight == pytest.approx(0.0)
+        assert cfg_obj.bc_aux_tile_weight == pytest.approx(0.2)
+        assert cfg_obj.bc_aux_burn_in == 8
         assert cfg_obj.reward.beta_hp == pytest.approx(0.35)
         assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
         assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
-        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.010)
-        assert cfg_obj.slot_logit_l2_coef == pytest.approx(0.002)
+        assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.015)
+        assert cfg_obj.slot_logit_l2_coef == pytest.approx(0.003)
         assert cfg_obj.pg_slot_weight == pytest.approx(1.0)
         assert cfg_obj.det_eval_interval == 25
         assert cfg_obj.det_eval_episodes == 24
+        assert cfg_obj.best_det_min_update == 100
         assert cfg_obj.bc_warmstart.episodes == 300
         assert cfg_obj.bc_warmstart.epochs == 12
-        assert cfg_obj.bc_warmstart.bc_mirror_logit_mse_coef == pytest.approx(0.05)
-        assert cfg_obj.bc_warmstart.bc_mirror_tile_peak_weight == pytest.approx(0.5)
+        assert cfg_obj.bc_warmstart.bc_mirror_logit_mse_coef == pytest.approx(0.015)
+        assert cfg_obj.bc_warmstart.bc_mirror_tile_peak_weight == pytest.approx(0.10)
+        assert cfg_obj.bc_warmstart.bc_mirror_tile_weight == pytest.approx(0.25)
     assert smoke.bc_kl_anneal_updates == 250
+    assert smoke.bc_aux_anneal_updates == 250
     assert smoke.total_updates == 300
     assert default.bc_kl_anneal_updates == 400
+    assert default.bc_aux_anneal_updates == 400
     assert default.total_updates == 1000
     assert default.num_minibatches == 8
 
@@ -826,12 +835,12 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     mir_eq = torch.tensor(
         [[13.0, 11.0, 9.0, -50.0], [5.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
     )  # constant shift +10 on legal entries
-    eq_mse = _masked_centered_logit_mse(mir_eq, cur_l, mask_t, peak_weight=0.5)
+    eq_mse = _masked_centered_logit_mse(mir_eq, cur_l, mask_t, peak_weight=0.10)
     assert torch.allclose(eq_mse, torch.zeros(3))
     mir_diff = torch.tensor(
         [[1.0, 3.0, -1.0, 0.0], [5.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0]]
     )
-    mse_val = _masked_centered_logit_mse(mir_diff, cur_l, mask_t, peak_weight=0.5)
+    mse_val = _masked_centered_logit_mse(mir_diff, cur_l, mask_t, peak_weight=0.10)
     assert mse_val[0].item() > 0.0
     assert mse_val[1].item() == pytest.approx(0.0)
     assert mse_val[2].item() == pytest.approx(0.0)
@@ -856,12 +865,12 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
             [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
         ]
     )
-    peak_hybrid = _masked_centered_logit_mse(mir_peak_disagree, cur_peak, m_peak, peak_weight=0.5)
+    peak_hybrid = _masked_centered_logit_mse(mir_peak_disagree, cur_peak, m_peak, peak_weight=0.10)
     peak_unif = _masked_centered_logit_mse(mir_peak_disagree, cur_peak, m_peak, peak_weight=0.0)
     assert peak_hybrid[0].item() > peak_hybrid[1].item()
     assert peak_hybrid[0].item() > peak_unif[0].item()
 
-    # Unit checks for extract_bc_aux_chunks (spell/building priority, compact dtypes, tail padding)
+    # Unit checks for extract_bc_aux_chunks (SB cap, burn-in filter, compact dtypes, padding)
     card_stats_mat = np.zeros((5, len(STAT_NAMES)), dtype=np.float32)
     card_stats_mat[2, STAT_NAMES.index("is_spell")] = 1.0
     card_stats_mat[3, STAT_NAMES.index("is_building")] = 1.0
@@ -893,25 +902,43 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     play_s1 = ACTION_PLAY_CARD + NUM_TILES
     play_s2 = ACTION_PLAY_CARD + 2 * NUM_TILES
     ep_wait = _make_synth_ep(4, [ACTION_WAIT] * 4, [1, 2, 3, 4])
-    ep_troop = _make_synth_ep(4, [play_s0, ACTION_WAIT, ACTION_WAIT, ACTION_WAIT], [1, 2, 3, 4])
-    ep_bldg = _make_synth_ep(4, [play_s2, ACTION_WAIT, ACTION_WAIT, ACTION_WAIT], [1, 2, 3, 4])
-    ep_spell = _make_synth_ep(3, [play_s1, play_s1, ACTION_WAIT], [1, 2, 3, 4])
+    ep_troop = _make_synth_ep(4, [ACTION_WAIT, ACTION_WAIT, play_s0, ACTION_WAIT], [1, 2, 3, 4])
+    ep_bldg = _make_synth_ep(4, [ACTION_WAIT, ACTION_WAIT, play_s2, ACTION_WAIT], [1, 2, 3, 4])
+    ep_spell = _make_synth_ep(3, [ACTION_WAIT, ACTION_WAIT, play_s1], [1, 2, 3, 4])
     aux_selected = extract_bc_aux_chunks(
         [ep_wait, ep_troop, ep_bldg, ep_spell],
         card_stats_mat,
         seq_len=4,
         max_chunks=2,
         seed=5,
+        sb_cap_frac=0.50,
+        burn_in=2,
     )
     assert len(aux_selected) == 2
-    assert bool(aux_selected[0]["is_sb_play"][0])
-    assert int(aux_selected[0]["is_sb_play"].sum()) == 2  # spell chunk (score=4) first
+    assert bool(aux_selected[0]["is_sb_play"][2])
+    assert int(aux_selected[0]["is_sb_play"].sum()) == 1  # spell chunk (score=2) first
+    assert int(aux_selected[1]["is_sb_play"].sum()) == 0  # 2nd slot reserved for troop chunk
+    assert int((aux_selected[1]["actions"] >= ACTION_PLAY_CARD).sum()) == 1
     assert bool(aux_selected[0]["valid"][3]) is False  # tail padded cleanly
     assert float(aux_selected[0]["dones"][3]) == pytest.approx(1.0)
     assert bool(aux_selected[0]["type_mask"][3, 0]) is True
     assert aux_selected[0]["grid_base"].dtype == np.float16
     assert aux_selected[0]["grid_friendly_ids"].dtype == np.int16
     assert all(k in aux_selected[0] for k in _ACTOR_OBS_KEYS)
+
+    # Burn-in filtering ignores plays that only occur in the burn-in prefix [0..1]
+    ep_prefix_only = _make_synth_ep(4, [play_s1, play_s1, ACTION_WAIT, ACTION_WAIT], [1, 2, 3, 4])
+    aux_burn = extract_bc_aux_chunks(
+        [ep_prefix_only, ep_troop],
+        card_stats_mat,
+        seq_len=4,
+        max_chunks=1,
+        seed=5,
+        sb_cap_frac=0.50,
+        burn_in=2,
+    )
+    assert len(aux_burn) == 1
+    assert int(aux_burn[0]["is_sb_play"].sum()) == 0  # ep_troop chosen over prefix-only SB chunk
 
     # Unit checks for _categorical_js_div
     lp_a = torch.log_softmax(torch.tensor([[2.0, 0.0, -2.0, -1e9]]), dim=-1)
@@ -936,8 +963,8 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     mcfg = DilatedResNetGRUConfig.smoke()
     mcfg.wait_bias = 0.0
     run_cfg = PPOConfig(
-        out_dir=str(tmp_path / "v11_ppo"),
-        sync_local_dir=str(tmp_path / "v11_remote"),
+        out_dir=str(tmp_path / "v12_ppo"),
+        sync_local_dir=str(tmp_path / "v12_remote"),
         sync_interval_minutes=0.01,
         device="cpu",
         num_envs=4,
@@ -952,11 +979,11 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         opponent_mix={"random": 0.5, "scripted": 0.5},
         mirror_augment=True,
         mirror_kl_coef=0.12,
-        mirror_kl_tile_weight=0.50,
+        mirror_kl_tile_weight=0.30,
         mirror_kl_tile_mode="logit_mse",
         mirror_kl_epochs=0,
         mirror_kl_mb_stride=1,
-        mirror_kl_tile_peak_weight=0.5,
+        mirror_kl_tile_peak_weight=0.10,
         bc_warmstart=BCWarmstartConfig(
             enabled=True,
             episodes=2,
@@ -965,8 +992,9 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
             seq_len=16,
             lr=5e-4,
             mirror_augment=True,
-            bc_mirror_logit_mse_coef=0.05,
-            bc_mirror_tile_peak_weight=0.5,
+            bc_mirror_logit_mse_coef=0.015,
+            bc_mirror_tile_peak_weight=0.10,
+            bc_mirror_tile_weight=0.25,
             opponent_mix={"random": 0.5, "scripted": 0.5},
         ),
         bc_kl_coef_start=0.035,
@@ -974,21 +1002,28 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         bc_kl_anneal_updates=2,
         frozen_bc_kl_coef=0.015,
         anchor_kl_slot_weight=1.5,
-        anchor_refresh_interval=1,
+        anchor_refresh_interval=100,
         anchor_refresh_ema=0.85,
-        anchor_refresh_min_wr=0.0,
-        bc_aux_coef=0.05,
-        bc_aux_interval=1,
+        anchor_refresh_min_wr=0.60,
+        bc_aux_coef=0.030,
+        bc_aux_coef_end=0.008,
+        bc_aux_anneal_updates=2,
+        bc_aux_interval=2,
         bc_aux_max_chunks=16,
         bc_aux_batch_chunks=4,
-        bc_aux_sb_weight=2.0,
+        bc_aux_sb_weight=1.5,
+        bc_aux_sb_cap=0.50,
+        bc_aux_type_weight=0.0,
+        bc_aux_tile_weight=0.2,
+        bc_aux_burn_in=4,
         reward=RewardConfig(beta_hp=0.35),
-        slot_uniform_kl_coef=0.010,
-        slot_logit_l2_coef=0.002,
+        slot_uniform_kl_coef=0.015,
+        slot_logit_l2_coef=0.003,
         ent_tile_weight=0.0015,
+        det_eval_interval=0,
         steps_per_rollout=16,
         seq_len=8,
-        total_updates=1,
+        total_updates=2,
         num_minibatches=2,
         update_epochs=2,
         save_every_updates=1,
@@ -998,16 +1033,35 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         hist = learner.train()
         assert learner.anchor_model is not None and learner.frozen_bc_model is not None
         assert learner._has_bc_aux is True and len(learner._bc_aux_chunks) > 0
-        bc_ckpt = torch.load(tmp_path / "v11_ppo" / "bc_init.pt", map_location="cpu")
+        bc_ckpt = torch.load(tmp_path / "v12_ppo" / "bc_init.pt", map_location="cpu")
         assert bc_ckpt["metrics"]["bc_mir_loss"] > 0.0
         bc_state = bc_ckpt["model_state"]
         for name, p in learner.frozen_bc_model.named_parameters():
             assert torch.allclose(p.cpu(), bc_state[name].cpu(), atol=1e-6), (
                 f"frozen_bc drifted on {name}"
             )
-        # Trigger explicit anchor refresh: anchor blends 0.85/0.15, frozen_bc_model stays exact
+
+        # Verify _current_bc_aux_coef linear anneal schedule (0.030 -> 0.008 over 250 updates)
+        learner.config.bc_aux_anneal_updates = 250
+        learner.update_step = 1
+        assert learner._current_bc_aux_coef() == pytest.approx(0.030)
+        learner.update_step = 250
+        assert learner._current_bc_aux_coef() == pytest.approx(0.008)
+        learner.update_step = 300
+        assert learner._current_bc_aux_coef() == pytest.approx(0.008)
+
+        # Verify _maybe_refresh_anchor unblocked at upd 200 when detMean >= min_wr
+        learner.config.det_eval_interval = 25
+        learner.config.anchor_refresh_interval = 100
+        learner.config.anchor_refresh_min_wr = 0.60
+        learner.update_step = 200
         prev_anc = {n: p.detach().clone() for n, p in learner.anchor_model.named_parameters()}
+        learner._last_det_mean_wr = 0.55
         learner._maybe_refresh_anchor(1.0)
+        for name, p_anc in learner.anchor_model.named_parameters():
+            assert torch.allclose(p_anc, prev_anc[name], atol=1e-7)
+        learner._last_det_mean_wr = 0.75
+        learner._maybe_refresh_anchor(0.0)
         any_anc_changed = False
         for name, p_anc in learner.anchor_model.named_parameters():
             p_cur = dict(learner.model.named_parameters())[name]
@@ -1018,8 +1072,47 @@ def test_v11_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         assert any_anc_changed
         for name, p in learner.frozen_bc_model.named_parameters():
             assert torch.allclose(p.cpu(), bc_state[name].cpu(), atol=1e-6)
-    assert len(hist) == 1
-    assert hist[0]["mir_kl"] > 0.0 and np.isfinite(hist[0]["mir_kl"])
+
+        # Verify _compute_bc_aux_loss: zero gradient to type_head/type_mlp when type_weight=0.0,
+        # and 8-step burn-in masking on seq_len=16 synthetic chunks
+        learner.config.bc_aux_burn_in = 8
+        learner.config.bc_aux_batch_chunks = 1
+        ep_early = _make_synth_ep(16, [play_s1] * 8 + [ACTION_WAIT] * 8, [1, 2, 3, 4])
+        ep_late = _make_synth_ep(16, [ACTION_WAIT] * 8 + [play_s1] * 8, [1, 2, 3, 4])
+        early_chunks = extract_bc_aux_chunks(
+            [ep_early], card_stats_mat, seq_len=16, max_chunks=1, seed=0, burn_in=0
+        )
+        late_chunks = extract_bc_aux_chunks(
+            [ep_late], card_stats_mat, seq_len=16, max_chunks=1, seed=0, burn_in=0
+        )
+        learner._bc_aux_chunks = early_chunks
+        learner.model.zero_grad(set_to_none=True)
+        loss_early = learner._compute_bc_aux_loss()
+        assert loss_early.item() == pytest.approx(0.0)
+
+        learner._bc_aux_chunks = late_chunks
+        learner.model.zero_grad(set_to_none=True)
+        loss_late = learner._compute_bc_aux_loss()
+        assert loss_late.item() > 0.0
+        loss_late.backward()
+        assert learner.model.action_head.type_head.weight.grad is None
+        assert learner.model.action_head.type_head.bias.grad is None
+        for p in learner.model.action_head.type_mlp.parameters():
+            assert p.grad is None
+        assert any(
+            p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+            for p in learner.model.action_head.slot_head.parameters()
+        )
+        assert any(
+            p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+            for p in learner.model.action_head.tile_conv.parameters()
+        )
+
+    assert len(hist) == 2
     assert hist[0]["bc_aux_loss"] > 0.0 and np.isfinite(hist[0]["bc_aux_loss"])
+    assert hist[0]["bc_aux_coef"] == pytest.approx(0.030)
+    assert hist[1]["bc_aux_loss"] == pytest.approx(0.0)
+    assert hist[1]["bc_aux_coef"] == pytest.approx(0.008)
+    assert hist[0]["mir_kl"] > 0.0 and np.isfinite(hist[0]["mir_kl"])
     assert hist[0]["frozen_bc_kl"] >= 0.0 and np.isfinite(hist[0]["frozen_bc_kl"])
 

@@ -69,7 +69,7 @@ def masked_centered_logit_mse(
     cur_logits: torch.Tensor,
     mask: torch.Tensor,
     *,
-    peak_weight: float = 0.5,
+    peak_weight: float = 0.10,
 ) -> torch.Tensor:
     """Compute shift-invariant centered MSE blended with probability-weighted peak-tile MSE."""
     cur_f = cur_logits.float()
@@ -126,7 +126,8 @@ class BCWarmstartConfig:
     max_grad_norm: float = 2.0
     mirror_augment: bool = True
     bc_mirror_logit_mse_coef: float = 0.0
-    bc_mirror_tile_peak_weight: float = 0.5
+    bc_mirror_tile_peak_weight: float = 0.10
+    bc_mirror_tile_weight: float = 0.25
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
@@ -804,11 +805,14 @@ def extract_bc_aux_chunks(
     seq_len: int = 32,
     max_chunks: int = 128,
     seed: int = 0,
+    sb_cap_frac: float = 0.50,
+    burn_in: int = 0,
 ) -> list[dict[str, np.ndarray]]:
-    """Select compact BC chunks for PPO auxiliary replay (spell/building priority)."""
+    """Select compact BC chunks for PPO auxiliary replay (balanced SB & troop priority)."""
     if max_chunks <= 0 or not raw_episodes:
         return []
     sl = max(1, int(seq_len))
+    eff_burn_in = min(max(0, int(burn_in)), sl // 2)
     i_bldg = STAT_NAMES.index("is_building")
     i_spell = STAT_NAMES.index("is_spell")
     is_bldg_lut = np.asarray(card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
@@ -825,7 +829,7 @@ def extract_bc_aux_chunks(
         for t0 in range(0, ep_len, sl):
             t1 = min(ep_len, t0 + sl)
             valid_sl = valid_ep[t0:t1]
-            if not np.any(valid_sl):
+            if not np.any(valid_sl[eff_burn_in:]):
                 continue
             acts_sl = acts_ep[t0:t1]
             is_play_sl = valid_sl & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
@@ -840,8 +844,10 @@ def extract_bc_aux_chunks(
                 is_spell_play[play_idx] = is_spell_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
             is_sb_play = is_spell_play | is_bldg_play
-            sb_score = int(2 * int(is_spell_play.sum()) + int(is_bldg_play.sum()))
-            n_play = int(is_play_sl.sum())
+            sb_score = int(
+                2 * int(is_spell_play[eff_burn_in:].sum()) + int(is_bldg_play[eff_burn_in:].sum())
+            )
+            n_play = int(is_play_sl[eff_burn_in:].sum())
             candidates.append((cand_id, ep_idx, t0, t1, sb_score, n_play, is_sb_play))
             cand_id += 1
 
@@ -852,14 +858,14 @@ def extract_bc_aux_chunks(
     perm = rng.permutation(len(candidates))
     shuffled = [candidates[int(i)] for i in perm]
     sb_cands = sorted((c for c in shuffled if c[4] > 0), key=lambda c: c[4], reverse=True)
-    sb_cap = int(0.75 * max_chunks)
+    sb_cap = int(float(np.clip(sb_cap_frac, 0.0, 1.0)) * max_chunks)
     selected: list[tuple[int, int, int, int, int, int, np.ndarray]] = list(sb_cands[:sb_cap])
     used = {c[0] for c in selected}
 
     for c in shuffled:
         if len(selected) >= max_chunks:
             break
-        if c[0] not in used and c[5] > 0:
+        if c[0] not in used and c[4] == 0 and c[5] > 0:
             selected.append(c)
             used.add(c[0])
     for c in sb_cands[sb_cap:]:
@@ -947,6 +953,8 @@ def train_bc_warmstart(
     device: str | torch.device = "auto",
     aux_max_chunks: int = 0,
     aux_seq_len: int | None = None,
+    aux_sb_cap_frac: float = 0.50,
+    aux_burn_in: int = 0,
 ) -> dict[str, Any]:
     """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
     rank, world_size = _dist_info()
@@ -1215,8 +1223,8 @@ def train_bc_warmstart(
                         mir_slot = (mir_slot_vec * sml_f).sum() / sml_f.sum().clamp_min(1.0)
                     else:
                         mir_slot = torch.zeros((), device=dev, dtype=torch.float32)
-                    if bool(play_legal.any()):
-                        pl_l_f = play_legal.float()
+                    if bool(is_play.any()):
+                        pl_f = is_play.float()
                         _, lp_slot_cur_all, _ = model.action_head._log_probs(dist_f)
                         p_cur_slot = torch.where(
                             dist_f.slot_mask,
@@ -1230,10 +1238,14 @@ def train_bc_warmstart(
                             peak_weight=float(cfg.bc_mirror_tile_peak_weight),
                         )
                         mir_tile_row = (p_cur_slot * tile_mse_per_slot).sum(dim=-1)
-                        mir_tile = (mir_tile_row * pl_l_f).sum() / pl_l_f.sum().clamp_min(1.0)
+                        mir_tile = (mir_tile_row * pl_f).sum() / pl_f.sum().clamp_min(1.0)
                     else:
                         mir_tile = torch.zeros((), device=dev, dtype=torch.float32)
-                    mir_loss = mir_type + 0.5 * mir_slot + mir_tile
+                    mir_loss = (
+                        mir_type
+                        + 0.5 * mir_slot
+                        + float(cfg.bc_mirror_tile_weight) * mir_tile
+                    )
                 else:
                     mir_loss = torch.zeros((), device=dev, dtype=torch.float32)
 
@@ -1338,6 +1350,8 @@ def train_bc_warmstart(
                 seq_len=int(aux_seq_len or cfg.seq_len),
                 max_chunks=int(aux_max_chunks),
                 seed=int(cfg.seed) + 17 + 100_000 * rank,
+                sb_cap_frac=float(aux_sb_cap_frac),
+                burn_in=int(aux_burn_in),
             )
         del raw_episodes
         gc.collect()

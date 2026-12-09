@@ -125,11 +125,11 @@ class PPOConfig:
     mirror_prob: float = 0.0
     mirror_augment: bool = True
     mirror_kl_coef: float = 0.0
-    mirror_kl_tile_weight: float = 0.25
+    mirror_kl_tile_weight: float = 0.30
     mirror_kl_tile_mode: str = "logit_mse"
     mirror_kl_epochs: int = 0
     mirror_kl_mb_stride: int = 1
-    mirror_kl_tile_peak_weight: float = 0.5
+    mirror_kl_tile_peak_weight: float = 0.10
     use_meta_pool: bool = True
 
     # Model & initialization
@@ -145,10 +145,16 @@ class PPOConfig:
     anchor_refresh_ema: float = 0.5
     anchor_refresh_min_wr: float = 0.55
     bc_aux_coef: float = 0.0
-    bc_aux_interval: int = 1
+    bc_aux_coef_end: float | None = None
+    bc_aux_anneal_updates: int = 250
+    bc_aux_interval: int = 2
     bc_aux_max_chunks: int = 128
     bc_aux_batch_chunks: int = 8
-    bc_aux_sb_weight: float = 2.0
+    bc_aux_sb_weight: float = 1.5
+    bc_aux_sb_cap: float = 0.50
+    bc_aux_type_weight: float = 0.0
+    bc_aux_tile_weight: float = 0.2
+    bc_aux_burn_in: int = 8
 
     # Reward
     reward: RewardConfig = field(default_factory=RewardConfig)
@@ -196,6 +202,7 @@ class PPOConfig:
     save_every_updates: int = 20
     det_eval_interval: int = 0
     det_eval_episodes: int = 8
+    best_det_min_update: int = 0
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> PPOConfig:
@@ -829,7 +836,6 @@ class RecurrentPPOLearner:
         self._last_det_wr_search_d0: float = 0.0
         self._last_det_min_wr: float = 0.0
         self._last_det_mean_wr: float = 0.0
-        self._det_improved_since_anchor_refresh: bool = False
         self._bc_aux_chunks: list[dict[str, np.ndarray]] = []
         self._has_bc_aux: bool = False
         self._initialized = False
@@ -983,6 +989,10 @@ class RecurrentPPOLearner:
                     }
                 )
                 bc_path = self.out_dir / "bc_init.pt"
+                bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
+                    self.config.bc_aux_coef_end is not None
+                    and float(self.config.bc_aux_coef_end) > 0.0
+                )
                 bc_res = train_bc_warmstart(
                     bc_cfg,
                     model=self.model,
@@ -993,11 +1003,11 @@ class RecurrentPPOLearner:
                     out_path=bc_path,
                     device=self.device,
                     aux_max_chunks=(
-                        int(self.config.bc_aux_max_chunks)
-                        if float(self.config.bc_aux_coef) > 0.0
-                        else 0
+                        int(self.config.bc_aux_max_chunks) if bc_aux_enabled else 0
                     ),
                     aux_seq_len=int(self.config.seq_len),
+                    aux_sb_cap_frac=float(self.config.bc_aux_sb_cap),
+                    aux_burn_in=int(self.config.bc_aux_burn_in),
                 )
                 self._bc_aux_chunks = list(bc_res.get("aux_chunks") or [])
                 if self.device.type == "cuda":
@@ -1019,17 +1029,31 @@ class RecurrentPPOLearner:
         if self.is_distributed:
             torch_dist.barrier()
             _broadcast_model(self.model, src=0)
-        has_aux_local = int(float(self.config.bc_aux_coef) > 0.0 and len(self._bc_aux_chunks) > 0)
+        bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
+            self.config.bc_aux_coef_end is not None
+            and float(self.config.bc_aux_coef_end) > 0.0
+        )
+        has_aux_local = int(bc_aux_enabled and len(self._bc_aux_chunks) > 0)
         if self.is_distributed:
             aux_flag_t = torch.tensor([has_aux_local], dtype=torch.int32, device=self.device)
             torch_dist.all_reduce(aux_flag_t, op=torch_dist.ReduceOp.MIN)
             has_aux_local = int(aux_flag_t.item())
         self._has_bc_aux = has_aux_local > 0
         if self._has_bc_aux and self.is_main_process:
+            aux_end = (
+                float(self.config.bc_aux_coef)
+                if self.config.bc_aux_coef_end is None
+                else float(self.config.bc_aux_coef_end)
+            )
             print(
                 f"[PPO] cached {len(self._bc_aux_chunks)} BC aux replay chunks "
-                f"(coef={float(self.config.bc_aux_coef):.3f}, "
-                f"sb_weight={float(self.config.bc_aux_sb_weight):.1f})",
+                f"(coef={float(self.config.bc_aux_coef):.3f}->{aux_end:.3f}, "
+                f"int={int(self.config.bc_aux_interval)}, "
+                f"sb_w={float(self.config.bc_aux_sb_weight):.1f}, "
+                f"sb_cap={float(self.config.bc_aux_sb_cap):.2f}, "
+                f"burn_in={int(self.config.bc_aux_burn_in)}, "
+                f"type_w={float(self.config.bc_aux_type_weight):.2f}, "
+                f"tile_w={float(self.config.bc_aux_tile_weight):.2f})",
                 flush=True,
             )
 
@@ -1188,12 +1212,8 @@ class RecurrentPPOLearner:
         if interval <= 0 or self.anchor_model is None or (self.update_step % interval) != 0:
             return
         if int(self.config.det_eval_interval) > 0:
-            if (
-                not self._det_improved_since_anchor_refresh
-                or self._last_det_mean_wr < float(self.config.anchor_refresh_min_wr)
-            ):
+            if self._last_det_mean_wr < float(self.config.anchor_refresh_min_wr):
                 return
-            self._det_improved_since_anchor_refresh = False
         elif wr100_scripted < float(self.config.anchor_refresh_min_wr):
             return
         ema = float(np.clip(self.config.anchor_refresh_ema, 0.0, 1.0))
@@ -1251,8 +1271,19 @@ class RecurrentPPOLearner:
         kl_tile = pl_active * (kl_tile_row * play_legal_mask).sum() / play_legal_denom
         return kl_type + float(self.config.anchor_kl_slot_weight) * kl_slot + 0.25 * kl_tile
 
+    def _current_bc_aux_coef(self) -> float:
+        start = float(self.config.bc_aux_coef)
+        end = start if self.config.bc_aux_coef_end is None else float(self.config.bc_aux_coef_end)
+        if not self._has_bc_aux or (start <= 0.0 and end <= 0.0):
+            return 0.0
+        anneal = int(self.config.bc_aux_anneal_updates)
+        if anneal <= 1:
+            return end
+        frac = min(1.0, float(max(0, self.update_step - 1)) / float(anneal - 1))
+        return float(start + frac * (end - start))
+
     def _compute_bc_aux_loss(self) -> torch.Tensor:
-        """Compute spell/building-prioritized BC policy NLL on cached teacher replay chunks."""
+        """Compute de-biased BC slot/tile NLL with GRU burn-in on cached teacher chunks."""
         n_avail = len(self._bc_aux_chunks)
         if n_avail == 0:
             return torch.zeros((), device=self.device, dtype=torch.float32)
@@ -1296,11 +1327,15 @@ class RecurrentPPOLearner:
         aux_dones = torch.from_numpy(np.ascontiguousarray(np.stack(sel_dones, axis=1))).to(
             self.device
         )
-        aux_valid = (
-            torch.from_numpy(np.ascontiguousarray(np.stack(sel_valid, axis=1)))
-            .to(self.device)
-            .reshape(-1)
+        aux_valid_2d = torch.from_numpy(np.ascontiguousarray(np.stack(sel_valid, axis=1))).to(
+            self.device
         )
+        t_aux = int(aux_valid_2d.shape[0])
+        eff_burn_in = min(max(0, int(self.config.bc_aux_burn_in)), t_aux // 2)
+        if eff_burn_in > 0:
+            aux_valid_2d = aux_valid_2d.clone()
+            aux_valid_2d[:eff_burn_in] = False
+        aux_valid = aux_valid_2d.reshape(-1)
         aux_sb = (
             torch.from_numpy(np.ascontiguousarray(np.stack(sel_sb, axis=1)))
             .to(self.device)
@@ -1323,10 +1358,9 @@ class RecurrentPPOLearner:
         )
         is_play = aux_valid & (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
         policy_valid = aux_valid & (dist_f.type_mask.sum(dim=-1) > 1)
-        if bool(policy_valid.any()):
-            w_type = policy_valid.float() * torch.where(
-                is_play, 1.5 * sb_w, torch.ones_like(sb_w)
-            )
+        type_w = float(self.config.bc_aux_type_weight)
+        if type_w > 0.0 and bool(policy_valid.any()):
+            w_type = policy_valid.float()
             type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
         else:
             type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -1341,7 +1375,11 @@ class RecurrentPPOLearner:
             tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1.0)
         else:
             tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
-        return 0.25 * type_nll + 1.5 * slot_nll + 0.5 * tile_nll
+        return (
+            type_w * type_nll
+            + 1.5 * slot_nll
+            + float(self.config.bc_aux_tile_weight) * tile_nll
+        )
 
     def _reset_env(self) -> None:
         opp_pool = META_OPPONENT_DECKS if self.config.use_meta_pool else ()
@@ -2102,9 +2140,10 @@ class RecurrentPPOLearner:
             freeze_tile = False
 
             aux_interval = max(1, int(self.config.bc_aux_interval))
+            bc_aux_coef_now = self._current_bc_aux_coef()
             run_bc_aux_upd = (
                 self._has_bc_aux
-                and float(self.config.bc_aux_coef) > 0.0
+                and bc_aux_coef_now > 0.0
                 and ((self.update_step - 1) % aux_interval == 0)
             )
             mb_stride = max(1, int(self.config.mirror_kl_mb_stride))
@@ -2402,10 +2441,11 @@ class RecurrentPPOLearner:
 
                         def _aux_loss_fn(
                             _losses: list[float] = bc_aux_losses,
+                            _coef: float = bc_aux_coef_now,
                         ) -> torch.Tensor:
                             raw_aux = self._compute_bc_aux_loss()
                             _losses.append(float(raw_aux.detach().item()))
-                            return float(self.config.bc_aux_coef) * raw_aux
+                            return _coef * raw_aux
 
                         aux_fn = _aux_loss_fn
 
@@ -2689,7 +2729,8 @@ class RecurrentPPOLearner:
                         threads=max(1, min(4, int(self.config.threads))),
                     )
                     cur_key = (float(det_res["det_mean_wr"]), float(det_res["det_min_wr"]))
-                    improved = cur_key > self._best_det_key
+                    eligible_best = self.update_step >= int(self.config.best_det_min_update)
+                    improved = eligible_best and (cur_key > self._best_det_key)
                     if improved:
                         self._best_det_key = cur_key
                         best_det_path = self.save_checkpoint(
@@ -2717,8 +2758,6 @@ class RecurrentPPOLearner:
                 self._last_det_mean_wr = 0.5 * (
                     self._last_det_wr_scripted + self._last_det_wr_search_d0
                 )
-                if bool(det_payload[2]):
-                    self._det_improved_since_anchor_refresh = True
                 if self.is_main_process:
                     print(
                         f"[DET_EVAL] upd={self.update_step} "
@@ -2762,6 +2801,7 @@ class RecurrentPPOLearner:
                 "frozen_bc_kl": round(fbc_kl_mean, 5),
                 "mir_kl": round(mir_kl_mean, 5),
                 "bc_aux_loss": round(bc_aux_mean, 5),
+                "bc_aux_coef": round(bc_aux_coef_now, 5),
                 "explained_variance": round(ev_mean, 4),
                 "entropy": round(ent_mean, 4),
                 "h_type": round(h_type_mean, 4),
