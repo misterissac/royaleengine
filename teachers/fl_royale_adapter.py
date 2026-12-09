@@ -200,10 +200,21 @@ class FirstLightCatalogIndex:
         if not comp.is_dir():
             raise FileNotFoundError(f"FirstLight_CR competitive data directory not found: {comp}")
 
-        support = json.loads((comp / "card_support.json").read_text(encoding="utf-8"))
-        specs_doc = json.loads(gzip.decompress((comp / "card_specs.json.gz").read_bytes()))
-        proj_doc = json.loads(gzip.decompress((comp / "projectiles.json.gz").read_bytes()))
-        catalogs_doc = json.loads(gzip.decompress((comp / "model_catalogs.json.gz").read_bytes()))
+        def _load_comp_json(stem: str) -> Any:
+            raw_json = comp / f"{stem}.json"
+            if raw_json.is_file():
+                return json.loads(raw_json.read_text(encoding="utf-8"))
+            gz_json = comp / f"{stem}.json.gz"
+            if gz_json.is_file():
+                return json.loads(gzip.decompress(gz_json.read_bytes()))
+            raise FileNotFoundError(
+                f"FirstLight_CR competitive data file not found: {raw_json} or {gz_json}"
+            )
+
+        support = _load_comp_json("card_support")
+        specs_doc = _load_comp_json("card_specs")
+        proj_doc = _load_comp_json("projectiles")
+        catalogs_doc = _load_comp_json("model_catalogs")
 
         support_by_id = {int(row["card_id"]): row for row in support["supported_cards"]}
         footprints: dict[int, tuple[int, int]] = {

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
+import shutil
 import statistics
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -406,3 +409,24 @@ def test_everlight_batched_multisession_smoke(
 
         assert sum(ad.stats.non_wait_actions for ad in adapters) > 0
         assert sum(ad.stats.rejected_actions for ad in adapters) == 0
+
+
+def test_catalog_index_loads_uncompressed_kaggle_json_layout(
+    tmp_path: Path, fl_catalog: FirstLightCatalogIndex
+) -> None:
+    """Kaggle auto-decompresses `.json.gz` dataset members to `.json`; verify parity."""
+    src_comp = DEFAULT_FIRSTLIGHT_DIR / "native_runner" / "data" / "competitive"
+    dst_comp = tmp_path / "native_runner" / "data" / "competitive"
+    dst_comp.mkdir(parents=True)
+
+    shutil.copy2(src_comp / "card_support.json", dst_comp / "card_support.json")
+    for stem in ("card_specs", "projectiles", "model_catalogs"):
+        (dst_comp / f"{stem}.json").write_bytes(
+            gzip.decompress((src_comp / f"{stem}.json.gz").read_bytes())
+        )
+
+    assert list(dst_comp.glob("*.json.gz")) == []
+    kaggle_catalog = FirstLightCatalogIndex(tmp_path)
+    assert kaggle_catalog.cards_by_id.keys() == fl_catalog.cards_by_id.keys()
+    assert kaggle_catalog.abilities_by_id.keys() == fl_catalog.abilities_by_id.keys()
+    assert kaggle_catalog.proj_global_by_name == fl_catalog.proj_global_by_name

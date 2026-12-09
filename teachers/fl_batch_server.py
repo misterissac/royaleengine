@@ -168,8 +168,8 @@ class BatchedPolicyService:
                     output.actions, combined_host, row=row, validate=False
                 )
                 slot.state = RecurrentPolicyStateV4(
-                    hidden=next_hidden[row : row + 1].detach().clone(),
-                    cell=next_cell[row : row + 1].detach().clone(),
+                    hidden=next_hidden[row : row + 1].detach().float().clone(),
+                    cell=next_cell[row : row + 1].detach().float().clone(),
                 )
                 slot.first_decision = False
                 results_by_idx[orig_idx] = {
