@@ -2,7 +2,7 @@
 
 Produces strictly Actor-observable inputs (spatial `(B, 24, 32, 18)` + vocab ID maps +
 `(B, 110)` global/hand-summary/dual-ability/FoW-scalar vectors + `(B, 8, 10)` per-seen
-enemy card cycle metadata) and optional Critic-only privileged opponent inputs (`(B, 80)`
+enemy card cycle metadata) and optional Critic-only privileged opponent inputs (`(B, 81)`
 scalars + opponent card IDs + opponent-tier one-hot) for training.
 """
 
@@ -52,8 +52,8 @@ PRIV_ABILITY_OFFSET = 36
 PRIV_ABILITY_SLOT_DIM = 5 + ABILITY_STATE_NUM_CLASSES  # 20
 PRIV_ABILITY_DIM = 2 * PRIV_ABILITY_SLOT_DIM  # 40
 OPP_TIER_OFFSET = PRIV_ABILITY_OFFSET + PRIV_ABILITY_DIM  # 76
-OPP_TIER_DIM = 4
-PRIV_SCALAR_DIM = OPP_TIER_OFFSET + OPP_TIER_DIM  # 80
+OPP_TIER_DIM = 5
+PRIV_SCALAR_DIM = OPP_TIER_OFFSET + OPP_TIER_DIM  # 81
 
 OPP_TIER_INDEX: dict[str, int] = {
     "random": 0,
@@ -61,14 +61,17 @@ OPP_TIER_INDEX: dict[str, int] = {
     "scripted": 1,
     "search_d0": 2,
     "search_d1": 2,
-    "self": 3,
-    "self_snapshot": 3,
+    "everlight": 3,
+    "self": 4,
+    "self_snapshot": 4,
+    "multi_deck": 4,
+    "exploiter": 4,
 }
 
 
 def encode_opp_tier(kind: str) -> int:
-    """Map an opponent policy name into `{0: random/wait, 1: scripted, 2: search, 3: self}`."""
-    return OPP_TIER_INDEX.get(str(kind), 3)
+    """Map opponent name to tier index (0 random/wait..4 self)."""
+    return OPP_TIER_INDEX.get(str(kind), 4)
 
 
 def _one_hot_ability_state(ab_state: np.ndarray) -> np.ndarray:
@@ -108,7 +111,7 @@ class EncoderBatch:
     tile_mask: np.ndarray  # (B, 4, 576) bool
 
     # Critic-only privileged inputs (None during inference)
-    priv_scalars: np.ndarray | None = None  # (B, 80) float32
+    priv_scalars: np.ndarray | None = None  # (B, 81) float32
     priv_hand_ids: np.ndarray | None = None  # (B, 4) int64
     priv_next_id: np.ndarray | None = None  # (B,) int64
     priv_queue_ids: np.ndarray | None = None  # (B, 4) int64
@@ -352,7 +355,7 @@ class ObsEncoder:
             bsz, PRIV_ABILITY_DIM
         )
 
-        # Opponent-policy tier one-hot (4) -> [48:52] (strictly Critic V_full only)
+        # Opponent-policy tier one-hot (5) -> [76:81] (strictly Critic V_full only)
         if opp_tier is not None:
             tier_arr = np.asarray(opp_tier)
             if tier_arr.ndim == 2 and tier_arr.shape == (bsz, OPP_TIER_DIM):

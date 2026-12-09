@@ -771,12 +771,13 @@ if __name__ == "__main__":
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_v13_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
+def test_v14_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     smoke = PPOConfig.from_yaml("configs/phase1_smoke.yaml")
     default = PPOConfig.from_yaml("configs/phase1_default.yaml")
-    for cfg_obj in (smoke, default):
+    phase2 = PPOConfig.from_yaml("configs/phase2_hog26_2p4m.yaml")
+    for cfg_obj in (smoke, default, phase2):
         assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
-        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.40)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.30)
         assert cfg_obj.mirror_kl_tile_mode == "logit_mse"
         assert cfg_obj.mirror_kl_epochs == 0
         assert cfg_obj.mirror_kl_mb_stride == 1
@@ -792,14 +793,21 @@ def test_v13_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         assert cfg_obj.bc_aux_coef == pytest.approx(0.045)
         assert cfg_obj.bc_aux_coef_end == pytest.approx(0.025)
         assert cfg_obj.bc_aux_interval == 1
+        assert cfg_obj.bc_aux_all_epochs is True
+        assert cfg_obj.bc_aux_spell_quota == pytest.approx(0.40)
+        assert cfg_obj.bc_aux_wb_quota == pytest.approx(0.20)
+        assert cfg_obj.bc_aux_spell_weight == pytest.approx(3.0)
+        assert cfg_obj.bc_aux_wb_weight == pytest.approx(1.5)
         assert cfg_obj.bc_aux_max_chunks == 128
         assert cfg_obj.bc_aux_batch_chunks == 8
-        assert cfg_obj.bc_aux_sb_weight == pytest.approx(1.75)
-        assert cfg_obj.bc_aux_sb_cap == pytest.approx(0.65)
         assert cfg_obj.bc_aux_type_weight == pytest.approx(0.0)
         assert cfg_obj.bc_aux_tile_weight == pytest.approx(0.2)
         assert cfg_obj.bc_aux_burn_in == 8
         assert cfg_obj.reward.beta_hp == pytest.approx(0.35)
+        assert cfg_obj.lr_end == pytest.approx(3e-5)
+        assert cfg_obj.lr_schedule == "cosine"
+        assert cfg_obj.ema_decay == pytest.approx(0.995)
+        assert cfg_obj.p_win_coef == pytest.approx(0.50)
         assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
         assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
         assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.015)
@@ -807,19 +815,31 @@ def test_v13_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         assert cfg_obj.pg_slot_weight == pytest.approx(1.0)
         assert cfg_obj.det_eval_interval == 25
         assert cfg_obj.det_eval_episodes == 24
-        assert cfg_obj.best_det_min_update == 100
-        assert cfg_obj.bc_warmstart.episodes == 300
+        assert cfg_obj.det_eval_mirror_average is True
         assert cfg_obj.bc_warmstart.epochs == 12
-        assert cfg_obj.bc_warmstart.bc_mirror_logit_mse_coef == pytest.approx(0.025)
+        assert cfg_obj.bc_warmstart.teacher_d1_prob == pytest.approx(0.40)
+        assert cfg_obj.bc_warmstart.bc_mirror_logit_mse_coef == pytest.approx(0.015)
         assert cfg_obj.bc_warmstart.bc_mirror_tile_peak_weight == pytest.approx(0.10)
-        assert cfg_obj.bc_warmstart.bc_mirror_tile_weight == pytest.approx(0.30)
+        assert cfg_obj.bc_warmstart.bc_mirror_tile_weight == pytest.approx(0.25)
     assert smoke.bc_kl_anneal_updates == 250
     assert smoke.bc_aux_anneal_updates == 250
     assert smoke.total_updates == 300
     assert default.bc_kl_anneal_updates == 400
     assert default.bc_aux_anneal_updates == 400
     assert default.total_updates == 1000
-    assert default.num_minibatches == 8
+    assert default.best_det_min_update == 200
+    assert phase2.num_envs == 48
+    assert phase2.steps_per_rollout == 192
+    assert phase2.num_minibatches == 4
+    assert phase2.total_updates == 600
+    assert phase2.best_det_min_update == 200
+    assert phase2.max_wall_minutes == pytest.approx(630.0)
+    assert phase2.det_eval_d1_episodes == 12
+    assert phase2.det_eval_micro_tests is True
+    assert any(
+        int(st.get("min_update", 0)) == 300 and "everlight" in (st.get("mix") or {})
+        for st in phase2.opponent_curriculum
+    )
 
     # Unit checks for peak-weighted _masked_centered_logit_mse
     mask_t = torch.tensor(
@@ -917,24 +937,42 @@ def test_v13_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         seq_len=4,
         max_chunks=4,
         seed=5,
-        sb_cap_frac=0.65,
+        spell_quota_frac=0.40,
+        wincon_bldg_quota_frac=0.20,
         burn_in=2,
     )
     assert len(aux_selected) == 4
-    assert int(aux_selected[0]["is_sb_play"].sum()) == 2  # wincon chunk (score=4) first
-    assert int(aux_selected[0]["actions"][2]) == play_s3
-    assert bool(aux_selected[1]["is_sb_play"][2])
-    assert int(aux_selected[1]["is_sb_play"].sum()) == 1  # spell chunk (score=2) second
-    assert int(aux_selected[2]["is_sb_play"].sum()) == 0  # 3rd slot reserved for troop chunk
+    # Stratified quotas: spell chunk(s) selected first (40% -> ceil(1.6)=2 capped at 1 available),
+    # then wincon/bldg chunk(s) (20% -> ceil(0.8)=1), then troop chunk, then remaining wincon/bldg
+    assert bool(aux_selected[0]["is_spell_play"][2])
+    assert int(aux_selected[0]["is_spell_play"].sum()) == 1
+    assert bool(aux_selected[1]["is_wincon_bldg_play"][2])
+    assert int(aux_selected[1]["is_wincon_bldg_play"].sum()) == 2  # wincon chunk (wb_cnt=2)
+    assert int(aux_selected[2]["is_sb_play"].sum()) == 0  # general troop chunk
     assert int((aux_selected[2]["actions"] >= ACTION_PLAY_CARD).sum()) == 1
-    assert int(aux_selected[3]["is_sb_play"].sum()) == 1  # building chunk (score=1) fills rest
+    assert int(aux_selected[3]["is_wincon_bldg_play"].sum()) == 1  # building chunk backfills
     assert int(aux_selected[3]["actions"][2]) == play_s2
-    assert bool(aux_selected[1]["valid"][3]) is False  # tail padded cleanly
-    assert float(aux_selected[1]["dones"][3]) == pytest.approx(1.0)
-    assert bool(aux_selected[1]["type_mask"][3, 0]) is True
-    assert aux_selected[1]["grid_base"].dtype == np.float16
-    assert aux_selected[1]["grid_friendly_ids"].dtype == np.int16
+    assert bool(aux_selected[0]["valid"][3]) is False  # spell chunk tail padded cleanly
+    assert float(aux_selected[0]["dones"][3]) == pytest.approx(1.0)
+    assert bool(aux_selected[0]["type_mask"][3, 0]) is True
+    assert aux_selected[0]["grid_base"].dtype == np.float16
+    assert aux_selected[0]["grid_friendly_ids"].dtype == np.int16
     assert all(k in aux_selected[0] for k in _ACTOR_OBS_KEYS)
+
+    # Also test >=40% spell quota when multiple spell chunks exist alongside wincon/troop chunks
+    ep_spell2 = _make_synth_ep(4, [ACTION_WAIT, ACTION_WAIT, play_s1, play_s1], [1, 2, 3, 4])
+    aux_quota = extract_bc_aux_chunks(
+        [ep_troop, ep_wincon, ep_spell, ep_spell2, ep_bldg],
+        card_stats_mat,
+        seq_len=4,
+        max_chunks=5,
+        seed=11,
+        spell_quota_frac=0.40,
+        wincon_bldg_quota_frac=0.20,
+        burn_in=2,
+    )
+    assert sum(1 for c in aux_quota if bool(c["is_spell_play"].any())) >= 2
+    assert sum(1 for c in aux_quota if bool(c["is_wincon_bldg_play"].any())) >= 1
 
     # Burn-in filtering ignores plays that only occur in the burn-in prefix [0..1]
     ep_prefix_only = _make_synth_ep(4, [play_s1, play_s1, ACTION_WAIT, ACTION_WAIT], [1, 2, 3, 4])
@@ -1149,4 +1187,188 @@ def test_v13_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     assert hist[1]["bc_aux_coef"] == pytest.approx(0.025)
     assert hist[0]["mir_kl"] > 0.0 and np.isfinite(hist[0]["mir_kl"])
     assert hist[0]["frozen_bc_kl"] >= 0.0 and np.isfinite(hist[0]["frozen_bc_kl"])
+    assert "p_win_loss" in hist[0] and np.isfinite(hist[0]["p_win_loss"])
+    assert "p_win_brier" in hist[0] and np.isfinite(hist[0]["p_win_brier"])
+
+
+def test_v14_ema_cosine_all_epoch_aux_cache_wall_exit_and_phase2_opponents(tmp_path) -> None:
+    """Verify v14: all-epoch bc_aux, cosine LR, EMA, BC cache reuse, wall exit, & d1/Everlight."""
+    from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    train_dir = tmp_path / "v14_train"
+    remote_dir = tmp_path / "v14_remote"
+    opp_mix = {"search_d1": 0.5, "everlight": 0.5}
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        opp_mix = {"search_d1": 0.5, "scripted": 0.5}
+
+    cfg = PPOConfig(
+        out_dir=str(train_dir),
+        sync_local_dir=str(remote_dir),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opponent="mixed",
+        opponent_mix=opp_mix,
+        search_d1_max_candidates=2,
+        search_d1_horizon_ticks=5,
+        everlight_device="cpu",
+        everlight_sample=True,
+        mirror_augment=True,
+        mirror_kl_coef=0.12,
+        mirror_kl_tile_weight=0.30,
+        bc_warmstart=BCWarmstartConfig(
+            enabled=True,
+            episodes=2,
+            epochs=1,
+            batch_episodes=2,
+            seq_len=16,
+            lr=5e-4,
+            bc_mirror_logit_mse_coef=0.015,
+            bc_mirror_tile_weight=0.25,
+            opponent_mix={"random": 0.5, "scripted": 0.5},
+        ),
+        bc_aux_coef=0.045,
+        bc_aux_coef_end=0.025,
+        bc_aux_anneal_updates=3,
+        bc_aux_interval=1,
+        bc_aux_all_epochs=True,
+        bc_aux_max_chunks=8,
+        bc_aux_batch_chunks=2,
+        bc_aux_burn_in=4,
+        lr=3e-4,
+        lr_end=3e-5,
+        lr_schedule="cosine",
+        ema_decay=0.995,
+        p_win_coef=0.50,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=3,
+        num_minibatches=2,
+        update_epochs=3,
+        save_every_updates=1,
+        det_eval_interval=1,
+        det_eval_episodes=2,
+        det_eval_d1_episodes=2,
+        det_eval_micro_tests=False,
+        best_det_min_update=1,
+        max_wall_minutes=0.0001,  # triggers clean exit right after upd=1
+        bc_cache_init_name="bc_init_v14_test.pt",
+        bc_cache_aux_name="bc_aux_v14_test.pt",
+        milestone_updates=[1],
+        model=mcfg,
+    )
+
+    aux_call_count = 0
+    with RecurrentPPOLearner(cfg) as learner:
+        orig_aux = learner._compute_bc_aux_loss
+
+        def _counting_aux():
+            nonlocal aux_call_count
+            aux_call_count += 1
+            return orig_aux()
+
+        learner._compute_bc_aux_loss = _counting_aux  # type: ignore[method-assign]
+        hist1 = learner.train()
+        assert len(hist1) == 1  # exited cleanly after upd 1 due to max_wall_minutes
+        assert aux_call_count == 3  # mb_idx==0 across all 3 update_epochs
+        assert hist1[0]["lr"] == pytest.approx(3e-4)
+        assert learner.ema_model is not None
+        assert (train_dir / "bc_init_v14_test.pt").is_file()
+        assert (train_dir / "bc_aux_v14_test.pt").is_file()
+        assert (train_dir / "ckpt_u1.pt").is_file()
+        assert (train_dir / "best_det.pt").is_file()
+        assert (remote_dir / "bc_init_v14_test.pt").is_file()
+        assert (remote_dir / "bc_aux_v14_test.pt").is_file()
+        assert (remote_dir / "ckpt_u1.pt").is_file()
+
+    # Delete local files and verify remote resume + Stage-0 BC cache restore cleanly
+    (train_dir / "latest.pt").unlink()
+    (train_dir / "bc_init_v14_test.pt").unlink()
+    (train_dir / "bc_aux_v14_test.pt").unlink()
+    cfg2 = PPOConfig(
+        out_dir=str(train_dir),
+        sync_local_dir=str(remote_dir),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=3,
+        max_ticks=None,
+        inactivity_mode="none",
+        force_opening_play=True,
+        opponent="mixed",
+        opponent_mix=opp_mix,
+        search_d1_max_candidates=2,
+        search_d1_horizon_ticks=5,
+        everlight_device="cpu",
+        bc_aux_coef=0.045,
+        bc_aux_coef_end=0.025,
+        bc_aux_anneal_updates=3,
+        bc_aux_all_epochs=True,
+        bc_aux_max_chunks=8,
+        bc_aux_batch_chunks=2,
+        bc_aux_burn_in=4,
+        lr=3e-4,
+        lr_end=3e-5,
+        lr_schedule="cosine",
+        ema_decay=0.995,
+        p_win_coef=0.50,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=3,
+        num_minibatches=2,
+        update_epochs=2,
+        save_every_updates=1,
+        det_eval_interval=0,
+        max_wall_minutes=0.0,
+        bc_cache_init_name="bc_init_v14_test.pt",
+        bc_cache_aux_name="bc_aux_v14_test.pt",
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg2) as learner2:
+        assert learner2.try_resume() is True
+        assert learner2.update_step == 1
+        hist2 = learner2.train()
+        assert len(hist2) == 2
+        assert learner2._has_bc_aux is True
+        assert hist2[-1]["lr"] == pytest.approx(3e-5)
+
+    # Verify fresh run downloads cached Stage-0 BC & aux chunks without rerunning BC
+    fresh_dir = tmp_path / "v14_fresh_cached"
+    cfg_cached = PPOConfig(
+        out_dir=str(fresh_dir),
+        sync_local_dir=str(remote_dir),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=1,
+        num_minibatches=2,
+        update_epochs=1,
+        bc_warmstart=BCWarmstartConfig(enabled=True, episodes=20, epochs=5),
+        bc_aux_coef=0.045,
+        bc_aux_max_chunks=8,
+        bc_aux_batch_chunks=2,
+        bc_cache_init_name="bc_init_v14_test.pt",
+        bc_cache_aux_name="bc_aux_v14_test.pt",
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg_cached) as learner_c:
+        learner_c.prepare_initialization()
+        assert learner_c._has_bc_aux is True
+        assert (fresh_dir / "bc_init_v14_test.pt").is_file()
+        assert (fresh_dir / "bc_aux_v14_test.pt").is_file()
 

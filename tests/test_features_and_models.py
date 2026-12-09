@@ -16,10 +16,12 @@ from features.encoder import (
     EXTRA_PENDING_OFFSET,
     GLOBAL_SCALAR_DIM,
     GRID_BASE_CHANNELS,
+    OPP_TIER_DIM,
     OPP_TIER_OFFSET,
     PRIV_ABILITY_OFFSET,
     PRIV_ABILITY_SLOT_DIM,
     ObsEncoder,
+    encode_opp_tier,
 )
 from features.mirror import (
     mirror_actions_np,
@@ -356,12 +358,13 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert torch.allclose(d_orig.tile_logits[:, perm], d_perm.tile_logits, atol=1e-5)
         assert torch.allclose(d_perm.slot_logits[:, inv_perm], d_orig.slot_logits, atol=1e-5)
 
-        # Verify detach_v_obs=True blocks gradients from v_obs into GRU while training v_obs_head
+        # Verify detach_v_obs=True blocks gradients from v_obs & p_win_head into GRU
         model_det = DilatedResNetGRU(enc.card_stats_matrix, DilatedResNetGRUConfig.smoke()).train()
         assert model_det.config.detach_v_obs is True
         _, vo_det, _, _ = model_det.forward_step(t_in, model_det.init_hidden(1, "cpu"))
+        pw_logit_det = model_det.last_p_win_logit()
         model_det.zero_grad()
-        vo_det.pow(2).sum().backward()
+        (vo_det.pow(2).sum() + pw_logit_det.pow(2).sum()).backward()
         assert model_det.gru.weight_ih_l0.grad is None or torch.all(
             model_det.gru.weight_ih_l0.grad == 0.0
         )
@@ -369,12 +372,17 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert torch.any(model_det.critic_head.v_obs_head[0].weight.grad != 0.0)
         assert model_det.critic_head.v_obs_head[1].weight.grad is not None
         assert torch.any(model_det.critic_head.v_obs_head[1].weight.grad != 0.0)
+        assert model_det.critic_head.p_win_head[1].weight.grad is not None
+        assert torch.any(model_det.critic_head.p_win_head[1].weight.grad != 0.0)
 
-        # Verify opponent-tier one-hot in priv_scalars alters V_full while preserving Actor & V_obs
+        # Verify 5-tier opponent one-hot alters V_full while preserving Actor & V_obs
+        assert OPP_TIER_DIM == 5
+        assert encode_opp_tier("everlight") == 3
+        assert encode_opp_tier("self_snapshot") == 4
         batch_t0 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=0)
-        batch_t1 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=1)
+        batch_t1 = enc.encode_batch(obs0, mask0, opp_obs=obs1, opp_tier=3)
         assert batch_t0.priv_scalars[0, OPP_TIER_OFFSET] == 1.0
-        assert batch_t1.priv_scalars[0, OPP_TIER_OFFSET + 1] == 1.0
+        assert batch_t1.priv_scalars[0, OPP_TIER_OFFSET + 3] == 1.0
         model_sens.eval()
         with torch.no_grad():
             dt0, vot0, vft0, _ = model_sens.forward_step(

@@ -27,6 +27,60 @@ DEFAULT_FIRSTLIGHT_DIR = Path(__file__).resolve().parent.parent / "third_party" 
 DEFAULT_EVERLIGHT_CHECKPOINT = (
     DEFAULT_FIRSTLIGHT_DIR / "checkpoints" / "Everlight" / "v15-general-il100-kl5e-2-v80.pt"
 )
+_BATCH_SERVER_SCRIPT = Path(__file__).resolve().parent / "fl_batch_server.py"
+_KAGGLE_FIRSTLIGHT_CANDIDATES = (
+    Path("/kaggle/working/firstlight_everlight_v15"),
+    Path("/kaggle/input/firstlight-everlight-v15"),
+    Path("/kaggle/input/datasets/izyghk/firstlight-everlight-v15"),
+)
+
+
+def resolve_firstlight_paths(
+    firstlight_dir: str | Path | None = None,
+    checkpoint: str | Path | None = None,
+) -> tuple[Path, Path]:
+    """Locate FirstLight_CR root and Everlight checkpoint across local and Kaggle layouts."""
+    root_cand: Path | None = None
+    if firstlight_dir:
+        p = Path(firstlight_dir).expanduser().resolve()
+        if p.is_dir():
+            root_cand = p
+    if root_cand is None and os.environ.get("FIRSTLIGHT_DIR"):
+        p = Path(os.environ["FIRSTLIGHT_DIR"]).expanduser().resolve()
+        if p.is_dir():
+            root_cand = p
+    if root_cand is None:
+        for cand in _KAGGLE_FIRSTLIGHT_CANDIDATES:
+            if (cand / "native_runner").is_dir():
+                root_cand = cand
+                break
+    if root_cand is None:
+        root_cand = DEFAULT_FIRSTLIGHT_DIR
+
+    ckpt_cand: Path | None = None
+    if checkpoint:
+        p = Path(checkpoint).expanduser().resolve()
+        if p.is_file():
+            ckpt_cand = p
+    if ckpt_cand is None and os.environ.get("EVERLIGHT_CHECKPOINT"):
+        p = Path(os.environ["EVERLIGHT_CHECKPOINT"]).expanduser().resolve()
+        if p.is_file():
+            ckpt_cand = p
+    if ckpt_cand is None:
+        for base in (root_cand, *_KAGGLE_FIRSTLIGHT_CANDIDATES, DEFAULT_FIRSTLIGHT_DIR):
+            for rel in (
+                Path("checkpoints/Everlight/v15-general-il100-kl5e-2-v80.pt"),
+                Path("v15-general-il100-kl5e-2-v80.pt"),
+            ):
+                cand = base / rel
+                if cand.is_file():
+                    ckpt_cand = cand.resolve()
+                    break
+            if ckpt_cand is not None:
+                break
+    if ckpt_cand is None:
+        ckpt_cand = DEFAULT_EVERLIGHT_CHECKPOINT
+    return root_cand.resolve(), ckpt_cand.resolve()
 
 TOWER_TROOP_NAME_TO_ID: dict[str, int] = {
     "King_PrincessTowers": 159_000_000,
@@ -946,6 +1000,162 @@ class FirstLightPolicyOpponent:
                 self._proc = None
 
     def __enter__(self) -> FirstLightPolicyOpponent:
+        self.start_process()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class FirstLightBatchedPolicyOpponent:
+    """Multi-session GPU-batched subprocess runner wrapping `teachers/fl_batch_server.py`."""
+
+    def __init__(
+        self,
+        checkpoint: str | Path | None = None,
+        *,
+        firstlight_dir: str | Path | None = None,
+        python_executable: str | Path | None = None,
+        device: str = "cpu",
+        sample: bool = False,
+        fp16: bool | None = None,
+    ) -> None:
+        fl_root, ckpt_path = resolve_firstlight_paths(firstlight_dir, checkpoint)
+        self.firstlight_dir = fl_root
+        self.checkpoint = ckpt_path
+        self.python_executable = str(python_executable or sys.executable)
+        self.device = str(device)
+        self.sample = bool(sample)
+        self.fp16 = (self.device.startswith("cuda")) if fp16 is None else bool(fp16)
+        self._proc: subprocess.Popen[str] | None = None
+        self.inference_ms_history: list[float] = []
+        self.first_decision_tick = 90
+        self._active_sessions: set[str] = set()
+
+    def start_process(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        cmd = [
+            self.python_executable,
+            str(_BATCH_SERVER_SCRIPT),
+            "--checkpoint",
+            str(self.checkpoint),
+            "--device",
+            self.device,
+        ]
+        if self.sample:
+            cmd.append("--sample")
+        if self.fp16 and self.device.startswith("cuda"):
+            cmd.append("--fp16")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.firstlight_dir)
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.firstlight_dir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+
+    def _rpc(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("fl_batch_server process is not running")
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            err = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"fl_batch_server exited unexpectedly: {err}")
+        resp = json.loads(line)
+        if not resp.get("ok"):
+            raise RuntimeError(f"fl_batch_server error: {resp.get('error')}")
+        return resp
+
+    def start_session(
+        self,
+        session_id: str,
+        adapter: CrforgeToFirstLightAdapter,
+        seat_obs: np.ndarray,
+        seat_mask: np.ndarray,
+    ) -> dict[str, Any]:
+        self.start_process()
+        resp = self._rpc(
+            {
+                "op": "start",
+                "session_id": str(session_id),
+                "episode": adapter.build_episode_config(),
+                "observation": adapter.build_observation(seat_obs, seat_mask),
+                "initial_elixir": adapter.initial_elixir(seat_obs),
+            }
+        )
+        self._active_sessions.add(str(session_id))
+        return resp
+
+    def end_session(self, session_id: str) -> None:
+        sid = str(session_id)
+        if sid not in self._active_sessions:
+            return
+        self._active_sessions.discard(sid)
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._rpc({"op": "end", "session_id": sid})
+            except Exception:
+                pass
+
+    def step_batch(
+        self,
+        items: Sequence[tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]],
+    ) -> list[int]:
+        """Step multiple active Everlight sessions in a single batched GPU/CPU forward pass."""
+        if not items:
+            return []
+        self.start_process()
+        rpc_items: list[dict[str, Any]] = []
+        for sid, adapter, seat_obs, seat_mask in items:
+            obs_dict = adapter.build_observation(seat_obs, seat_mask)
+            mode = "observe" if int(obs_dict["tick"]) < self.first_decision_tick else "act"
+            rpc_items.append(
+                {
+                    "session_id": str(sid),
+                    "observation": obs_dict,
+                    "mode": mode,
+                }
+            )
+        resp = self._rpc({"op": "act_batch", "items": rpc_items})
+        if "inference_ms" in resp:
+            self.inference_ms_history.append(float(resp["inference_ms"]))
+        results = resp.get("results") or []
+        out_actions: list[int] = []
+        for (_, adapter, seat_obs, seat_mask), res in zip(items, results, strict=True):
+            acts = res.get("actions") or ()
+            if not acts:
+                adapter.stats.decisions += 1
+                out_actions.append(adapter.schema.wait)
+            else:
+                out_actions.append(adapter.action_to_crforge(acts, seat_obs, seat_mask))
+        return out_actions
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    try:
+                        self._rpc({"op": "end"})
+                    except Exception:
+                        pass
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
+            finally:
+                self._proc = None
+                self._active_sessions.clear()
+
+    def __enter__(self) -> FirstLightBatchedPolicyOpponent:
         self.start_process()
         return self
 

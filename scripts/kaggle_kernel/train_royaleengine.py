@@ -1,8 +1,9 @@
-"""Headless Kaggle GPU kernel script to pull RoyaleEngine and run Phase 1 PPO training."""
+"""Headless Kaggle GPU kernel script to pull RoyaleEngine and run Phase 2 DDP training."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -109,6 +110,28 @@ def _locate_prebuilt_crforge() -> Path:
     return prebuilt_root
 
 
+def _locate_firstlight_everlight() -> Path | None:
+    candidates = [
+        Path("/kaggle/input/firstlight-everlight-v15"),
+        Path("/kaggle/input/datasets/izyghk/firstlight-everlight-v15"),
+    ]
+    dataset_dir = next((p for p in candidates if p.exists()), None)
+    if dataset_dir is None:
+        return None
+    if (dataset_dir / "native_runner").is_dir():
+        return dataset_dir
+
+    archive = dataset_dir / "firstlight-everlight-v15.tar.gz"
+    if not archive.is_file():
+        return None
+    fl_root = Path("/kaggle/working/firstlight_everlight_v15")
+    if not (fl_root / "native_runner").is_dir():
+        fl_root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(fl_root)
+    return fl_root
+
+
 def _ensure_java_21() -> None:
     proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
     if 'version "21.' not in proc.stderr + proc.stdout:
@@ -130,6 +153,14 @@ def main() -> int:
     os.environ["CRFORGE_PYTHON"] = str(prebuilt_root / "python")
     print("CRFORGE_INSTALL =", os.environ["CRFORGE_INSTALL"], flush=True)
     print("CRFORGE_TABLES  =", os.environ["CRFORGE_TABLES"], flush=True)
+
+    fl_root = _locate_firstlight_everlight()
+    if fl_root is not None:
+        os.environ["FIRSTLIGHT_DIR"] = str(fl_root)
+        ckpt_p = fl_root / "checkpoints" / "Everlight" / "v15-general-il100-kl5e-2-v80.pt"
+        if ckpt_p.is_file():
+            os.environ["EVERLIGHT_CHECKPOINT"] = str(ckpt_p)
+        print("FIRSTLIGHT_DIR  =", os.environ["FIRSTLIGHT_DIR"], flush=True)
 
     _ensure_java_21()
 
@@ -165,28 +196,40 @@ def main() -> int:
     gpu_names = [torch.cuda.get_device_name(i) for i in range(n_gpus)]
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
-    cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase1_smoke.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase1_smoke_v13")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/smoke_v13")
+    cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2_hog26_2p4m.yaml")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2_hog26_2p4m_v14")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2_hog26_2p4m_v14")
     should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
     use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()
     use_ddp = (n_gpus >= 2) and (use_ddp_env not in ("0", "false", "no"))
+    max_frames_per_mb = int(os.environ.get("ROYALE_MAX_FRAMES_PER_MB", "1152"))
 
     cfg_path = workdir / cfg_rel
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     cfg["device"] = "cuda" if n_gpus > 0 else "cpu"
-    if use_ddp:
-        env_sec = dict(cfg.get("env") or {})
-        ppo_sec = dict(cfg.get("ppo") or {})
-        if int(env_sec.get("num_envs", 32)) // n_gpus < 32:
-            ppo_sec["num_minibatches"] = max(1, int(ppo_sec.get("num_minibatches", 2)) // n_gpus)
-            cfg["ppo"] = ppo_sec
+
+    env_sec = dict(cfg.get("env") or {})
+    ppo_sec = dict(cfg.get("ppo") or {})
+    ranks = n_gpus if use_ddp else 1
+    local_envs = max(1, int(env_sec.get("num_envs", 48)) // ranks)
+    steps_per_rollout = int(ppo_sec.get("steps_per_rollout", 192))
+    per_rank_frames = local_envs * steps_per_rollout
+    min_mb = max(1, math.ceil(per_rank_frames / max(1, max_frames_per_mb)))
+    ppo_sec["num_minibatches"] = max(int(ppo_sec.get("num_minibatches", 4)), min_mb)
+    cfg["ppo"] = ppo_sec
+    print(
+        f"Minibatch guardrail: ranks={ranks}, local_envs={local_envs}, "
+        f"frames/rank={per_rank_frames}, num_minibatches={ppo_sec['num_minibatches']} "
+        f"(<= {max_frames_per_mb} frames/mb)",
+        flush=True,
+    )
+
     sync_cfg = dict(cfg.get("checkpoint_sync") or {})
     sync_cfg["sync_backend"] = "hf"
     sync_cfg["sync_hf_repo_id"] = hf_repo_id
     sync_cfg["sync_prefix"] = sync_prefix
-    sync_cfg["sync_interval_minutes"] = 5.0
+    sync_cfg["sync_interval_minutes"] = 10.0
     cfg["checkpoint_sync"] = sync_cfg
 
     run_cfg_path = Path(f"/kaggle/working/kaggle_{run_name}.yaml")

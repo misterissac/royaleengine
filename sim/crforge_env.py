@@ -162,6 +162,12 @@ class CrforgeVecEnv:
         self._prev_full_bar_ms = np.full((self.num_envs, 2), 28_000.0, dtype=np.float32)
         self._prev_play_open = np.zeros((self.num_envs, 2), dtype=np.int32)
         self._closed = False
+        self.env_decks0: list[list[str]] = [[] for _ in range(self.num_envs)]
+        self.env_decks1: list[list[str]] = [[] for _ in range(self.num_envs)]
+        self.env_slots0: list[list[int]] = [[0] * 8 for _ in range(self.num_envs)]
+        self.env_slots1: list[list[int]] = [[0] * 8 for _ in range(self.num_envs)]
+        self.env_towers0: list[str] = ["King_PrincessTowers"] * self.num_envs
+        self.env_towers1: list[str] = ["King_PrincessTowers"] * self.num_envs
 
         self._episode_counter = np.zeros(self.num_envs, dtype=np.int64)
         self._opening_starter = np.zeros(self.num_envs, dtype=np.int32)
@@ -418,6 +424,7 @@ class CrforgeVecEnv:
         self.vb.reset(
             seeds, deck0, deck1, slots0=slots0, slots1=slots1, setup0=setup0, setup1=setup1
         )
+        self._record_env_lineups(deck0, deck1, slots0, slots1, setup0, setup1)
         self._resetting.fill(False)
         self._stall_decisions.fill(0)
         self.delay_buffer.reset_all()
@@ -425,6 +432,50 @@ class CrforgeVecEnv:
         self._init_opening_envs(None)
         self._refresh_effective_masks()
         return self.vb.observations, self.masks
+
+    def _record_env_lineups(
+        self,
+        deck0: Sequence[str] | Sequence[Sequence[str]],
+        deck1: Sequence[str] | Sequence[Sequence[str]],
+        slots0: Sequence[int] | Sequence[Sequence[int]] | None,
+        slots1: Sequence[int] | Sequence[Sequence[int]] | None,
+        setup0: SideSetup | Sequence[SideSetup | None] | None,
+        setup1: SideSetup | Sequence[SideSetup | None] | None,
+    ) -> None:
+        def _expand_decks(d: Sequence[str] | Sequence[Sequence[str]]) -> list[list[str]]:
+            if len(d) > 0 and isinstance(d[0], (list, tuple)):
+                return [list(x) for x in d]  # type: ignore[arg-type]
+            return [list(d) for _ in range(self.num_envs)]  # type: ignore[arg-type]
+
+        def _expand_slots(sl: Sequence[int] | Sequence[Sequence[int]] | None) -> list[list[int]]:
+            if sl is None:
+                return [[0] * 8 for _ in range(self.num_envs)]
+            if len(sl) > 0 and isinstance(sl[0], (list, tuple)):
+                return [[int(v) for v in x] for x in sl]  # type: ignore[union-attr]
+            return [[int(v) for v in sl] for _ in range(self.num_envs)]  # type: ignore[arg-type]
+
+        def _expand_towers(st: SideSetup | Sequence[SideSetup | None] | None) -> list[str]:
+            if st is None:
+                return ["King_PrincessTowers"] * self.num_envs
+            if isinstance(st, SideSetup):
+                t_name = str(getattr(st, "towers", "King_PrincessTowers") or "King_PrincessTowers")
+                return [t_name] * self.num_envs
+            out: list[str] = []
+            for item in st:
+                t_name = (
+                    str(getattr(item, "towers", "King_PrincessTowers") or "King_PrincessTowers")
+                    if item is not None
+                    else "King_PrincessTowers"
+                )
+                out.append(t_name)
+            return out
+
+        self.env_decks0 = _expand_decks(deck0)
+        self.env_decks1 = _expand_decks(deck1)
+        self.env_slots0 = _expand_slots(slots0)
+        self.env_slots1 = _expand_slots(slots1)
+        self.env_towers0 = _expand_towers(setup0)
+        self.env_towers1 = _expand_towers(setup1)
 
     def reset_from_pool(
         self,

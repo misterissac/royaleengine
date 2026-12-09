@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from crforge_env import LadderConfig, SideSetup, VectorBattle
 
-from features.card_stats import CardStatsTable
+from features.card_stats import CardStatsTable, hero_or_evo_base_name
 from features.encoder import ObsEncoder
 from features.mirror import mirror_actions_np, mirror_encoder_batch_np
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
@@ -115,7 +115,7 @@ class PolicyWrapper:
         callable_fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int] | None = None,
         device: str | torch.device = "cpu",
         deterministic: bool = True,
-        mirror_average: bool = False,
+        mirror_average: bool = True,
         tables_dir: str | Path | None = None,
     ) -> None:
         self.backend = backend
@@ -135,6 +135,7 @@ class PolicyWrapper:
         self._hx_np: np.ndarray | None = None
         self._hx_mir_np: np.ndarray | None = None
         self.last_v_obs: float | None = None
+        self.last_p_win: float | None = None
 
         if self.backend == "onnx":
             try:
@@ -154,7 +155,7 @@ class PolicyWrapper:
         *,
         device: str = "cpu",
         deterministic: bool = True,
-        mirror_average: bool = False,
+        mirror_average: bool = True,
     ) -> PolicyWrapper:
         return cls(
             "torch",
@@ -170,7 +171,7 @@ class PolicyWrapper:
         onnx_path: str | Path,
         *,
         deterministic: bool = True,
-        mirror_average: bool = False,
+        mirror_average: bool = True,
     ) -> PolicyWrapper:
         return cls(
             "onnx",
@@ -186,7 +187,7 @@ class PolicyWrapper:
         *,
         device: str = "cpu",
         deterministic: bool = True,
-        mirror_average: bool = False,
+        mirror_average: bool = True,
     ) -> PolicyWrapper:
         return cls(
             "torch",
@@ -236,6 +237,7 @@ class PolicyWrapper:
     def reset_state(self) -> None:
         """Reset recurrent hidden state at the start of an episode."""
         self.last_v_obs = None
+        self.last_p_win = None
         if self.backend == "torch" and self._model is not None:
             self._hx_torch = self._model.init_hidden(1, self.device)
             self._hx_mir_torch = self._model.init_hidden(1, self.device)
@@ -290,6 +292,7 @@ class PolicyWrapper:
                 dist, v_obs, _, next_hx = self._model.forward_step(
                     t_batch, self._hx_torch, include_critic_full=False
                 )
+                p_win0 = float(self._model.last_p_win().item())
                 if self.mirror_average:
                     mir_batch = mirror_encoder_batch_np(batch)
                     dist_mir, v_obs_mir, _, next_hx_mir = self._model.forward_step(
@@ -297,9 +300,11 @@ class PolicyWrapper:
                         self._hx_mir_torch,
                         include_critic_full=False,
                     )
+                    p_win1 = float(self._model.last_p_win().item())
                     self._hx_torch = next_hx
                     self._hx_mir_torch = next_hx_mir
                     self.last_v_obs = 0.5 * (float(v_obs.item()) + float(v_obs_mir.item()))
+                    self.last_p_win = 0.5 * (p_win0 + p_win1)
                     lp0 = self._model.action_head.flat_log_probs(dist)[0].cpu().numpy().astype(
                         np.float64
                     )
@@ -328,6 +333,7 @@ class PolicyWrapper:
                     act = int(act_t.item())
             self._hx_torch = next_hx
             self.last_v_obs = float(v_obs.item())
+            self.last_p_win = p_win0
             return act
 
         # ONNX Runtime inference
@@ -640,6 +646,42 @@ def run_gauntlet(
     )
 
 
+def _greedy_actions_with_mirror_avg(
+    model: DilatedResNetGRU,
+    enc: Any,
+    hx_orig: torch.Tensor,
+    hx_mir: torch.Tensor | None,
+    device: torch.device,
+    amp_enabled: bool,
+    mirror_average: bool,
+) -> tuple[np.ndarray, torch.Tensor, torch.Tensor | None]:
+    """Run deterministic policy forward pass (optionally mirror-averaged) for a batch."""
+    with torch.no_grad():
+        with torch.autocast(device_type=device.type, enabled=amp_enabled):
+            dist, _, _, next_hx = model.forward_step(
+                enc.to_torch(device), hx_orig, include_critic_full=False
+            )
+            if not mirror_average or hx_mir is None:
+                acts = model.action_head.greedy(dist).cpu().numpy().astype(np.int32)
+                return acts, next_hx.float(), hx_mir
+
+            mir_enc = mirror_encoder_batch_np(enc)
+            dist_mir, _, _, next_hx_mir = model.forward_step(
+                mir_enc.to_torch(device), hx_mir, include_critic_full=False
+            )
+        lp0 = model.action_head.flat_log_probs(dist).cpu().numpy().astype(np.float64)
+        lp1 = model.action_head.flat_log_probs(dist_mir).cpu().numpy().astype(np.float64)
+    bsz = lp0.shape[0]
+    acts = np.zeros(bsz, dtype=np.int32)
+    for k_idx in range(bsz):
+        p_avg = 0.5 * (np.exp(lp0[k_idx]) + np.exp(lp1[k_idx][_MIRROR_ACTION_PERM]))
+        avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
+        acts[k_idx] = _hierarchical_greedy_from_flat_lp(
+            avg_lp, enc.type_mask[k_idx], enc.slot_mask[k_idx], enc.tile_mask[k_idx]
+        )
+    return acts, next_hx.float(), next_hx_mir.float()
+
+
 def run_fast_det_eval(
     model: DilatedResNetGRU,
     encoder: ObsEncoder,
@@ -655,10 +697,15 @@ def run_fast_det_eval(
     seed: int = 20_000,
     use_amp: bool = False,
     threads: int = 2,
+    mirror_average: bool = True,
+    d1_episodes: int = 0,
+    d1_max_candidates: int = 4,
+    d1_horizon_ticks: int = 10,
+    eval_micro_tests: bool = False,
     install: str | Path | None = None,
     tables: str | Path | None = None,
 ) -> dict[str, float]:
-    """Run a fast vectorized deterministic mini-gauntlet vs ScriptedBot & SearchTeacher(d=0)."""
+    """Run a fast vectorized deterministic mini-gauntlet vs Scripted, SearchTeacher, & drills."""
     from crforge_env import ScriptedBot
 
     from teachers.search_teacher import SearchTeacher
@@ -666,7 +713,8 @@ def run_fast_det_eval(
     ensure_java_home()
     inst, tbl = resolve_crforge_paths(install, tables)
     eps = max(1, int(episodes_per_opponent))
-    batch_envs = min(8, eps)
+    d1_eps = max(0, int(d1_episodes))
+    batch_envs = min(8, max(eps, d1_eps))
     use_chain = 0 < int(fast_chain_ticks) < int(decision_ticks)
     vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
     sub_steps = max(1, int(decision_ticks) // vb_ticks)
@@ -675,12 +723,26 @@ def run_fast_det_eval(
 
     was_training = model.training
     model.eval()
-    teacher = SearchTeacher(depth=0, card_stats=card_stats)
-    opponents: list[tuple[str, Any]] = [
-        ("scripted", ScriptedBot()),
-        ("search_d0", teacher),
+    teacher_d0 = SearchTeacher(depth=0, card_stats=card_stats)
+    teacher_d1 = (
+        SearchTeacher(
+            depth=1,
+            max_candidates=int(d1_max_candidates),
+            horizon_ticks=int(d1_horizon_ticks),
+            card_stats=card_stats,
+        )
+        if d1_eps > 0
+        else None
+    )
+    opponents: list[tuple[str, Any, int]] = [
+        ("scripted", ScriptedBot(), eps),
+        ("search_d0", teacher_d0, eps),
     ]
+    if teacher_d1 is not None:
+        opponents.append(("search_d1", teacher_d1, d1_eps))
+
     wr_by_opp: dict[str, float] = {}
+    hog_card_counts: dict[str, int] = {c: 0 for c in HOG_26_EQ.cards}
 
     try:
         with VectorBattle(
@@ -700,15 +762,20 @@ def run_fast_det_eval(
             s = vb.schema
             ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
             ab_slots = min(s.ability_slots, len(ab_cmd_idx))
+            hand_card_idx = np.asarray(s.header["hand_card"], dtype=np.int64)
+            vocab = vb.vocabulary
             winner_idx = s.info["winner"]
 
-            for opp_idx, (opp_name, opp_pol) in enumerate(opponents):
+            for opp_idx, (opp_name, opp_pol, opp_eps) in enumerate(opponents):
                 opp_bind = getattr(opp_pol, "bind", None)
                 if callable(opp_bind):
                     opp_bind(vb)
                 wins = 0
-                for start_ep in range(0, eps, batch_envs):
-                    n_chunk = min(batch_envs, eps - start_ep)
+                is_batched_d1 = opp_name == "search_d1"
+                track_cards = opp_name in ("scripted", "search_d0")
+
+                for start_ep in range(0, opp_eps, batch_envs):
+                    n_chunk = min(batch_envs, opp_eps - start_ep)
                     seeds_list: list[int] = []
                     d0_list: list[list[str]] = []
                     d1_list: list[list[str]] = []
@@ -753,6 +820,7 @@ def run_fast_det_eval(
                         setup1=st1_list,
                     )
                     hx = model.init_hidden(batch_envs, device)
+                    hx_mir = model.init_hidden(batch_envs, device) if mirror_average else None
                     done_ep = np.zeros(batch_envs, dtype=bool)
                     done_ep[n_chunk:] = True
                     tick_in_window = 0
@@ -765,31 +833,50 @@ def run_fast_det_eval(
                         if tick_in_window == 0:
                             cand_chain_cnt[active] = 0
                             cand_last_nw[active] = False
-                            for i in active:
-                                o_seat = 1 - int(cand_seats[i])
-                                full_actions[i, o_seat] = int(
-                                    opp_pol(
-                                        vb.observations[i, o_seat],
-                                        vb.masks[i, o_seat],
-                                        opp_rngs[i],
+                            if is_batched_d1:
+                                opp_seats_act = 1 - cand_seats[active]
+                                opp_acts = opp_pol.act_batch(vb, active, opp_seats_act, opp_rngs[0])
+                                for k_idx, i in enumerate(active):
+                                    full_actions[i, int(opp_seats_act[k_idx])] = int(
+                                        opp_acts[k_idx]
                                     )
-                                )
+                            else:
+                                for i in active:
+                                    o_seat = 1 - int(cand_seats[i])
+                                    full_actions[i, o_seat] = int(
+                                        opp_pol(
+                                            vb.observations[i, o_seat],
+                                            vb.masks[i, o_seat],
+                                            opp_rngs[i],
+                                        )
+                                    )
                             enc = encoder.encode_batch(
                                 vb.observations[active, cand_seats[active]],
                                 vb.masks[active, cand_seats[active]],
                             )
-                            with torch.no_grad():
-                                with torch.autocast(device_type=device.type, enabled=amp_enabled):
-                                    dist, _, _, next_hx = model.forward_step(
-                                        enc.to_torch(device),
-                                        hx[:, active],
-                                        include_critic_full=False,
-                                    )
-                                acts = model.action_head.greedy(dist).cpu().numpy().astype(np.int32)
-                            hx[:, active] = next_hx.float()
+                            acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
+                                model,
+                                enc,
+                                hx[:, active],
+                                hx_mir[:, active] if hx_mir is not None else None,
+                                device,
+                                amp_enabled,
+                                mirror_average,
+                            )
+                            hx[:, active] = next_hx
+                            if hx_mir is not None and next_hx_mir is not None:
+                                hx_mir[:, active] = next_hx_mir
                             for k_idx, i in enumerate(active):
                                 act_i = int(acts[k_idx])
-                                full_actions[i, int(cand_seats[i])] = act_i
+                                c_seat = int(cand_seats[i])
+                                full_actions[i, c_seat] = act_i
+                                if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
+                                    sl = (act_i - 1) // NUM_TILES
+                                    cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
+                                    if 0 <= cid < len(vocab):
+                                        cname = hero_or_evo_base_name(vocab[cid])
+                                        if cname in hog_card_counts:
+                                            hog_card_counts[cname] += 1
                                 if act_i != ACTION_WAIT:
                                     cand_last_nw[i] = True
                                     cand_chain_cnt[i] = 1
@@ -817,25 +904,31 @@ def run_fast_det_eval(
                                     vb.observations[ch_arr, cand_seats[ch_arr]],
                                     vb.masks[ch_arr, cand_seats[ch_arr]],
                                 )
-                                with torch.no_grad():
-                                    with torch.autocast(
-                                        device_type=device.type, enabled=amp_enabled
-                                    ):
-                                        dist_ch, _, _, next_hx_ch = model.forward_step(
-                                            enc_ch.to_torch(device),
-                                            hx[:, ch_arr],
-                                            include_critic_full=False,
-                                        )
-                                    acts_ch = (
-                                        model.action_head.greedy(dist_ch)
-                                        .cpu()
-                                        .numpy()
-                                        .astype(np.int32)
+                                acts_ch, next_hx_ch, next_hx_mir_ch = (
+                                    _greedy_actions_with_mirror_avg(
+                                        model,
+                                        enc_ch,
+                                        hx[:, ch_arr],
+                                        hx_mir[:, ch_arr] if hx_mir is not None else None,
+                                        device,
+                                        amp_enabled,
+                                        mirror_average,
                                     )
-                                hx[:, ch_arr] = next_hx_ch.float()
+                                )
+                                hx[:, ch_arr] = next_hx_ch
+                                if hx_mir is not None and next_hx_mir_ch is not None:
+                                    hx_mir[:, ch_arr] = next_hx_mir_ch
                                 for k_idx, i in enumerate(ch_arr):
                                     act_i = int(acts_ch[k_idx])
-                                    full_actions[i, int(cand_seats[i])] = act_i
+                                    c_seat = int(cand_seats[i])
+                                    full_actions[i, c_seat] = act_i
+                                    if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
+                                        sl = (act_i - 1) // NUM_TILES
+                                        cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
+                                        if 0 <= cid < len(vocab):
+                                            cname = hero_or_evo_base_name(vocab[cid])
+                                            if cname in hog_card_counts:
+                                                hog_card_counts[cname] += 1
                                     if act_i != ACTION_WAIT:
                                         cand_chain_cnt[i] += 1
                                     else:
@@ -849,17 +942,52 @@ def run_fast_det_eval(
                                 if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
                                     wins += 1
 
-                wr_by_opp[opp_name] = float(wins) / float(eps)
+                wr_by_opp[opp_name] = float(wins) / float(opp_eps)
     finally:
-        teacher.close()
+        teacher_d0.close()
+        if teacher_d1 is not None:
+            teacher_d1.close()
+
+    micro_pass_rate = 0.0
+    try:
+        if eval_micro_tests:
+            from eval.micro_tests import MicroTestSuite
+
+            suite = MicroTestSuite(install=inst, tables=tbl)
+            pol_micro = PolicyWrapper.from_model(
+                model,
+                device=str(device),
+                deterministic=True,
+                mirror_average=mirror_average,
+            )
+            micro_res = suite.run(pol_micro)
+            micro_pass_rate = float(micro_res.pass_rate)
+    finally:
         model.train(was_training)
 
     wr_s = wr_by_opp.get("scripted", 0.0)
     wr_t = wr_by_opp.get("search_d0", 0.0)
+    wr_d1 = wr_by_opp.get("search_d1", 0.0)
+    active_cards = sum(1 for v in hog_card_counts.values() if v > 0)
+    wr_score = (
+        (0.35 * wr_s + 0.25 * wr_t + 0.40 * wr_d1)
+        if d1_eps > 0
+        else (0.5 * wr_s + 0.5 * wr_t)
+    )
+    base_score = (0.80 * wr_score + 0.20 * micro_pass_rate) if eval_micro_tests else wr_score
+    composite_score = base_score + 0.05 * (float(active_cards) / float(len(HOG_26_EQ.cards)))
+
     return {
         "det_wr_scripted": wr_s,
         "det_wr_search_d0": wr_t,
+        "det_wr_search_d1": wr_d1,
         "det_min_wr": min(wr_s, wr_t),
         "det_mean_wr": 0.5 * (wr_s + wr_t),
-        "det_episodes": float(2 * eps),
+        "det_micro_pass_rate": micro_pass_rate,
+        "det_active_cards": float(active_cards),
+        "det_hog_plays": float(hog_card_counts.get("HogRider", 0)),
+        "det_eq_plays": float(hog_card_counts.get("Earthquake", 0)),
+        "det_log_plays": float(hog_card_counts.get("BarbLog", 0)),
+        "det_composite_score": composite_score,
+        "det_episodes": float(2 * eps + d1_eps),
     }

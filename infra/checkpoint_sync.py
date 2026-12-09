@@ -356,6 +356,17 @@ class CheckpointSyncer:
         if p.is_file():
             self.backend.upload_file(p, remote_name)
 
+    def download_auxiliary_file(self, remote_name: str, local_path: str | Path) -> bool:
+        """Download an auxiliary file from remote storage if present; returns True on success."""
+        p = Path(local_path).expanduser().resolve()
+        try:
+            if not self.backend.exists(remote_name):
+                return False
+            self.backend.download_file(remote_name, p)
+            return p.is_file()
+        except Exception:
+            return False
+
     def _load_manifest(self) -> list[CheckpointRecord]:
         raw = self.backend.read_text(MANIFEST_FILENAME)
         if not raw:

@@ -14,6 +14,7 @@ from teachers.fl_royale_adapter import (
     DEFAULT_EVERLIGHT_CHECKPOINT,
     DEFAULT_FIRSTLIGHT_DIR,
     CrforgeToFirstLightAdapter,
+    FirstLightBatchedPolicyOpponent,
     FirstLightCatalogIndex,
     FirstLightPolicyOpponent,
 )
@@ -337,3 +338,71 @@ def test_dual_champion_and_hero_ability_translation(
         mm_cid = fl_catalog.card_id("MightyMiner")
         entity_cids = {e["card_id"] for e in obs_dict["entities"]}
         assert knight_cid in entity_cids and mm_cid in entity_cids
+
+
+def test_everlight_batched_multisession_smoke(
+    crforge_paths, fl_catalog: FirstLightCatalogIndex
+) -> None:
+    """Verify multi-session batched Everlight subprocess (`act_batch`) on 2 concurrent envs."""
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present")
+    inst, tbl = crforge_paths
+    opp0 = META_OPPONENT_DECKS[0]
+    opp1 = META_OPPONENT_DECKS[1]
+    rng = np.random.default_rng(123)
+
+    with (
+        VectorBattle(
+            2,
+            1,
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(decision_ticks=10, max_ticks=6000),
+            jvm_args=default_jvm_args(),
+        ) as vb,
+        FirstLightBatchedPolicyOpponent(
+            DEFAULT_EVERLIGHT_CHECKPOINT, device="cpu", sample=True
+        ) as fl_batch,
+    ):
+        vb.reset(
+            [42, 43],
+            [list(HOG_26_EQ.cards), list(HOG_26_EQ.cards)],
+            [list(opp0.cards), list(opp1.cards)],
+            slots0=[list(HOG_26_EQ.slots), list(HOG_26_EQ.slots)],
+            slots1=[list(opp0.slots), list(opp1.slots)],
+        )
+        bot = ScriptedBot()
+        bot.bind(vb)
+
+        adapters = [
+            CrforgeToFirstLightAdapter(
+                fl_catalog,
+                vb.schema,
+                vb.vocabulary,
+                seat=0,
+                own_deck=HOG_26_EQ.cards,
+                own_slots=HOG_26_EQ.slots,
+                enemy_deck=opp.cards,
+                enemy_slots=opp.slots,
+                episode_id=f"batch-ep-{i}",
+                seed=42 + i,
+            )
+            for i, opp in enumerate((opp0, opp1))
+        ]
+        for i, ad in enumerate(adapters):
+            resp = fl_batch.start_session(f"env_{i}", ad, vb.observations[i, 0], vb.masks[i, 0])
+            assert resp["ok"] is True
+
+        for _ in range(70):
+            items = [
+                (f"env_{i}", adapters[i], vb.observations[i, 0], vb.masks[i, 0]) for i in range(2)
+            ]
+            fl_acts = fl_batch.step_batch(items)
+            for i in range(2):
+                vb.actions[i, 0] = fl_acts[i]
+                vb.actions[i, 1] = bot(vb.observations[i, 1], vb.masks[i, 1], rng)
+            vb.step()
+            assert vb.fault(0) is None and vb.fault(1) is None
+
+        assert sum(ad.stats.non_wait_actions for ad in adapters) > 0
+        assert sum(ad.stats.rejected_actions for ad in adapters) == 0

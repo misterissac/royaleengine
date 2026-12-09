@@ -276,6 +276,17 @@ class DilatedResNetGRU(nn.Module):
             priv_scalar_dim=PRIV_SCALAR_DIM,
             hidden_dim=c.critic_hidden,
         )
+        self._last_p_win_logit: torch.Tensor | None = None
+
+    def last_p_win_logit(self) -> torch.Tensor:
+        """Return raw `P_win(s_obs)` logit tensor from the most recent forward call."""
+        if self._last_p_win_logit is None:
+            raise RuntimeError("last_p_win_logit() called before forward_step/forward_sequence")
+        return self._last_p_win_logit
+
+    def last_p_win(self) -> torch.Tensor:
+        """Return calibrated `P_win(s_obs)` in `(0, 1)` from the most recent forward call."""
+        return torch.sigmoid(self.last_p_win_logit())
 
     def count_parameters(self, trainable_only: bool = True) -> int:
         """Total trainable (or all) scalar parameters."""
@@ -392,6 +403,8 @@ class DilatedResNetGRU(nn.Module):
             batch["tile_mask"],
             global_ctx=self._type_global_ctx(batch["global_scalars"]),
         )
+        obs_in = gru_out.detach() if self.config.detach_v_obs else gru_out
+        self._last_p_win_logit = self.critic_head.forward_p_win_logit(obs_in)
         if include_critic_full and "priv_scalars" in batch:
             priv_cards = self._encode_priv_cards(batch)
             v_full, v_obs = self.critic_head.forward_full(
@@ -401,9 +414,7 @@ class DilatedResNetGRU(nn.Module):
                 detach_v_obs=self.config.detach_v_obs,
             )
         else:
-            v_obs = self.critic_head.forward_obs(
-                gru_out.detach() if self.config.detach_v_obs else gru_out
-            )
+            v_obs = self.critic_head.forward_obs(obs_in)
             v_full = None
         return dist, v_obs, v_full, next_hx
 
@@ -483,6 +494,8 @@ class DilatedResNetGRU(nn.Module):
             flat_batch["tile_mask"],
             global_ctx=self._type_global_ctx(flat_batch["global_scalars"]),
         )
+        obs_in_flat = gru_out_flat.detach() if self.config.detach_v_obs else gru_out_flat
+        self._last_p_win_logit = self.critic_head.forward_p_win_logit(obs_in_flat)
         if include_critic_full and "priv_scalars" in flat_batch:
             priv_cards = self._encode_priv_cards(flat_batch)
             v_full, v_obs = self.critic_head.forward_full(
@@ -492,9 +505,7 @@ class DilatedResNetGRU(nn.Module):
                 detach_v_obs=self.config.detach_v_obs,
             )
         else:
-            v_obs = self.critic_head.forward_obs(
-                gru_out_flat.detach() if self.config.detach_v_obs else gru_out_flat
-            )
+            v_obs = self.critic_head.forward_obs(obs_in_flat)
             v_full = None
         return dist, v_obs, v_full, hx
 

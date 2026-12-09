@@ -1,4 +1,4 @@
-"""Asymmetric CTDE Dual Critic heads (full-state V_full + observable-only V_obs)."""
+"""Asymmetric CTDE Dual Critic heads (full-state V_full, observable V_obs, & calibrated P_win)."""
 
 from __future__ import annotations
 
@@ -45,6 +45,19 @@ class DualCriticHead(nn.Module):
         nn.init.orthogonal_(self.v_obs_head[5].weight, gain=0.1)
         nn.init.zeros_(self.v_obs_head[5].bias)
 
+        # Observable-only calibrated win-probability head (raw logits, trained via BCE)
+        p_win_hidden = min(max(hidden_dim // 2, 64), 96)
+        self.p_win_head = nn.Sequential(
+            nn.LayerNorm(gru_dim),
+            nn.Linear(gru_dim, p_win_hidden),
+            nn.SiLU(),
+            nn.Linear(p_win_hidden, p_win_hidden),
+            nn.SiLU(),
+            nn.Linear(p_win_hidden, 1),
+        )
+        nn.init.orthogonal_(self.p_win_head[5].weight, gain=0.1)
+        nn.init.zeros_(self.p_win_head[5].bias)
+
         # Privileged opponent feature encoder:
         # 2 hand pooled (mean, max) + 1 next + 1 queue_mean + 1 deck_mean + 2 ability_champ = 7
         priv_in_dim = priv_scalar_dim + 7 * card_feat_dim
@@ -66,6 +79,10 @@ class DualCriticHead(nn.Module):
     def forward_obs(self, gru_out: torch.Tensor) -> torch.Tensor:
         """Compute strictly observable value `v_obs` in `[-1, 1]` of shape `(B,)`."""
         return self.v_obs_head(gru_out).squeeze(-1)
+
+    def forward_p_win_logit(self, gru_out: torch.Tensor) -> torch.Tensor:
+        """Compute strictly observable win-probability logit of shape `(B,)`."""
+        return self.p_win_head(gru_out).squeeze(-1)
 
     def forward_full(
         self,

@@ -74,8 +74,9 @@ def test_replay_export_gauntlet_and_oci_daemon_end_to_end(tmp_path, crforge_path
     ckpt_path = train_dir / "latest.pt"
     assert ckpt_path.is_file()
 
-    # 2. Replay export with PolicyWrapper (captures win_prob_seat0 from V_obs)
+    # 2. Replay export with PolicyWrapper (captures p_win_seat0 + mirror_average default)
     pol_wrap = PolicyWrapper.from_checkpoint(ckpt_path, device="cpu", deterministic=True)
+    assert pol_wrap.mirror_average is True
     rep_res = record_match_replay(
         pol_wrap,
         ScriptedBot(),
@@ -90,6 +91,7 @@ def test_replay_export_gauntlet_and_oci_daemon_end_to_end(tmp_path, crforge_path
     analysis = json.loads(rep_res.analysis_path.read_text(encoding="utf-8"))
     assert len(analysis["timeline"]) == rep_res.decisions
     assert all(0.0 <= row["win_prob_seat0"] <= 1.0 for row in analysis["timeline"])
+    assert all(0.0 < row["p_win_seat0"] < 1.0 for row in analysis["timeline"])
 
     # Verify exported replay.json loads cleanly via SnapshotManager.resync_from_replay
     replay_doc = json.loads(rep_res.replay_path.read_text(encoding="utf-8"))

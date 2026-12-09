@@ -1,4 +1,4 @@
-# Production Phase 1 Backbone A (~2.42M params, v13) configuration for Kaggle 2x T4 GPU
+# Production Phase 1/2 Backbone A (~2.42M params, v14) configuration for Kaggle 2x T4 GPU
 out_dir: "runs/phase1_default"
 device: "auto"
 seed: 42
@@ -14,6 +14,14 @@ opponent_curriculum:
       scripted: 0.30
       search_d0: 0.35
       self_snapshot: 0.25
+  - min_update: 300
+    mix:
+      random: 0.05
+      scripted: 0.15
+      search_d0: 0.25
+      search_d1: 0.15
+      everlight: 0.15
+      self_snapshot: 0.25
 random_cap_wr_threshold: 0.95
 random_cap_prob: 0.10
 snapshot_interval_updates: 25
@@ -21,7 +29,7 @@ max_snapshots: 8
 mirror_prob: 0.0
 mirror_augment: true
 mirror_kl_coef: 0.12
-mirror_kl_tile_weight: 0.40
+mirror_kl_tile_weight: 0.30
 mirror_kl_tile_mode: "logit_mse"
 mirror_kl_epochs: 0
 mirror_kl_mb_stride: 1
@@ -41,10 +49,15 @@ bc_aux_coef: 0.045
 bc_aux_coef_end: 0.025
 bc_aux_anneal_updates: 400
 bc_aux_interval: 1
+bc_aux_all_epochs: true
 bc_aux_max_chunks: 128
 bc_aux_batch_chunks: 8
 bc_aux_sb_weight: 1.75
 bc_aux_sb_cap: 0.65
+bc_aux_spell_quota: 0.40
+bc_aux_wb_quota: 0.20
+bc_aux_spell_weight: 3.0
+bc_aux_wb_weight: 1.5
 bc_aux_type_weight: 0.0
 bc_aux_tile_weight: 0.2
 bc_aux_burn_in: 8
@@ -96,11 +109,12 @@ bc_warmstart:
   batch_episodes: 16
   seq_len: 32
   mirror_augment: true
-  bc_mirror_logit_mse_coef: 0.025
+  bc_mirror_logit_mse_coef: 0.015
   bc_mirror_tile_peak_weight: 0.10
-  bc_mirror_tile_weight: 0.30
+  bc_mirror_tile_weight: 0.25
+  p_win_coef: 0.50
   teacher_depth: 0
-  teacher_d1_prob: 0.25
+  teacher_d1_prob: 0.40
   opponent_mix:
     random: 0.30
     scripted: 0.45
@@ -122,12 +136,15 @@ ppo:
   gamma: 0.998
   gae_lambda: 0.97
   lr: 3.0e-4
-  lr_end: 1.0e-4
+  lr_end: 3.0e-5
+  lr_schedule: "cosine"
+  ema_decay: 0.995
   tile_prior_lr_scale: 0.50
   clip_coef: 0.2
   value_clip_coef: 0.0
   vf_coef: 0.5
   v_obs_coef: 0.50
+  p_win_coef: 0.50
   entropy_coef_start: 0.008
   entropy_coef_end: 0.0015
   ent_slot_weight: 0.50
@@ -155,7 +172,11 @@ checkpoint_sync:
   sync_primary_metric: "wr100_min_st"
   keep_top_k: 3
   milestone_interval: 1000
-  save_every_updates: 20
+  save_every_updates: 25
   det_eval_interval: 25
   det_eval_episodes: 24
-  best_det_min_update: 100
+  det_eval_mirror_average: true
+  det_eval_d1_episodes: 12
+  best_det_min_update: 200
+  max_wall_minutes: 630.0
+  milestone_updates: [300, 600]

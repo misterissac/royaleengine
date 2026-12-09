@@ -37,6 +37,11 @@ def _extract_v_obs(policy: Any) -> float | None:
     return None if val is None else float(val)
 
 
+def _extract_p_win(policy: Any) -> float | None:
+    val = getattr(policy, "last_p_win", None)
+    return None if val is None else float(val)
+
+
 def record_match_replay(
     policy0: Any,
     policy1: Any,
@@ -171,6 +176,13 @@ def record_match_replay(
             if is_macro or queried0 or queried1:
                 v0 = _extract_v_obs(policy0)
                 v1 = _extract_v_obs(policy1)
+                p0 = _extract_p_win(policy0)
+                p1 = _extract_p_win(policy1)
+                win_prob0 = (
+                    round(p0, 4)
+                    if p0 is not None
+                    else (None if v0 is None else round(0.5 * (v0 + 1.0), 4))
+                )
                 tick = int(s.field(obs0, "tick"))
                 timeline.append(
                     {
@@ -178,8 +190,10 @@ def record_match_replay(
                         "tick": tick,
                         "time_s": round(tick * 0.05, 2),
                         "v_obs_seat0": None if v0 is None else round(v0, 4),
-                        "win_prob_seat0": None if v0 is None else round(0.5 * (v0 + 1.0), 4),
+                        "p_win_seat0": None if p0 is None else round(p0, 4),
+                        "win_prob_seat0": win_prob0,
                         "v_obs_seat1": None if v1 is None else round(v1, 4),
+                        "p_win_seat1": None if p1 is None else round(p1, 4),
                         "elixir_0": round(float(s.field(obs0, "elixir")) / elixir_scale, 2),
                         "enemy_elixir_est_0": round(
                             float(s.field(obs0, "enemy_elixir")) / elixir_scale, 2

@@ -10,6 +10,7 @@
   "enable_internet": true,
   "dataset_sources": [
     "izyghk/crforge-prebuilt-17456",
+    "izyghk/firstlight-everlight-v15",
     "izyghk/royaleengine-secrets"
   ],
   "competition_sources": [],

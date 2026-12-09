@@ -118,6 +118,7 @@ class BCWarmstartConfig:
     seq_len: int = 32
     value_coef: float = 0.5
     v_obs_coef: float = 0.5
+    p_win_coef: float = 0.50
     type_loss_weight: float = 2.0
     slot_loss_weight: float = 1.5
     tile_loss_weight: float = 0.25
@@ -125,14 +126,14 @@ class BCWarmstartConfig:
     slot_label_smoothing: float = 0.05
     max_grad_norm: float = 2.0
     mirror_augment: bool = True
-    bc_mirror_logit_mse_coef: float = 0.0
+    bc_mirror_logit_mse_coef: float = 0.015
     bc_mirror_tile_peak_weight: float = 0.10
-    bc_mirror_tile_weight: float = 0.30
+    bc_mirror_tile_weight: float = 0.25
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
     teacher_depth: int = 0
-    teacher_d1_prob: float = 0.0
+    teacher_d1_prob: float = 0.40
     use_meta_pool: bool = True
 
     # Environment defaults (overridden by PPOConfig when triggered inside PPO warm-start)
@@ -225,6 +226,10 @@ def _episode_from_buffer(
         "win" if winner == own_seat else ("loss" if winner == (1 - own_seat) else "draw")
     )
     ep["won"] = 1.0 if winner == own_seat else 0.0
+    ep_outcome_target = (
+        1.0 if winner == own_seat else (0.0 if winner == (1 - own_seat) else 0.5)
+    )
+    ep["outcomes"] = np.full(t_len, ep_outcome_target, dtype=np.float32)
     return ep
 
 
@@ -254,6 +259,8 @@ def mirror_episode(ep: dict[str, Any]) -> dict[str, Any]:
     mirrored["opp_kind"] = ep["opp_kind"]
     mirrored["outcome"] = ep["outcome"]
     mirrored["won"] = ep["won"]
+    if "outcomes" in ep:
+        mirrored["outcomes"] = np.array(ep["outcomes"], copy=True)
     return mirrored
 
 
@@ -746,6 +753,7 @@ def _extract_stream_chunk(
 
     chunk["actions"] = np.zeros((cur_t, bsz), dtype=np.int64)
     chunk["returns"] = np.zeros((cur_t, bsz), dtype=np.float32)
+    chunk["outcomes"] = np.zeros((cur_t, bsz), dtype=np.float32)
     chunk["dones"] = np.ones((cur_t, bsz), dtype=np.float32)
     chunk["valid"] = np.zeros((cur_t, bsz), dtype=bool)
 
@@ -781,6 +789,10 @@ def _extract_stream_chunk(
                     chunk[k][dst, b] = ep[k][src]
                 chunk["actions"][dst, b] = ep["actions"][src]
             chunk["returns"][dst, b] = ep["returns"][src]
+            if "outcomes" in ep:
+                chunk["outcomes"][dst, b] = ep["outcomes"][src]
+            else:
+                chunk["outcomes"][dst, b] = float(ep.get("won", 0.0))
             chunk["dones"][dst, b] = ep["dones"][src]
             chunk["valid"][dst, b] = ep["valid"][src]
             j += 1
@@ -806,9 +818,11 @@ def extract_bc_aux_chunks(
     max_chunks: int = 128,
     seed: int = 0,
     sb_cap_frac: float = 0.65,
+    spell_quota_frac: float = 0.40,
+    wincon_bldg_quota_frac: float = 0.20,
     burn_in: int = 0,
 ) -> list[dict[str, np.ndarray]]:
-    """Select compact BC chunks for PPO auxiliary replay (spells, buildings, and win-cons)."""
+    """Select compact BC chunks with stratified spell (>=40%) and wincon/bldg (>=20%) quotas."""
     if max_chunks <= 0 or not raw_episodes:
         return []
     sl = max(1, int(seq_len))
@@ -821,7 +835,9 @@ def extract_bc_aux_chunks(
     is_wincon_lut = np.asarray(card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
 
-    candidates: list[tuple[int, int, int, int, int, int, np.ndarray]] = []
+    candidates: list[
+        tuple[int, int, int, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]
+    ] = []
     cand_id = 0
     for ep_idx, ep in enumerate(raw_episodes):
         acts_ep = ep["actions"]
@@ -847,14 +863,25 @@ def extract_bc_aux_chunks(
                 is_spell_play[play_idx] = is_spell_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
                 is_wincon_play[play_idx] = is_wincon_lut[cids]
-            is_sb_play = is_spell_play | is_bldg_play | is_wincon_play
-            sb_score = int(
-                2 * int(is_spell_play[eff_burn_in:].sum())
-                + 2 * int(is_wincon_play[eff_burn_in:].sum())
-                + int(is_bldg_play[eff_burn_in:].sum())
-            )
+            is_wb_play = is_wincon_play | is_bldg_play
+            is_sb_play = is_spell_play | is_wb_play
+            spell_cnt = int(is_spell_play[eff_burn_in:].sum())
+            wb_cnt = int(is_wb_play[eff_burn_in:].sum())
             n_play = int(is_play_sl[eff_burn_in:].sum())
-            candidates.append((cand_id, ep_idx, t0, t1, sb_score, n_play, is_sb_play))
+            candidates.append(
+                (
+                    cand_id,
+                    ep_idx,
+                    t0,
+                    t1,
+                    spell_cnt,
+                    wb_cnt,
+                    n_play,
+                    is_spell_play,
+                    is_wb_play,
+                    is_sb_play,
+                )
+            )
             cand_id += 1
 
     if not candidates:
@@ -863,32 +890,48 @@ def extract_bc_aux_chunks(
     rng = np.random.default_rng(int(seed))
     perm = rng.permutation(len(candidates))
     shuffled = [candidates[int(i)] for i in perm]
-    sb_cands = sorted((c for c in shuffled if c[4] > 0), key=lambda c: c[4], reverse=True)
-    sb_cap = int(float(np.clip(sb_cap_frac, 0.0, 1.0)) * max_chunks)
-    selected: list[tuple[int, int, int, int, int, int, np.ndarray]] = list(sb_cands[:sb_cap])
+
+    spell_cands = sorted(
+        (c for c in shuffled if c[4] > 0), key=lambda c: (c[4], c[5]), reverse=True
+    )
+    spell_target = min(
+        max_chunks,
+        math.ceil(float(np.clip(spell_quota_frac, 0.0, 1.0)) * max_chunks),
+    )
+    selected = list(spell_cands[:spell_target])
     used = {c[0] for c in selected}
 
+    wb_cands = sorted(
+        (c for c in shuffled if c[0] not in used and c[5] > 0),
+        key=lambda c: c[5],
+        reverse=True,
+    )
+    wb_target = min(
+        max_chunks - len(selected),
+        math.ceil(float(np.clip(wincon_bldg_quota_frac, 0.0, 1.0)) * max_chunks),
+    )
+    selected.extend(wb_cands[:wb_target])
+    used = {c[0] for c in selected}
+
+    # Fill general troop chunks (up to remaining capacity)
     for c in shuffled:
         if len(selected) >= max_chunks:
             break
-        if c[0] not in used and c[4] == 0 and c[5] > 0:
-            selected.append(c)
-            used.add(c[0])
-    for c in sb_cands[sb_cap:]:
-        if len(selected) >= max_chunks:
-            break
-        if c[0] not in used:
-            selected.append(c)
-            used.add(c[0])
-    for c in shuffled:
-        if len(selected) >= max_chunks:
-            break
-        if c[0] not in used:
+        if c[0] not in used and c[4] == 0 and c[5] == 0 and c[6] > 0:
             selected.append(c)
             used.add(c[0])
 
+    # Backfill if fewer than max_chunks (prefer spell -> wincon/bldg -> any remaining)
+    for pool in (spell_cands, wb_cands, shuffled):
+        for c in pool:
+            if len(selected) >= max_chunks:
+                break
+            if c[0] not in used:
+                selected.append(c)
+                used.add(c[0])
+
     chunks: list[dict[str, np.ndarray]] = []
-    for _, ep_idx, t0, t1, _, _, is_sb_sl in selected:
+    for _, ep_idx, t0, t1, _, _, _, is_spell_sl, is_wb_sl, is_sb_sl in selected:
         ep = raw_episodes[ep_idx]
         cur_len = t1 - t0
         chunk: dict[str, np.ndarray] = {}
@@ -906,11 +949,17 @@ def extract_bc_aux_chunks(
         dones_arr[:cur_len] = ep["dones"][t0:t1]
         valid_arr = np.zeros(sl, dtype=bool)
         valid_arr[:cur_len] = ep["valid"][t0:t1]
+        spell_arr = np.zeros(sl, dtype=bool)
+        spell_arr[:cur_len] = is_spell_sl
+        wb_arr = np.zeros(sl, dtype=bool)
+        wb_arr[:cur_len] = is_wb_sl
         sb_arr = np.zeros(sl, dtype=bool)
         sb_arr[:cur_len] = is_sb_sl
         chunk["actions"] = acts_arr
         chunk["dones"] = dones_arr
         chunk["valid"] = valid_arr
+        chunk["is_spell_play"] = spell_arr
+        chunk["is_wincon_bldg_play"] = wb_arr
         chunk["is_sb_play"] = sb_arr
         chunks.append(chunk)
     return chunks
@@ -960,6 +1009,8 @@ def train_bc_warmstart(
     aux_max_chunks: int = 0,
     aux_seq_len: int | None = None,
     aux_sb_cap_frac: float = 0.65,
+    aux_spell_quota_frac: float = 0.40,
+    aux_wincon_bldg_quota_frac: float = 0.20,
     aux_burn_in: int = 0,
 ) -> dict[str, Any]:
     """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
@@ -1093,6 +1144,7 @@ def train_bc_warmstart(
             sum_mir = 0.0
             sum_vf = 0.0
             sum_vo = 0.0
+            sum_pwin = 0.0
             n_chunks = 0
 
             local_chunks = max(1, math.ceil(t_max / seq_len))
@@ -1113,12 +1165,14 @@ def train_bc_warmstart(
                 seq_obs = {k: torch.from_numpy(chunk[k]).to(dev) for k in _ENCODER_KEYS}
                 acts_t = torch.from_numpy(chunk["actions"]).to(dev)
                 rets_t = torch.from_numpy(chunk["returns"]).to(dev)
+                outcomes_t = torch.from_numpy(chunk["outcomes"]).to(dev)
                 dones_t = torch.from_numpy(chunk["dones"]).to(dev)
                 valid_t = torch.from_numpy(chunk["valid"]).to(dev)
 
                 dist_raw, v_obs_t, v_full_t, next_hx = model.forward_sequence(
                     seq_obs, hx, dones_t, include_critic_full=True
                 )
+                p_win_logit_t = model.last_p_win_logit()
                 hx = next_hx.detach()
                 mir_raw: ActionDist | None = None
                 if mir_coef > 0.0 and mir_hx is not None:
@@ -1258,6 +1312,12 @@ def train_bc_warmstart(
                 rets_obs = rets_flat.clamp(-1.0, 1.0)
                 vf_loss = 0.5 * ((vf_flat - rets_flat).pow(2) * valid_f).sum() / valid_cnt
                 vo_loss = 0.5 * ((vo_flat - rets_obs).pow(2) * valid_f).sum() / valid_cnt
+                outcomes_flat = outcomes_t.reshape(cur_t * bsz).float()
+                p_win_logit_flat = p_win_logit_t.reshape(cur_t * bsz).float()
+                p_win_bce = nn.functional.binary_cross_entropy_with_logits(
+                    p_win_logit_flat, outcomes_flat, reduction="none"
+                )
+                p_win_loss = (p_win_bce * valid_f).sum() / valid_cnt
 
                 loss = (
                     cfg.type_loss_weight * type_nll
@@ -1266,6 +1326,7 @@ def train_bc_warmstart(
                     + mir_coef * mir_loss
                     + cfg.value_coef * vf_loss
                     + cfg.v_obs_coef * vo_loss
+                    + float(cfg.p_win_coef) * p_win_loss
                 )
 
                 optimizer.zero_grad(set_to_none=True)
@@ -1291,6 +1352,7 @@ def train_bc_warmstart(
                 sum_mir += float(mir_loss.item())
                 sum_vf += float(vf_loss.item())
                 sum_vo += float(vo_loss.item())
+                sum_pwin += float(p_win_loss.item())
                 n_chunks += 1
 
             if is_dist:
@@ -1306,6 +1368,7 @@ def train_bc_warmstart(
                 "mir_loss": sum_mir / denom,
                 "vf_loss": sum_vf / denom,
                 "vo_loss": sum_vo / denom,
+                "p_win_loss": sum_pwin / denom,
                 "elapsed_s": float(time.time() - ep_t0),
             }
             epoch_history.append(ep_metrics)
@@ -1319,6 +1382,7 @@ def train_bc_warmstart(
                     f"tile_nll={ep_metrics['tile_nll']:.3f}"
                     f"{mir_str} "
                     f"vf={ep_metrics['vf_loss']:.3f} vo={ep_metrics['vo_loss']:.3f} "
+                    f"pw={ep_metrics['p_win_loss']:.3f} "
                     f"({ep_metrics['elapsed_s']:.1f}s)",
                     flush=True,
                 )
@@ -1343,6 +1407,7 @@ def train_bc_warmstart(
                     "bc_slot_nll": float(epoch_history[-1]["slot_nll"]),
                     "bc_tile_nll": float(epoch_history[-1]["tile_nll"]),
                     "bc_mir_loss": float(epoch_history[-1]["mir_loss"]),
+                    "bc_p_win_loss": float(epoch_history[-1]["p_win_loss"]),
                 },
             }
             torch.save(payload, target_ckpt)
@@ -1357,6 +1422,8 @@ def train_bc_warmstart(
                 max_chunks=int(aux_max_chunks),
                 seed=int(cfg.seed) + 17 + 100_000 * rank,
                 sb_cap_frac=float(aux_sb_cap_frac),
+                spell_quota_frac=float(aux_spell_quota_frac),
+                wincon_bldg_quota_frac=float(aux_wincon_bldg_quota_frac),
                 burn_in=int(aux_burn_in),
             )
         del raw_episodes

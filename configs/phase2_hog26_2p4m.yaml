@@ -1,0 +1,199 @@
+# Production Phase 2A Backbone A (~2.42M params, v14) configuration for Kaggle 2x T4 DDP
+out_dir: "runs/phase2_hog26_2p4m"
+device: "auto"
+seed: 42
+opponent: "mixed"
+opponent_mix:
+  random: 0.25
+  scripted: 0.45
+  search_d0: 0.30
+opponent_curriculum:
+  - min_update: 100
+    mix:
+      random: 0.10
+      scripted: 0.30
+      search_d0: 0.35
+      self_snapshot: 0.25
+  - min_update: 300
+    mix:
+      random: 0.05
+      scripted: 0.15
+      search_d0: 0.25
+      search_d1: 0.15
+      everlight: 0.15
+      self_snapshot: 0.25
+  - min_update: 600
+    mix:
+      random: 0.05
+      scripted: 0.10
+      search_d0: 0.15
+      search_d1: 0.15
+      everlight: 0.35
+      self_snapshot: 0.20
+random_cap_wr_threshold: 0.95
+random_cap_prob: 0.10
+snapshot_interval_updates: 25
+max_snapshots: 12
+mirror_prob: 0.0
+mirror_augment: true
+mirror_kl_coef: 0.12
+mirror_kl_tile_weight: 0.30
+mirror_kl_tile_mode: "logit_mse"
+mirror_kl_epochs: 0
+mirror_kl_mb_stride: 1
+mirror_kl_tile_peak_weight: 0.10
+use_meta_pool: true
+search_d1_max_candidates: 4
+search_d1_horizon_ticks: 10
+everlight_device: "auto"
+everlight_sample: true
+everlight_checkpoint: ""
+everlight_dir: ""
+init_checkpoint: ""
+bc_kl_coef_start: 0.035
+bc_kl_coef_end: 0.010
+bc_kl_anneal_updates: 400
+frozen_bc_kl_coef: 0.025
+anchor_kl_slot_weight: 1.5
+anchor_refresh_interval: 100
+anchor_refresh_ema: 0.90
+anchor_refresh_min_wr: 0.60
+anchor_refresh_pin_slot: true
+bc_aux_coef: 0.045
+bc_aux_coef_end: 0.025
+bc_aux_anneal_updates: 400
+bc_aux_interval: 1
+bc_aux_all_epochs: true
+bc_aux_max_chunks: 128
+bc_aux_batch_chunks: 8
+bc_aux_sb_weight: 1.75
+bc_aux_sb_cap: 0.65
+bc_aux_spell_quota: 0.40
+bc_aux_wb_quota: 0.20
+bc_aux_spell_weight: 3.0
+bc_aux_wb_weight: 1.5
+bc_aux_type_weight: 0.0
+bc_aux_tile_weight: 0.2
+bc_aux_burn_in: 8
+
+env:
+  num_envs: 48
+  threads: 4
+  decision_ticks: 10
+  fast_chain_ticks: 1
+  max_fast_chain: 3
+  level: 11
+  tower_level: 11
+  max_ticks: null
+  inactivity_limit_seconds: 15.0
+  inactivity_mode: "none"
+  force_opening_play: true
+  opening_trigger_elixir: 9.5
+  opening_cycle_max_cost: 3
+  extra_delay_enabled: false
+  extra_delay_min_ticks: 3
+  extra_delay_max_ticks: 7
+  jvm_heap: "2g"
+
+model:
+  channels: 96
+  num_blocks: 6
+  dilations: [1, 2, 4, 1, 2, 4]
+  global_dim: 192
+  gru_dim: 256
+  id_emb_dim: 16
+  id_dropout_p: 0.0
+  tile_hidden: 32
+  tile_prior_rank: 4
+  spatial_grad_scale: 0.40
+  critic_hidden: 128
+  wait_bias: 0.0
+  pool_channels: 32
+  hand_embed_dim: 64
+  detach_v_obs: true
+
+bc_warmstart:
+  enabled: true
+  episodes: 400
+  epochs: 12
+  lr: 1.0e-3
+  type_play_pos_weight: 1.5
+  slot_label_smoothing: 0.05
+  weight_decay: 1.0e-4
+  batch_episodes: 16
+  seq_len: 32
+  mirror_augment: true
+  bc_mirror_logit_mse_coef: 0.015
+  bc_mirror_tile_peak_weight: 0.10
+  bc_mirror_tile_weight: 0.25
+  p_win_coef: 0.50
+  teacher_depth: 0
+  teacher_d1_prob: 0.40
+  opponent_mix:
+    random: 0.30
+    scripted: 0.45
+    search_d0: 0.25
+
+reward:
+  beta_hp: 0.35
+  lambda_leak: 0.10
+  lambda_king: 0.15
+  lambda_stall: 0.0
+  lambda_high_elixir_wait: 0.005
+  draw_tiebreak_coef: 0.05
+  alpha_stage: 1.0
+
+ppo:
+  steps_per_rollout: 192
+  seq_len: 32
+  total_updates: 600
+  gamma: 0.998
+  gae_lambda: 0.97
+  lr: 3.0e-4
+  lr_end: 3.0e-5
+  lr_schedule: "cosine"
+  ema_decay: 0.995
+  tile_prior_lr_scale: 0.50
+  clip_coef: 0.2
+  value_clip_coef: 0.0
+  vf_coef: 0.5
+  v_obs_coef: 0.50
+  p_win_coef: 0.50
+  entropy_coef_start: 0.008
+  entropy_coef_end: 0.0015
+  ent_slot_weight: 0.50
+  ent_tile_weight: 0.0015
+  slot_uniform_kl_coef: 0.015
+  slot_logit_l2_coef: 0.005
+  pg_type_weight: 1.0
+  pg_slot_weight: 1.0
+  pg_tile_weight: 0.60
+  target_kl: 0.02
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  update_epochs: 3
+  num_minibatches: 4
+  use_amp: true
+  use_cuda_graphs: false
+
+checkpoint_sync:
+  sync_backend: "local"
+  sync_interval_minutes: 15.0
+  sync_local_dir: "runs/phase2_hog26_remote"
+  sync_hf_repo_id: ""
+  sync_r2_bucket: ""
+  sync_prefix: "royaleengine/phase2_hog26_2p4m_v14"
+  sync_primary_metric: "wr100_min_st"
+  keep_top_k: 4
+  milestone_interval: 1000000
+  save_every_updates: 25
+  det_eval_interval: 25
+  det_eval_episodes: 24
+  det_eval_mirror_average: true
+  det_eval_d1_episodes: 12
+  det_eval_micro_tests: true
+  best_det_min_update: 200
+  max_wall_minutes: 630.0
+  bc_cache_init_name: "bc_init_2p4m_v14.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v14.pt"
+  milestone_updates: [300, 600]
