@@ -125,7 +125,7 @@ class PPOConfig:
     mirror_prob: float = 0.0
     mirror_augment: bool = True
     mirror_kl_coef: float = 0.0
-    mirror_kl_tile_weight: float = 0.30
+    mirror_kl_tile_weight: float = 0.40
     mirror_kl_tile_mode: str = "logit_mse"
     mirror_kl_epochs: int = 0
     mirror_kl_mb_stride: int = 1
@@ -142,16 +142,17 @@ class PPOConfig:
     frozen_bc_kl_coef: float = 0.0
     anchor_kl_slot_weight: float = 1.5
     anchor_refresh_interval: int = 0
-    anchor_refresh_ema: float = 0.5
+    anchor_refresh_ema: float = 0.90
     anchor_refresh_min_wr: float = 0.55
+    anchor_refresh_pin_slot: bool = True
     bc_aux_coef: float = 0.0
     bc_aux_coef_end: float | None = None
     bc_aux_anneal_updates: int = 250
-    bc_aux_interval: int = 2
+    bc_aux_interval: int = 1
     bc_aux_max_chunks: int = 128
     bc_aux_batch_chunks: int = 8
-    bc_aux_sb_weight: float = 1.5
-    bc_aux_sb_cap: float = 0.50
+    bc_aux_sb_weight: float = 1.75
+    bc_aux_sb_cap: float = 0.65
     bc_aux_type_weight: float = 0.0
     bc_aux_tile_weight: float = 0.2
     bc_aux_burn_in: int = 8
@@ -1049,7 +1050,7 @@ class RecurrentPPOLearner:
                 f"[PPO] cached {len(self._bc_aux_chunks)} BC aux replay chunks "
                 f"(coef={float(self.config.bc_aux_coef):.3f}->{aux_end:.3f}, "
                 f"int={int(self.config.bc_aux_interval)}, "
-                f"sb_w={float(self.config.bc_aux_sb_weight):.1f}, "
+                f"sb_w={float(self.config.bc_aux_sb_weight):.2f}, "
                 f"sb_cap={float(self.config.bc_aux_sb_cap):.2f}, "
                 f"burn_in={int(self.config.bc_aux_burn_in)}, "
                 f"type_w={float(self.config.bc_aux_type_weight):.2f}, "
@@ -1207,6 +1208,11 @@ class RecurrentPPOLearner:
         self._opp_models[snap_id] = opp_m
         return opp_m
 
+    _ANCHOR_PINNED_SLOT_PREFIXES: tuple[str, ...] = (
+        "action_head.slot_enc.",
+        "action_head.slot_head.",
+    )
+
     def _maybe_refresh_anchor(self, wr100_scripted: float) -> None:
         interval = int(self.config.anchor_refresh_interval)
         if interval <= 0 or self.anchor_model is None or (self.update_step % interval) != 0:
@@ -1217,15 +1223,27 @@ class RecurrentPPOLearner:
         elif wr100_scripted < float(self.config.anchor_refresh_min_wr):
             return
         ema = float(np.clip(self.config.anchor_refresh_ema, 0.0, 1.0))
+        pin_slot = bool(self.config.anchor_refresh_pin_slot)
+        frozen_params = (
+            dict(self.frozen_bc_model.named_parameters())
+            if pin_slot and self.frozen_bc_model is not None
+            else None
+        )
         with torch.no_grad():
-            for p_anc, p_cur in zip(
-                self.anchor_model.parameters(), self.model.parameters(), strict=True
+            for (name, p_anc), (_, p_cur) in zip(
+                self.anchor_model.named_parameters(),
+                self.model.named_parameters(),
+                strict=True,
             ):
+                if pin_slot and name.startswith(self._ANCHOR_PINNED_SLOT_PREFIXES):
+                    if frozen_params is not None and name in frozen_params:
+                        p_anc.data.copy_(frozen_params[name].data)
+                    continue
                 p_anc.data.mul_(ema).add_((1.0 - ema) * p_cur.data)
         if self.is_main_process:
             print(
                 f"[ANCHOR_REFRESH] upd={self.update_step} ema={ema:.2f} "
-                f"detMean={self._last_det_mean_wr:.2f}",
+                f"pin_slot={pin_slot} detMean={self._last_det_mean_wr:.2f}",
                 flush=True,
             )
 

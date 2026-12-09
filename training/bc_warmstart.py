@@ -127,7 +127,7 @@ class BCWarmstartConfig:
     mirror_augment: bool = True
     bc_mirror_logit_mse_coef: float = 0.0
     bc_mirror_tile_peak_weight: float = 0.10
-    bc_mirror_tile_weight: float = 0.25
+    bc_mirror_tile_weight: float = 0.30
     opponent_mix: dict[str, float] = field(
         default_factory=lambda: {"random": 0.30, "scripted": 0.45, "search_d0": 0.25}
     )
@@ -805,18 +805,20 @@ def extract_bc_aux_chunks(
     seq_len: int = 32,
     max_chunks: int = 128,
     seed: int = 0,
-    sb_cap_frac: float = 0.50,
+    sb_cap_frac: float = 0.65,
     burn_in: int = 0,
 ) -> list[dict[str, np.ndarray]]:
-    """Select compact BC chunks for PPO auxiliary replay (balanced SB & troop priority)."""
+    """Select compact BC chunks for PPO auxiliary replay (spells, buildings, and win-cons)."""
     if max_chunks <= 0 or not raw_episodes:
         return []
     sl = max(1, int(seq_len))
     eff_burn_in = min(max(0, int(burn_in)), sl // 2)
     i_bldg = STAT_NAMES.index("is_building")
     i_spell = STAT_NAMES.index("is_spell")
+    i_wincon = STAT_NAMES.index("targets_buildings_only")
     is_bldg_lut = np.asarray(card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
     is_spell_lut = np.asarray(card_stats_matrix[:, i_spell], dtype=np.float32) > 0.5
+    is_wincon_lut = np.asarray(card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
 
     candidates: list[tuple[int, int, int, int, int, int, np.ndarray]] = []
@@ -835,6 +837,7 @@ def extract_bc_aux_chunks(
             is_play_sl = valid_sl & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
             is_spell_play = np.zeros(len(acts_sl), dtype=bool)
             is_bldg_play = np.zeros(len(acts_sl), dtype=bool)
+            is_wincon_play = np.zeros(len(acts_sl), dtype=bool)
             if np.any(is_play_sl):
                 play_idx = np.flatnonzero(is_play_sl)
                 slots = np.clip(
@@ -843,9 +846,12 @@ def extract_bc_aux_chunks(
                 cids = np.clip(hand_ids_ep[t0:t1][play_idx, slots], 0, n_vocab - 1)
                 is_spell_play[play_idx] = is_spell_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
-            is_sb_play = is_spell_play | is_bldg_play
+                is_wincon_play[play_idx] = is_wincon_lut[cids]
+            is_sb_play = is_spell_play | is_bldg_play | is_wincon_play
             sb_score = int(
-                2 * int(is_spell_play[eff_burn_in:].sum()) + int(is_bldg_play[eff_burn_in:].sum())
+                2 * int(is_spell_play[eff_burn_in:].sum())
+                + 2 * int(is_wincon_play[eff_burn_in:].sum())
+                + int(is_bldg_play[eff_burn_in:].sum())
             )
             n_play = int(is_play_sl[eff_burn_in:].sum())
             candidates.append((cand_id, ep_idx, t0, t1, sb_score, n_play, is_sb_play))
@@ -953,7 +959,7 @@ def train_bc_warmstart(
     device: str | torch.device = "auto",
     aux_max_chunks: int = 0,
     aux_seq_len: int | None = None,
-    aux_sb_cap_frac: float = 0.50,
+    aux_sb_cap_frac: float = 0.65,
     aux_burn_in: int = 0,
 ) -> dict[str, Any]:
     """Run SearchTeacher collection and supervised stateful BPTT BC pretraining."""
