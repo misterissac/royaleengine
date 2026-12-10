@@ -173,6 +173,7 @@ ppo:
   max_grad_norm: 1.0
   update_epochs: 3
   num_minibatches: 4
+  max_frames_per_microbatch: 512
   use_amp: true
   use_cuda_graphs: false
 

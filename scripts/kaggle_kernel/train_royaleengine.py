@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -203,7 +202,12 @@ def main() -> int:
     updates_override = os.environ.get("ROYALE_UPDATES")
     use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()
     use_ddp = (n_gpus >= 2) and (use_ddp_env not in ("0", "false", "no"))
-    max_frames_per_mb = int(os.environ.get("ROYALE_MAX_FRAMES_PER_MB", "1152"))
+    max_frames_per_micro = int(
+        os.environ.get(
+            "ROYALE_MAX_FRAMES_PER_MICROBATCH",
+            os.environ.get("ROYALE_MAX_FRAMES_PER_MB", "512"),
+        )
+    )
 
     cfg_path = workdir / cfg_rel
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
@@ -215,13 +219,17 @@ def main() -> int:
     local_envs = max(1, int(env_sec.get("num_envs", 48)) // ranks)
     steps_per_rollout = int(ppo_sec.get("steps_per_rollout", 192))
     per_rank_frames = local_envs * steps_per_rollout
-    min_mb = max(1, math.ceil(per_rank_frames / max(1, max_frames_per_mb)))
-    ppo_sec["num_minibatches"] = max(int(ppo_sec.get("num_minibatches", 4)), min_mb)
+    existing_micro = int(ppo_sec.get("max_frames_per_microbatch", 0) or 0)
+    if existing_micro > 0:
+        ppo_sec["max_frames_per_microbatch"] = min(existing_micro, max_frames_per_micro)
+    else:
+        ppo_sec["max_frames_per_microbatch"] = max_frames_per_micro
     cfg["ppo"] = ppo_sec
     print(
-        f"Minibatch guardrail: ranks={ranks}, local_envs={local_envs}, "
-        f"frames/rank={per_rank_frames}, num_minibatches={ppo_sec['num_minibatches']} "
-        f"(<= {max_frames_per_mb} frames/mb)",
+        f"Microbatch guardrail: ranks={ranks}, local_envs={local_envs}, "
+        f"nominal_frames/rank={per_rank_frames}, "
+        f"num_minibatches={ppo_sec.get('num_minibatches', 4)}, "
+        f"max_frames_per_microbatch={ppo_sec['max_frames_per_microbatch']}",
         flush=True,
     )
 

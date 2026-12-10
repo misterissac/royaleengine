@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -1371,4 +1373,63 @@ def test_v14_ema_cosine_all_epoch_aux_cache_wall_exit_and_phase2_opponents(tmp_p
         assert learner_c._has_bc_aux is True
         assert (fresh_dir / "bc_init_v14_test.pt").is_file()
         assert (fresh_dir / "bc_aux_v14_test.pt").is_file()
+
+
+def test_ppo_microbatch_gradient_accumulation(tmp_path: Path) -> None:
+    """Verify max_frames_per_microbatch=512 in Phase 2A YAML and multi-microbatch accumulation."""
+    import json
+    import math
+
+    yaml_cfg = PPOConfig.from_yaml("configs/phase2_hog26_2p4m.yaml")
+    assert yaml_cfg.max_frames_per_microbatch == 512
+    assert yaml_cfg.num_minibatches == 4
+
+    out_dir = tmp_path / "ppo_microbatch_acc"
+    cfg = PPOConfig(
+        out_dir=str(out_dir),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=32,
+        seq_len=8,
+        total_updates=1,
+        num_minibatches=1,
+        max_frames_per_microbatch=16,  # 2 seqs * 8 steps = 16 vs 8+ seqs total
+        update_epochs=2,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        bc_aux_coef=0.0,
+        mirror_augment=True,
+        mirror_kl_coef=0.10,
+        p_win_coef=0.50,
+        ema_decay=0.0,
+        det_eval_interval=0,
+        model=DilatedResNetGRUConfig(channels=16, num_blocks=2, dilations=(1, 2), gru_dim=32),
+    )
+
+    micro_calls = 0
+    with RecurrentPPOLearner(cfg) as learner:
+        before_params = [p.detach().clone() for p in learner.model.parameters()]
+        orig_fn = learner._ppo_microbatch_backward
+
+        def _counting_micro(*args, **kwargs):
+            nonlocal micro_calls
+            micro_calls += 1
+            return orig_fn(*args, **kwargs)
+
+        learner._ppo_microbatch_backward = _counting_micro  # type: ignore[method-assign]
+        hist = learner.train()
+        assert len(hist) == 1
+        assert micro_calls >= 4  # >=2 microbatches/epoch * 2 epochs
+        assert math.isfinite(float(hist[0]["policy_loss"]))
+        assert math.isfinite(float(hist[0]["value_loss"]))
+        assert any(
+            not torch.equal(b, a.detach())
+            for b, a in zip(before_params, learner.model.parameters(), strict=True)
+        )
+
+    lines = (out_dir / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    assert int(parsed["update"]) == 1
 

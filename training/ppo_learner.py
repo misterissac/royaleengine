@@ -203,6 +203,7 @@ class PPOConfig:
     max_grad_norm: float = 1.0
     update_epochs: int = 3
     num_minibatches: int = 2
+    max_frames_per_microbatch: int = 0
     use_amp: bool = False
     use_cuda_graphs: bool = False
 
@@ -319,23 +320,18 @@ def _sync_model_grads(model: nn.Module, world_size: int) -> None:
         torch_dist.all_reduce(p.grad, op=torch_dist.ReduceOp.SUM)
 
 
-def _distributed_amp_step(
+def _distributed_amp_finish_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     grad_scaler: torch.amp.GradScaler,
-    loss: torch.Tensor,
     *,
+    device: torch.device,
     max_grad_norm: float,
     use_amp: bool,
     world_size: int,
     aux_loss_fn: Any | None = None,
 ) -> bool:
-    """Backward, optionally accumulate aux grad, sync across ranks BEFORE unscaling, and step."""
-    optimizer.zero_grad(set_to_none=True)
-    if use_amp:
-        grad_scaler.scale(loss).backward()
-    else:
-        loss.backward()
+    """Optionally accumulate aux grad, sync across ranks BEFORE unscaling, and step."""
     if aux_loss_fn is not None:
         aux_loss = aux_loss_fn()
         if aux_loss is not None and aux_loss.requires_grad:
@@ -355,7 +351,7 @@ def _distributed_amp_step(
         grad_scaler.unscale_(optimizer)
 
     grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-    nonfinite = (~torch.isfinite(grad_norm)).to(device=loss.device, dtype=torch.int32)
+    nonfinite = (~torch.isfinite(grad_norm)).to(device=device, dtype=torch.int32)
     if is_dist:
         torch_dist.all_reduce(nonfinite, op=torch_dist.ReduceOp.MAX)
 
@@ -375,6 +371,35 @@ def _distributed_amp_step(
     else:
         optimizer.step()
     return True
+
+
+def _distributed_amp_step(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    grad_scaler: torch.amp.GradScaler,
+    loss: torch.Tensor,
+    *,
+    max_grad_norm: float,
+    use_amp: bool,
+    world_size: int,
+    aux_loss_fn: Any | None = None,
+) -> bool:
+    """Backward, optionally accumulate aux grad, sync across ranks BEFORE unscaling, and step."""
+    optimizer.zero_grad(set_to_none=True)
+    if use_amp:
+        grad_scaler.scale(loss).backward()
+    else:
+        loss.backward()
+    return _distributed_amp_finish_step(
+        model,
+        optimizer,
+        grad_scaler,
+        device=loss.device,
+        max_grad_norm=max_grad_norm,
+        use_amp=use_amp,
+        world_size=world_size,
+        aux_loss_fn=aux_loss_fn,
+    )
 
 
 def _masked_norm(
@@ -1863,6 +1888,317 @@ class RecurrentPPOLearner:
             torch_dist.barrier()
         return resumed
 
+    def _ppo_microbatch_backward(
+        self,
+        gpu_seq: dict[str, torch.Tensor],
+        micro_idx: np.ndarray,
+        *,
+        loss_weight: float,
+        bc_kl_coef: float,
+        ent_coef: float,
+        apply_mir_kl: bool,
+        freeze_type: bool,
+        freeze_slot: bool,
+        freeze_tile: bool,
+    ) -> dict[str, float | bool]:
+        """Run forward/loss/backward on one sequence microbatch to cap peak VRAM."""
+        idx_t = torch.from_numpy(micro_idx).to(self.device)
+        mb_batch = {k: gpu_seq[k][idx_t].transpose(0, 1).contiguous() for k in _ENCODER_KEYS}
+        mb_actions = gpu_seq["actions"][idx_t].transpose(0, 1).reshape(-1)
+        mb_old_lpt = gpu_seq["old_lp_type"][idx_t].transpose(0, 1).reshape(-1)
+        mb_old_lps = gpu_seq["old_lp_slot"][idx_t].transpose(0, 1).reshape(-1)
+        mb_old_lptl = gpu_seq["old_lp_tile"][idx_t].transpose(0, 1).reshape(-1)
+        mb_old_vf = gpu_seq["old_values_full"][idx_t].transpose(0, 1).reshape(-1)
+        mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
+        mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
+        mb_valid = gpu_seq["valid"][idx_t].transpose(0, 1).reshape(-1)
+        mb_opp_tier = gpu_seq["opp_tier"][idx_t].transpose(0, 1).reshape(-1)
+        mb_outcome_target = gpu_seq["outcome_target"][idx_t].transpose(0, 1).reshape(-1)
+        mb_outcome_mask = gpu_seq["outcome_mask"][idx_t].transpose(0, 1).reshape(-1)
+        mb_dones_gru = gpu_seq["dones_gru"][idx_t].transpose(0, 1).contiguous()
+        mb_hx0 = gpu_seq["hx0"][idx_t].unsqueeze(0).contiguous()
+
+        valid_denom = mb_valid.sum().clamp(min=1.0)
+        with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+            dist_raw, v_obs, v_full, _ = self.model.forward_sequence(
+                mb_batch, mb_hx0, mb_dones_gru, include_critic_full=True
+            )
+        p_win_logit_f = self.model.last_p_win_logit().float()
+
+        dist = _dist_to_fp32(dist_raw)
+        _, lp_t, lp_s, lp_tl, h_type, h_slot, h_tile = (
+            self.model.action_head.evaluate_actions_parts(dist, mb_actions)
+        )
+        v_full_f = v_full.float()
+        v_obs_f = v_obs.float()
+
+        is_play = ((mb_actions >= 1) & (mb_actions < FIRST_ABILITY_ACTION)).float()
+        policy_mask = mb_valid * (dist.type_mask.sum(dim=-1) > 1).float()
+        policy_denom = policy_mask.sum().clamp(min=1.0)
+        slot_act_mask = mb_valid * is_play * (dist.slot_mask.sum(dim=-1) > 1).float()
+        tile_act_mask = mb_valid * is_play
+        play_legal_mask = mb_valid * dist.type_mask[:, ACTION_PLAY_CARD].float()
+        play_legal_denom = play_legal_mask.sum().clamp(min=1.0)
+        slot_multi_mask = play_legal_mask * (dist.slot_mask.sum(dim=-1) > 1).float()
+        slot_multi_denom = slot_multi_mask.sum().clamp(min=1.0)
+
+        pg_type, kl_type_t, clip_t = _masked_clipped_pg(
+            lp_t,
+            mb_old_lpt,
+            mb_adv,
+            policy_mask,
+            self.config.clip_coef,
+            tier_ids=mb_opp_tier,
+        )
+        pg_slot, kl_slot_t, _ = _masked_clipped_pg(
+            lp_s,
+            mb_old_lps,
+            mb_adv,
+            slot_act_mask,
+            self.config.clip_coef,
+            tier_ids=mb_opp_tier,
+        )
+        pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
+            lp_tl,
+            mb_old_lptl,
+            mb_adv,
+            tile_act_mask,
+            self.config.clip_coef,
+            tier_ids=mb_opp_tier,
+        )
+        w_type = 0.0 if freeze_type else self.config.pg_type_weight
+        w_slot = 0.0 if freeze_slot else self.config.pg_slot_weight
+        w_tile = 0.0 if freeze_tile else self.config.pg_tile_weight
+        pg_loss = w_type * pg_type + w_slot * pg_slot + w_tile * pg_tile
+
+        if self.config.value_clip_coef > 0.0:
+            v_clipped = mb_old_vf + torch.clamp(
+                v_full_f - mb_old_vf,
+                -self.config.value_clip_coef,
+                self.config.value_clip_coef,
+            )
+            vf_loss1 = (v_full_f - mb_ret).pow(2)
+            vf_loss2 = (v_clipped - mb_ret).pow(2)
+            vf_loss = (
+                0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
+            )
+        else:
+            vf_loss = 0.5 * ((v_full_f - mb_ret).pow(2) * mb_valid).sum() / valid_denom
+
+        ret_obs_target = mb_ret.clamp(-1.0, 1.0)
+        v_obs_loss = 0.5 * ((v_obs_f - ret_obs_target).pow(2) * mb_valid).sum() / valid_denom
+        pw_mask = mb_valid * mb_outcome_mask
+        pw_active = float(pw_mask.sum().item()) >= 1.0
+        if pw_active:
+            pw_denom = pw_mask.sum().clamp(min=1.0)
+            pw_bce = fn.binary_cross_entropy_with_logits(
+                p_win_logit_f, mb_outcome_target, reduction="none"
+            )
+            p_win_loss = (pw_bce * pw_mask).sum() / pw_denom
+            with torch.no_grad():
+                pw_prob = torch.sigmoid(p_win_logit_f)
+                p_win_brier_t = ((pw_prob - mb_outcome_target).pow(2) * pw_mask).sum() / pw_denom
+        else:
+            p_win_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+            p_win_brier_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        h_type_m = (h_type * policy_mask).sum() / policy_denom
+        h_slot_m = (h_slot * play_legal_mask).sum() / play_legal_denom
+        h_slot_multi_m = (h_slot * slot_multi_mask).sum() / slot_multi_denom
+        h_tile_m = (h_tile * play_legal_mask).sum() / play_legal_denom
+        ent_loss = (
+            h_type_m
+            + self.config.ent_slot_weight * h_slot_m
+            + self.config.ent_tile_weight * h_tile_m
+        )
+
+        lp_type_cur, lp_slot_cur, lp_tile_cur = self.model.action_head._log_probs(dist)
+        if self.anchor_model is not None and bc_kl_coef > 0.0:
+            mb_anc_hx0 = (
+                gpu_seq["anc_hx0"][idx_t].unsqueeze(0).contiguous()
+                if "anc_hx0" in gpu_seq
+                else mb_hx0
+            )
+            bc_kl_t = self._compute_anchor_kl(
+                self.anchor_model,
+                mb_batch,
+                mb_anc_hx0,
+                mb_dones_gru,
+                dist,
+                lp_type_cur,
+                lp_slot_cur,
+                lp_tile_cur,
+                policy_mask,
+                policy_denom,
+                slot_multi_mask,
+                slot_multi_denom,
+                play_legal_mask,
+                play_legal_denom,
+            )
+        else:
+            bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        if self.frozen_bc_model is not None and float(self.config.frozen_bc_kl_coef) > 0.0:
+            mb_fbc_hx0 = (
+                gpu_seq["fbc_hx0"][idx_t].unsqueeze(0).contiguous()
+                if "fbc_hx0" in gpu_seq
+                else mb_hx0
+            )
+            frozen_bc_kl_t = self._compute_anchor_kl(
+                self.frozen_bc_model,
+                mb_batch,
+                mb_fbc_hx0,
+                mb_dones_gru,
+                dist,
+                lp_type_cur,
+                lp_slot_cur,
+                lp_tile_cur,
+                policy_mask,
+                policy_denom,
+                slot_multi_mask,
+                slot_multi_denom,
+                play_legal_mask,
+                play_legal_denom,
+            )
+        else:
+            frozen_bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        if apply_mir_kl:
+            mb_mir_hx0 = (
+                gpu_seq["mir_hx0"][idx_t].unsqueeze(0).contiguous()
+                if "mir_hx0" in gpu_seq
+                else mb_hx0
+            )
+            with torch.no_grad():
+                mir_batch = mirror_dict_torch(mb_batch)
+                with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
+                    mir_raw, _, _, _ = self.model.forward_sequence(
+                        mir_batch, mb_mir_hx0, mb_dones_gru, include_critic_full=False
+                    )
+                mir_dist = _dist_to_fp32(mir_raw)
+                mir_t, mir_s, mir_tl = self.model.action_head._log_probs(mir_dist)
+                mir_tl_unflip = (
+                    mir_tl.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                    .flip(-1)
+                    .reshape(-1, HAND_SLOTS, NUM_TILES)
+                )
+                mir_tl_logits_unflip = (
+                    mir_dist.tile_logits.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                    .flip(-1)
+                    .reshape(-1, HAND_SLOTS, NUM_TILES)
+                )
+            kl_mir_t = (
+                _categorical_forward_kl(mir_t, lp_type_cur, dist.type_mask) * policy_mask
+            ).sum() / policy_denom
+            sm_m_active = (slot_multi_mask.sum() >= 1.0).to(kl_mir_t.dtype)
+            kl_mir_s = (
+                sm_m_active
+                * (_categorical_forward_kl(mir_s, lp_slot_cur, dist.slot_mask) * slot_multi_mask)
+                .sum()
+                / slot_multi_denom
+            )
+            p_cur_slot = torch.where(
+                dist.slot_mask,
+                lp_slot_cur.detach().exp(),
+                torch.zeros_like(lp_slot_cur),
+            )
+            tile_mode = str(self.config.mirror_kl_tile_mode).strip().lower()
+            if tile_mode == "logit_mse":
+                tile_sym_per_slot = _masked_centered_logit_mse(
+                    mir_tl_logits_unflip,
+                    dist.tile_logits,
+                    dist.tile_mask,
+                    peak_weight=float(self.config.mirror_kl_tile_peak_weight),
+                )
+            elif tile_mode == "js":
+                tile_sym_per_slot = _categorical_js_div(
+                    mir_tl_unflip, lp_tile_cur, dist.tile_mask
+                )
+            elif tile_mode == "kl":
+                tile_sym_per_slot = _categorical_forward_kl(
+                    mir_tl_unflip, lp_tile_cur, dist.tile_mask
+                )
+            else:
+                raise ValueError(f"Unknown mirror_kl_tile_mode: {tile_mode!r}")
+            kl_mir_tl_row = (p_cur_slot * tile_sym_per_slot).sum(dim=-1)
+            pl_m_active = (play_legal_mask.sum() >= 1.0).to(kl_mir_t.dtype)
+            kl_mir_tl = (
+                pl_m_active * (kl_mir_tl_row * play_legal_mask).sum() / play_legal_denom
+            )
+            mir_kl_t = (
+                kl_mir_t + 0.5 * kl_mir_s + float(self.config.mirror_kl_tile_weight) * kl_mir_tl
+            )
+        else:
+            mir_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        if float(self.config.slot_uniform_kl_coef) > 0.0:
+            n_legal_s = dist.slot_mask.float().sum(dim=-1).clamp_min(1.0)
+            safe_lp_s = torch.where(dist.slot_mask, lp_slot_cur, torch.zeros_like(lp_slot_cur))
+            kl_u_row = -(safe_lp_s.sum(dim=-1) / n_legal_s) - torch.log(n_legal_s)
+            sm_u_active = (slot_multi_mask.sum() >= 1.0).to(kl_u_row.dtype)
+            slot_unif_kl_t = (
+                sm_u_active * (kl_u_row.clamp_min(0.0) * slot_multi_mask).sum() / slot_multi_denom
+            )
+        else:
+            slot_unif_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        if float(self.config.slot_logit_l2_coef) > 0.0:
+            sl_l2_row = _masked_centered_slot_l2(dist.slot_logits, dist.slot_mask)
+            sm_l2_active = (slot_multi_mask.sum() >= 1.0).to(sl_l2_row.dtype)
+            slot_logit_l2_t = (
+                sm_l2_active * (sl_l2_row * slot_multi_mask).sum() / slot_multi_denom
+            )
+        else:
+            slot_logit_l2_t = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        loss = (
+            pg_loss
+            + self.config.vf_coef * vf_loss
+            + self.config.v_obs_coef * v_obs_loss
+            + float(self.config.p_win_coef) * p_win_loss
+            - ent_coef * ent_loss
+            + bc_kl_coef * bc_kl_t
+            + float(self.config.frozen_bc_kl_coef) * frozen_bc_kl_t
+            + float(self.config.mirror_kl_coef) * mir_kl_t
+            + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
+            + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
+        )
+        scaled_loss = loss * float(loss_weight)
+        if self.use_amp:
+            self.grad_scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+
+        with torch.no_grad():
+            p_play_t = (
+                lp_type_cur[:, ACTION_PLAY_CARD].exp() * play_legal_mask
+            ).sum() / play_legal_denom
+
+        return {
+            "kl_type": float(kl_type_t.item()),
+            "pg_loss": float(pg_loss.item()),
+            "vf_loss": float(vf_loss.item()),
+            "v_obs_loss": float(v_obs_loss.item()),
+            "pw_active": bool(pw_active),
+            "p_win_loss": float(p_win_loss.item()),
+            "p_win_brier": float(p_win_brier_t.item()),
+            "bc_kl": float(bc_kl_t.item()),
+            "frozen_bc_kl": float(frozen_bc_kl_t.item()),
+            "mir_kl": float(mir_kl_t.item()),
+            "ent_loss": float(ent_loss.item()),
+            "slot_active": float(slot_act_mask.sum().item()) >= 1.0,
+            "kl_slot": float(kl_slot_t.item()),
+            "tile_active": float(tile_act_mask.sum().item()) >= 1.0,
+            "kl_tile": float(kl_tile_t.item()),
+            "clip_tile": float(clip_tile_t.item()),
+            "clip_frac": float(clip_t.item()),
+            "p_play": float(p_play_t.item()),
+            "h_type": float(h_type_m.item()),
+            "h_slot": float(h_slot_m.item()),
+            "h_slot_multi": float(h_slot_multi_m.item()),
+            "h_tile": float(h_tile_m.item()),
+        }
+
     def train(self, updates: int | None = None) -> list[dict[str, float]]:
         """Execute recurrent PPO rollout + update loop with fast-chain intra-decision sequencing."""
         target_updates = int(updates if updates is not None else self.config.total_updates)
@@ -2687,297 +3023,67 @@ class RecurrentPPOLearner:
                     apply_mir_kl = epoch_mir_kl_enabled and (
                         mb_stride <= 1 or ((epoch_idx * n_mb + mb_idx) % mb_stride == 0)
                     )
-                    idx_t = torch.from_numpy(idx).to(self.device)
+                    seq_len_actual = int(gpu_seq["actions"].shape[1])
+                    cap_frames = int(self.config.max_frames_per_microbatch)
+                    if cap_frames > 0 and len(idx) * seq_len_actual > cap_frames:
+                        max_seqs_micro = max(1, cap_frames // max(1, seq_len_actual))
+                        n_micro = math.ceil(len(idx) / max_seqs_micro)
+                        micro_splits = [sp for sp in np.array_split(idx, n_micro) if len(sp) > 0]
+                    else:
+                        micro_splits = [idx]
 
-                    mb_batch = {
-                        k: gpu_seq[k][idx_t].transpose(0, 1).contiguous() for k in _ENCODER_KEYS
+                    self.optimizer.zero_grad(set_to_none=True)
+                    mb_stats = {
+                        "kl_type": 0.0,
+                        "pg_loss": 0.0,
+                        "vf_loss": 0.0,
+                        "v_obs_loss": 0.0,
+                        "bc_kl": 0.0,
+                        "frozen_bc_kl": 0.0,
+                        "mir_kl": 0.0,
+                        "ent_loss": 0.0,
+                        "clip_frac": 0.0,
+                        "p_play": 0.0,
+                        "h_type": 0.0,
+                        "h_slot": 0.0,
+                        "h_slot_multi": 0.0,
+                        "h_tile": 0.0,
                     }
-                    mb_actions = gpu_seq["actions"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_old_lpt = gpu_seq["old_lp_type"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_old_lps = gpu_seq["old_lp_slot"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_old_lptl = gpu_seq["old_lp_tile"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_old_vf = gpu_seq["old_values_full"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_valid = gpu_seq["valid"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_opp_tier = gpu_seq["opp_tier"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_outcome_target = gpu_seq["outcome_target"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_outcome_mask = gpu_seq["outcome_mask"][idx_t].transpose(0, 1).reshape(-1)
-                    mb_dones_gru = gpu_seq["dones_gru"][idx_t].transpose(0, 1).contiguous()
-                    mb_hx0 = gpu_seq["hx0"][idx_t].unsqueeze(0).contiguous()
+                    mb_pw_loss_sum = 0.0
+                    mb_pw_brier_sum = 0.0
+                    mb_pw_w = 0.0
+                    mb_slot_sum = 0.0
+                    mb_slot_w = 0.0
+                    mb_tile_sum = 0.0
+                    mb_clip_tile_sum = 0.0
+                    mb_tile_w = 0.0
 
-                    valid_denom = mb_valid.sum().clamp(min=1.0)
-                    with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
-                        dist_raw, v_obs, v_full, _ = self.model.forward_sequence(
-                            mb_batch, mb_hx0, mb_dones_gru, include_critic_full=True
+                    for micro_idx in micro_splits:
+                        micro_w = float(len(micro_idx)) / float(len(idx))
+                        ms = self._ppo_microbatch_backward(
+                            gpu_seq,
+                            micro_idx,
+                            loss_weight=micro_w,
+                            bc_kl_coef=bc_kl_coef,
+                            ent_coef=ent_coef,
+                            apply_mir_kl=apply_mir_kl,
+                            freeze_type=freeze_type,
+                            freeze_slot=freeze_slot,
+                            freeze_tile=freeze_tile,
                         )
-                    p_win_logit_f = self.model.last_p_win_logit().float()
-
-                    # Compute stage log-probs, decoupled entropies, and balanced PPO losses in FP32
-                    dist = _dist_to_fp32(dist_raw)
-                    _, lp_t, lp_s, lp_tl, h_type, h_slot, h_tile = (
-                        self.model.action_head.evaluate_actions_parts(dist, mb_actions)
-                    )
-                    v_full_f = v_full.float()
-                    v_obs_f = v_obs.float()
-
-                    is_play = ((mb_actions >= 1) & (mb_actions < FIRST_ABILITY_ACTION)).float()
-                    policy_mask = mb_valid * (dist.type_mask.sum(dim=-1) > 1).float()
-                    policy_denom = policy_mask.sum().clamp(min=1.0)
-                    slot_act_mask = mb_valid * is_play * (dist.slot_mask.sum(dim=-1) > 1).float()
-                    tile_act_mask = mb_valid * is_play
-                    play_legal_mask = mb_valid * dist.type_mask[:, ACTION_PLAY_CARD].float()
-                    play_legal_denom = play_legal_mask.sum().clamp(min=1.0)
-                    slot_multi_mask = (
-                        play_legal_mask * (dist.slot_mask.sum(dim=-1) > 1).float()
-                    )
-                    slot_multi_denom = slot_multi_mask.sum().clamp(min=1.0)
-
-                    pg_type, kl_type_t, clip_t = _masked_clipped_pg(
-                        lp_t,
-                        mb_old_lpt,
-                        mb_adv,
-                        policy_mask,
-                        self.config.clip_coef,
-                        tier_ids=mb_opp_tier,
-                    )
-                    pg_slot, kl_slot_t, _ = _masked_clipped_pg(
-                        lp_s,
-                        mb_old_lps,
-                        mb_adv,
-                        slot_act_mask,
-                        self.config.clip_coef,
-                        tier_ids=mb_opp_tier,
-                    )
-                    pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
-                        lp_tl,
-                        mb_old_lptl,
-                        mb_adv,
-                        tile_act_mask,
-                        self.config.clip_coef,
-                        tier_ids=mb_opp_tier,
-                    )
-                    w_type = 0.0 if freeze_type else self.config.pg_type_weight
-                    w_slot = 0.0 if freeze_slot else self.config.pg_slot_weight
-                    w_tile = 0.0 if freeze_tile else self.config.pg_tile_weight
-                    pg_loss = w_type * pg_type + w_slot * pg_slot + w_tile * pg_tile
-
-                    if self.config.value_clip_coef > 0.0:
-                        v_clipped = mb_old_vf + torch.clamp(
-                            v_full_f - mb_old_vf,
-                            -self.config.value_clip_coef,
-                            self.config.value_clip_coef,
-                        )
-                        vf_loss1 = (v_full_f - mb_ret).pow(2)
-                        vf_loss2 = (v_clipped - mb_ret).pow(2)
-                        vf_loss = (
-                            0.5 * (torch.maximum(vf_loss1, vf_loss2) * mb_valid).sum() / valid_denom
-                        )
-                    else:
-                        vf_loss = 0.5 * ((v_full_f - mb_ret).pow(2) * mb_valid).sum() / valid_denom
-
-                    ret_obs_target = mb_ret.clamp(-1.0, 1.0)
-                    v_obs_loss = (
-                        0.5 * ((v_obs_f - ret_obs_target).pow(2) * mb_valid).sum() / valid_denom
-                    )
-                    pw_mask = mb_valid * mb_outcome_mask
-                    pw_active = float(pw_mask.sum().item()) >= 1.0
-                    if pw_active:
-                        pw_denom = pw_mask.sum().clamp(min=1.0)
-                        pw_bce = fn.binary_cross_entropy_with_logits(
-                            p_win_logit_f, mb_outcome_target, reduction="none"
-                        )
-                        p_win_loss = (pw_bce * pw_mask).sum() / pw_denom
-                        with torch.no_grad():
-                            pw_prob = torch.sigmoid(p_win_logit_f)
-                            p_win_brier_t = (
-                                (pw_prob - mb_outcome_target).pow(2) * pw_mask
-                            ).sum() / pw_denom
-                    else:
-                        p_win_loss = torch.zeros((), device=self.device, dtype=torch.float32)
-                        p_win_brier_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    h_type_m = (h_type * policy_mask).sum() / policy_denom
-                    h_slot_m = (h_slot * play_legal_mask).sum() / play_legal_denom
-                    h_slot_multi_m = (h_slot * slot_multi_mask).sum() / slot_multi_denom
-                    h_tile_m = (h_tile * play_legal_mask).sum() / play_legal_denom
-                    ent_loss = (
-                        h_type_m
-                        + self.config.ent_slot_weight * h_slot_m
-                        + self.config.ent_tile_weight * h_tile_m
-                    )
-
-                    lp_type_cur, lp_slot_cur, lp_tile_cur = (
-                        self.model.action_head._log_probs(dist)
-                    )
-                    if self.anchor_model is not None and bc_kl_coef > 0.0:
-                        mb_anc_hx0 = (
-                            gpu_seq["anc_hx0"][idx_t].unsqueeze(0).contiguous()
-                            if "anc_hx0" in gpu_seq
-                            else mb_hx0
-                        )
-                        bc_kl_t = self._compute_anchor_kl(
-                            self.anchor_model,
-                            mb_batch,
-                            mb_anc_hx0,
-                            mb_dones_gru,
-                            dist,
-                            lp_type_cur,
-                            lp_slot_cur,
-                            lp_tile_cur,
-                            policy_mask,
-                            policy_denom,
-                            slot_multi_mask,
-                            slot_multi_denom,
-                            play_legal_mask,
-                            play_legal_denom,
-                        )
-                    else:
-                        bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    if (
-                        self.frozen_bc_model is not None
-                        and float(self.config.frozen_bc_kl_coef) > 0.0
-                    ):
-                        mb_fbc_hx0 = (
-                            gpu_seq["fbc_hx0"][idx_t].unsqueeze(0).contiguous()
-                            if "fbc_hx0" in gpu_seq
-                            else mb_hx0
-                        )
-                        frozen_bc_kl_t = self._compute_anchor_kl(
-                            self.frozen_bc_model,
-                            mb_batch,
-                            mb_fbc_hx0,
-                            mb_dones_gru,
-                            dist,
-                            lp_type_cur,
-                            lp_slot_cur,
-                            lp_tile_cur,
-                            policy_mask,
-                            policy_denom,
-                            slot_multi_mask,
-                            slot_multi_denom,
-                            play_legal_mask,
-                            play_legal_denom,
-                        )
-                    else:
-                        frozen_bc_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    if apply_mir_kl:
-                        mb_mir_hx0 = (
-                            gpu_seq["mir_hx0"][idx_t].unsqueeze(0).contiguous()
-                            if "mir_hx0" in gpu_seq
-                            else mb_hx0
-                        )
-                        with torch.no_grad():
-                            mir_batch = mirror_dict_torch(mb_batch)
-                            with torch.autocast(
-                                device_type=self.device.type, enabled=self.use_amp
-                            ):
-                                mir_raw, _, _, _ = self.model.forward_sequence(
-                                    mir_batch, mb_mir_hx0, mb_dones_gru, include_critic_full=False
-                                )
-                            mir_dist = _dist_to_fp32(mir_raw)
-                            mir_t, mir_s, mir_tl = self.model.action_head._log_probs(mir_dist)
-                            mir_tl_unflip = (
-                                mir_tl.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
-                                .flip(-1)
-                                .reshape(-1, HAND_SLOTS, NUM_TILES)
-                            )
-                            mir_tl_logits_unflip = (
-                                mir_dist.tile_logits.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
-                                .flip(-1)
-                                .reshape(-1, HAND_SLOTS, NUM_TILES)
-                            )
-                        kl_mir_t = (
-                            _categorical_forward_kl(mir_t, lp_type_cur, dist.type_mask)
-                            * policy_mask
-                        ).sum() / policy_denom
-                        sm_m_active = (slot_multi_mask.sum() >= 1.0).to(kl_mir_t.dtype)
-                        kl_mir_s = (
-                            sm_m_active
-                            * (
-                                _categorical_forward_kl(mir_s, lp_slot_cur, dist.slot_mask)
-                                * slot_multi_mask
-                            ).sum()
-                            / slot_multi_denom
-                        )
-                        p_cur_slot = torch.where(
-                            dist.slot_mask,
-                            lp_slot_cur.detach().exp(),
-                            torch.zeros_like(lp_slot_cur),
-                        )
-                        tile_mode = str(self.config.mirror_kl_tile_mode).strip().lower()
-                        if tile_mode == "logit_mse":
-                            tile_sym_per_slot = _masked_centered_logit_mse(
-                                mir_tl_logits_unflip,
-                                dist.tile_logits,
-                                dist.tile_mask,
-                                peak_weight=float(self.config.mirror_kl_tile_peak_weight),
-                            )
-                        elif tile_mode == "js":
-                            tile_sym_per_slot = _categorical_js_div(
-                                mir_tl_unflip, lp_tile_cur, dist.tile_mask
-                            )
-                        elif tile_mode == "kl":
-                            tile_sym_per_slot = _categorical_forward_kl(
-                                mir_tl_unflip, lp_tile_cur, dist.tile_mask
-                            )
-                        else:
-                            raise ValueError(f"Unknown mirror_kl_tile_mode: {tile_mode!r}")
-                        kl_mir_tl_row = (p_cur_slot * tile_sym_per_slot).sum(dim=-1)
-                        pl_m_active = (play_legal_mask.sum() >= 1.0).to(kl_mir_t.dtype)
-                        kl_mir_tl = (
-                            pl_m_active
-                            * (kl_mir_tl_row * play_legal_mask).sum()
-                            / play_legal_denom
-                        )
-                        mir_kl_t = (
-                            kl_mir_t
-                            + 0.5 * kl_mir_s
-                            + float(self.config.mirror_kl_tile_weight) * kl_mir_tl
-                        )
-                    else:
-                        mir_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    if float(self.config.slot_uniform_kl_coef) > 0.0:
-                        n_legal_s = dist.slot_mask.float().sum(dim=-1).clamp_min(1.0)
-                        safe_lp_s = torch.where(
-                            dist.slot_mask, lp_slot_cur, torch.zeros_like(lp_slot_cur)
-                        )
-                        kl_u_row = -(safe_lp_s.sum(dim=-1) / n_legal_s) - torch.log(n_legal_s)
-                        sm_u_active = (slot_multi_mask.sum() >= 1.0).to(kl_u_row.dtype)
-                        slot_unif_kl_t = (
-                            sm_u_active
-                            * (kl_u_row.clamp_min(0.0) * slot_multi_mask).sum()
-                            / slot_multi_denom
-                        )
-                    else:
-                        slot_unif_kl_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    if float(self.config.slot_logit_l2_coef) > 0.0:
-                        sl_l2_row = _masked_centered_slot_l2(dist.slot_logits, dist.slot_mask)
-                        sm_l2_active = (slot_multi_mask.sum() >= 1.0).to(sl_l2_row.dtype)
-                        slot_logit_l2_t = (
-                            sm_l2_active
-                            * (sl_l2_row * slot_multi_mask).sum()
-                            / slot_multi_denom
-                        )
-                    else:
-                        slot_logit_l2_t = torch.zeros((), device=self.device, dtype=torch.float32)
-
-                    loss = (
-                        pg_loss
-                        + self.config.vf_coef * vf_loss
-                        + self.config.v_obs_coef * v_obs_loss
-                        + float(self.config.p_win_coef) * p_win_loss
-                        - ent_coef * ent_loss
-                        + bc_kl_coef * bc_kl_t
-                        + float(self.config.frozen_bc_kl_coef) * frozen_bc_kl_t
-                        + float(self.config.mirror_kl_coef) * mir_kl_t
-                        + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
-                        + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
-                    )
+                        for k in mb_stats:
+                            mb_stats[k] += micro_w * float(ms[k])
+                        if ms["pw_active"]:
+                            mb_pw_loss_sum += micro_w * float(ms["p_win_loss"])
+                            mb_pw_brier_sum += micro_w * float(ms["p_win_brier"])
+                            mb_pw_w += micro_w
+                        if ms["slot_active"]:
+                            mb_slot_sum += micro_w * float(ms["kl_slot"])
+                            mb_slot_w += micro_w
+                        if ms["tile_active"]:
+                            mb_tile_sum += micro_w * float(ms["kl_tile"])
+                            mb_clip_tile_sum += micro_w * float(ms["clip_tile"])
+                            mb_tile_w += micro_w
 
                     aux_fn = None
                     if (
@@ -2996,51 +3102,46 @@ class RecurrentPPOLearner:
 
                         aux_fn = _aux_loss_fn
 
-                    _distributed_amp_step(
+                    _distributed_amp_finish_step(
                         self.model,
                         self.optimizer,
                         self.grad_scaler,
-                        loss,
+                        device=self.device,
                         max_grad_norm=self.config.max_grad_norm,
                         use_amp=self.use_amp,
                         world_size=self.world_size,
                         aux_loss_fn=aux_fn,
                     )
 
-                    with torch.no_grad():
-                        p_play_t = (
-                            lp_type_cur[:, ACTION_PLAY_CARD].exp() * play_legal_mask
-                        ).sum() / play_legal_denom
-
-                    kl_val = float(kl_type_t.item())
+                    kl_val = mb_stats["kl_type"]
                     epoch_kl_type.append(kl_val)
-                    pg_losses.append(float(pg_loss.item()))
-                    vf_losses.append(float(vf_loss.item()))
-                    vo_losses.append(float(v_obs_loss.item()))
-                    if pw_active:
-                        p_win_losses.append(float(p_win_loss.item()))
-                        p_win_briers.append(float(p_win_brier_t.item()))
-                    bc_kls.append(float(bc_kl_t.item()))
-                    fbc_kls.append(float(frozen_bc_kl_t.item()))
+                    pg_losses.append(mb_stats["pg_loss"])
+                    vf_losses.append(mb_stats["vf_loss"])
+                    vo_losses.append(mb_stats["v_obs_loss"])
+                    if mb_pw_w > 0.0:
+                        p_win_losses.append(mb_pw_loss_sum / mb_pw_w)
+                        p_win_briers.append(mb_pw_brier_sum / mb_pw_w)
+                    bc_kls.append(mb_stats["bc_kl"])
+                    fbc_kls.append(mb_stats["frozen_bc_kl"])
                     if apply_mir_kl or float(self.config.mirror_kl_coef) <= 0.0:
-                        mir_kls.append(float(mir_kl_t.item()))
-                    entropies.append(float(ent_loss.item()))
+                        mir_kls.append(mb_stats["mir_kl"])
+                    entropies.append(mb_stats["ent_loss"])
                     kls.append(kl_val)
-                    if float(slot_act_mask.sum().item()) >= 1.0:
-                        kl_slot_val = float(kl_slot_t.item())
+                    if mb_slot_w > 0.0:
+                        kl_slot_val = mb_slot_sum / mb_slot_w
                         kl_slots.append(kl_slot_val)
                         epoch_kl_slot.append(kl_slot_val)
-                    if float(tile_act_mask.sum().item()) >= 1.0:
-                        kl_tile_val = float(kl_tile_t.item())
+                    if mb_tile_w > 0.0:
+                        kl_tile_val = mb_tile_sum / mb_tile_w
                         kl_tiles.append(kl_tile_val)
                         epoch_kl_tile.append(kl_tile_val)
-                        clip_tiles.append(float(clip_tile_t.item()))
-                    clip_fracs.append(float(clip_t.item()))
-                    p_plays.append(float(p_play_t.item()))
-                    h_types.append(float(h_type_m.item()))
-                    h_slots.append(float(h_slot_m.item()))
-                    h_slots_multi.append(float(h_slot_multi_m.item()))
-                    h_tiles.append(float(h_tile_m.item()))
+                        clip_tiles.append(mb_clip_tile_sum / mb_tile_w)
+                    clip_fracs.append(mb_stats["clip_frac"])
+                    p_plays.append(mb_stats["p_play"])
+                    h_types.append(mb_stats["h_type"])
+                    h_slots.append(mb_stats["h_slot"])
+                    h_slots_multi.append(mb_stats["h_slot_multi"])
+                    h_tiles.append(mb_stats["h_tile"])
 
                 if self.config.target_kl > 0.0:
                     kl_stats = torch.tensor(
