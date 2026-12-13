@@ -21,11 +21,11 @@ max_snapshots: 8
 mirror_prob: 0.0
 mirror_augment: true
 mirror_kl_coef: 0.12
-mirror_kl_tile_weight: 0.30
+mirror_kl_tile_weight: 0.35
 mirror_kl_tile_mode: "logit_mse"
 mirror_kl_epochs: 0
 mirror_kl_mb_stride: 1
-mirror_kl_tile_peak_weight: 0.10
+mirror_kl_tile_peak_weight: 0.15
 use_meta_pool: true
 init_checkpoint: ""
 bc_kl_coef_start: 0.035
@@ -130,13 +130,14 @@ ppo:
   lr: 3.0e-4
   lr_end: 3.0e-5
   lr_schedule: "cosine"
-  ema_decay: 0.995
+  ema_decay: 0.990
   tile_prior_lr_scale: 0.50
   clip_coef: 0.2
   value_clip_coef: 0.0
   vf_coef: 0.5
   v_obs_coef: 0.50
   p_win_coef: 0.50
+  p_win_label_smoothing: 0.05
   entropy_coef_start: 0.008
   entropy_coef_end: 0.0015
   ent_slot_weight: 0.50

@@ -20,6 +20,7 @@ from teachers.fl_royale_adapter import (
     FirstLightBatchedPolicyOpponent,
     FirstLightCatalogIndex,
     FirstLightPolicyOpponent,
+    _build_clean_firstlight_env,
 )
 
 
@@ -430,3 +431,192 @@ def test_catalog_index_loads_uncompressed_kaggle_json_layout(
     assert kaggle_catalog.cards_by_id.keys() == fl_catalog.cards_by_id.keys()
     assert kaggle_catalog.abilities_by_id.keys() == fl_catalog.abilities_by_id.keys()
     assert kaggle_catalog.proj_global_by_name == fl_catalog.proj_global_by_name
+
+
+def test_clean_firstlight_env_and_posix_spawn_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DDP env stripping, file-backed stderr (no pipe), and wait_ready ping."""
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    monkeypatch.setenv("NCCL_IB_DISABLE", "1")
+    monkeypatch.setenv("TORCHELASTIC_MAX_RESTARTS", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+
+    cpu_env = _build_clean_firstlight_env(DEFAULT_FIRSTLIGHT_DIR, device="cpu")
+    for leaked in (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "NCCL_IB_DISABLE",
+        "TORCHELASTIC_MAX_RESTARTS",
+    ):
+        assert leaked not in cpu_env
+    assert cpu_env["PYTHONPATH"] == str(DEFAULT_FIRSTLIGHT_DIR)
+    assert cpu_env["OMP_NUM_THREADS"] == "1"
+    assert cpu_env["MKL_NUM_THREADS"] == "1"
+    assert cpu_env["CUDA_VISIBLE_DEVICES"] == ""
+
+    cuda_env = _build_clean_firstlight_env(DEFAULT_FIRSTLIGHT_DIR, device="cuda:1")
+    assert cuda_env["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert "RANK" not in cuda_env
+
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present")
+    fl_opp = FirstLightBatchedPolicyOpponent(DEFAULT_EVERLIGHT_CHECKPOINT, device="cpu")
+    try:
+        fl_opp.start_process(wait_ready=True)
+        assert fl_opp._proc is not None and fl_opp._proc.poll() is None
+        assert fl_opp._proc.stderr is None
+        assert fl_opp._stderr_file is not None
+        pong = fl_opp.ping()
+        assert pong["ok"] is True
+        assert pong["device"] == "cpu"
+    finally:
+        fl_opp.close()
+    assert fl_opp._proc is None
+    assert fl_opp._stderr_file is None
+
+
+def test_everlight_building_subcell_offset_and_live_building_play(
+    crforge_paths, fl_catalog: FirstLightCatalogIndex
+) -> None:
+    """Verify building model_subcell_offset contract and live Everlight building plays."""
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present")
+    inst, tbl = crforge_paths
+    xbow_deck = next(d for d in META_OPPONENT_DECKS if d.name == "xbow_30")
+    own_decks = [HOG_26_EQ, HOG_26_EQ, xbow_deck, xbow_deck]
+    enemy_deck = META_OPPONENT_DECKS[0]
+    rng = np.random.default_rng(314)
+
+    with (
+        VectorBattle(
+            4,
+            2,
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(decision_ticks=10, max_ticks=6000),
+            jvm_args=default_jvm_args(),
+        ) as vb,
+        FirstLightBatchedPolicyOpponent(
+            DEFAULT_EVERLIGHT_CHECKPOINT, device="cpu", sample=True
+        ) as fl_batch,
+    ):
+        fl_batch.start_process(wait_ready=True)
+        vb.reset(
+            [101, 102, 103, 104],
+            [list(d.cards) for d in own_decks],
+            [list(enemy_deck.cards)] * 4,
+            slots0=[list(d.slots) for d in own_decks],
+            slots1=[list(enemy_deck.slots)] * 4,
+        )
+        # Step until elixir allows Cannon (3) / Tesla (4) / Xbow (6)
+        for _ in range(32):
+            vb.actions[:] = vb.schema.wait
+            vb.step()
+
+        # Verify model_subcell_offset on 3x3 Cannon (env 0) and 2x2 Tesla (env 2)
+        for env_idx, d in enumerate(own_decks):
+            ad = CrforgeToFirstLightAdapter(
+                fl_catalog,
+                vb.schema,
+                vb.vocabulary,
+                seat=0,
+                own_deck=d.cards,
+                own_slots=d.slots,
+                enemy_deck=enemy_deck.cards,
+                enemy_slots=enemy_deck.slots,
+                episode_id=f"offset-check-{env_idx}",
+                seed=100 + env_idx,
+            )
+            obs_d = ad.build_observation(vb.observations[env_idx, 0], vb.masks[env_idx, 0])
+            hand_ids = obs_d["players"][0]["hand"]
+            for sl, cid in enumerate(hand_ids):
+                pm = obs_d["action_mask"]["placement_masks"].get(str(sl))
+                if pm is None:
+                    continue
+                meta = fl_catalog.cards_by_id[cid]
+                if meta.building_footprint is not None:
+                    fw, fh = meta.building_footprint
+                    expected = [0.5 if fw % 2 == 0 else 0.0, 0.5 if fh % 2 == 0 else 0.0]
+                    assert pm["footprint_width_tiles"] == fw
+                    assert pm["footprint_height_tiles"] == fh
+                    assert pm["model_subcell_offset"] == expected
+                else:
+                    assert "model_subcell_offset" not in pm
+
+        # Live batched games: confirm Everlight actually plays >= 1 stationary building
+        vb.reset(
+            [201, 202, 203, 204],
+            [list(d.cards) for d in own_decks],
+            [list(enemy_deck.cards)] * 4,
+            slots0=[list(d.slots) for d in own_decks],
+            slots1=[list(enemy_deck.slots)] * 4,
+        )
+        bot = ScriptedBot()
+        bot.bind(vb)
+        adapters = [
+            CrforgeToFirstLightAdapter(
+                fl_catalog,
+                vb.schema,
+                vb.vocabulary,
+                seat=0,
+                own_deck=d.cards,
+                own_slots=d.slots,
+                enemy_deck=enemy_deck.cards,
+                enemy_slots=enemy_deck.slots,
+                episode_id=f"bldg-ep-{i}",
+                seed=201 + i,
+            )
+            for i, d in enumerate(own_decks)
+        ]
+        for i, ad in enumerate(adapters):
+            fl_batch.start_session(f"env_{i}", ad, vb.observations[i, 0], vb.masks[i, 0])
+
+        s = vb.schema
+        n_tiles = s.cols * s.rows
+        building_plays = 0
+        for step_idx in range(180):
+            items = [
+                (f"env_{i}", adapters[i], vb.observations[i, 0], vb.masks[i, 0]) for i in range(4)
+            ]
+            fl_acts = fl_batch.step_batch(items)
+            for i, act_v in enumerate(fl_acts):
+                if 1 <= act_v < 1 + 4 * n_tiles:
+                    slot = (act_v - 1) // n_tiles
+                    hand_vocab = int(s.field(vb.observations[i, 0], "hand_card")[slot])
+                    cid = adapters[i]._card_id_from_vocab(hand_vocab)
+                    if (
+                        cid is not None
+                        and fl_catalog.cards_by_id[cid].building_footprint is not None
+                    ):
+                        building_plays += 1
+                vb.actions[i, 0] = act_v
+                vb.actions[i, 1] = bot(vb.observations[i, 1], vb.masks[i, 1], rng)
+            vb.step()
+            for i in range(4):
+                assert vb.fault(i) is None
+                if vb.dones[i]:
+                    d = own_decks[i]
+                    vb.reset_one(
+                        i,
+                        300 + step_idx * 4 + i,
+                        list(d.cards),
+                        list(enemy_deck.cards),
+                        slots0=list(d.slots),
+                        slots1=list(enemy_deck.slots),
+                    )
+                    fl_batch.start_session(
+                        f"env_{i}", adapters[i], vb.observations[i, 0], vb.masks[i, 0]
+                    )
+            if building_plays >= 2:
+                break
+
+        assert building_plays >= 1, "Expected Everlight to play at least one stationary building"
+        assert sum(ad.stats.rejected_actions for ad in adapters) == 0

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -189,6 +190,12 @@ class BatchedPolicyService:
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
         op = request["op"]
+        if op == "ping":
+            return {
+                "ok": True,
+                "device": str(self.device),
+                "checkpoint_id": self.loaded.checkpoint_id,
+            }
         if op == "start":
             return self._start_session(request)
         if op == "end":
@@ -212,18 +219,30 @@ class BatchedPolicyService:
                 "actions": res["actions"],
                 "inference_ms": batch_resp["inference_ms"],
             }
-        raise ValueError(f"Unsupported op {op!r}; expected start, end, act_batch, observe, or act")
+        raise ValueError(
+            f"Unsupported op {op!r}; expected ping, start, end, act_batch, observe, or act"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--firstlight-dir", default=None)
     parser.add_argument("--sample", action="store_true")
     parser.add_argument("--fp16", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.firstlight_dir:
+        os.chdir(args.firstlight_dir)
+    dev = torch.device(args.device)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
     torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
     loaded = load_policy_v4(args.checkpoint, device=args.device)
     service = BatchedPolicyService(
         loaded,

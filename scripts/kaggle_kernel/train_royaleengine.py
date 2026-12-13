@@ -198,8 +198,9 @@ def main() -> int:
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2_hog26_2p4m.yaml")
     run_name = os.environ.get("ROYALE_RUN_NAME", "phase2_hog26_2p4m_v14")
     sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2_hog26_2p4m_v14")
-    should_resume = os.environ.get("ROYALE_RESUME", "").lower() in ("1", "true", "yes")
+    should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
     updates_override = os.environ.get("ROYALE_UPDATES")
+    everlight_dev_override = os.environ.get("ROYALE_EVERLIGHT_DEVICE", "").strip()
     use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()
     use_ddp = (n_gpus >= 2) and (use_ddp_env not in ("0", "false", "no"))
     max_frames_per_micro = int(
@@ -212,6 +213,8 @@ def main() -> int:
     cfg_path = workdir / cfg_rel
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     cfg["device"] = "cuda" if n_gpus > 0 else "cpu"
+    if everlight_dev_override:
+        cfg["everlight_device"] = everlight_dev_override
 
     env_sec = dict(cfg.get("env") or {})
     ppo_sec = dict(cfg.get("ppo") or {})
@@ -229,7 +232,9 @@ def main() -> int:
         f"Microbatch guardrail: ranks={ranks}, local_envs={local_envs}, "
         f"nominal_frames/rank={per_rank_frames}, "
         f"num_minibatches={ppo_sec.get('num_minibatches', 4)}, "
-        f"max_frames_per_microbatch={ppo_sec['max_frames_per_microbatch']}",
+        f"max_frames_per_microbatch={ppo_sec['max_frames_per_microbatch']}, "
+        f"resume={should_resume}, "
+        f"everlight_device={cfg.get('everlight_device', 'auto')}",
         flush=True,
     )
 

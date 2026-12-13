@@ -127,11 +127,11 @@ class PPOConfig:
     mirror_prob: float = 0.0
     mirror_augment: bool = True
     mirror_kl_coef: float = 0.0
-    mirror_kl_tile_weight: float = 0.30
+    mirror_kl_tile_weight: float = 0.35
     mirror_kl_tile_mode: str = "logit_mse"
     mirror_kl_epochs: int = 0
     mirror_kl_mb_stride: int = 1
-    mirror_kl_tile_peak_weight: float = 0.10
+    mirror_kl_tile_peak_weight: float = 0.15
     use_meta_pool: bool = True
     search_d1_max_candidates: int = 4
     search_d1_horizon_ticks: int = 10
@@ -182,13 +182,14 @@ class PPOConfig:
     lr: float = 3e-4
     lr_end: float = 3e-5
     lr_schedule: str = "cosine"
-    ema_decay: float = 0.995
+    ema_decay: float = 0.990
     tile_prior_lr_scale: float = 0.50
     clip_coef: float = 0.2
     value_clip_coef: float = 0.0
     vf_coef: float = 0.5
     v_obs_coef: float = 0.50
     p_win_coef: float = 0.50
+    p_win_label_smoothing: float = 0.05
     entropy_coef_start: float = 0.005
     entropy_coef_end: float = 0.001
     ent_slot_weight: float = 0.15
@@ -264,6 +265,34 @@ def resolve_device(requested: str) -> torch.device:
             return torch.device("mps")
         return torch.device("cpu")
     return torch.device(req)
+
+
+def _config_uses_opponent(config: PPOConfig, name: str) -> bool:
+    """Return True if `name` is active in `config.opponent`, `opponent_mix`, or curriculum."""
+    if config.opponent == name:
+        return True
+    if config.opponent != "mixed":
+        return False
+    if float((config.opponent_mix or {}).get(name, 0.0)) > 0.0:
+        return True
+    for stage in config.opponent_curriculum:
+        mix = stage.get("mix") or {}
+        if float(mix.get(name, 0.0)) > 0.0:
+            return True
+    return False
+
+
+def _resolve_everlight_device(config: PPOConfig) -> str:
+    """Resolve Everlight batch server device safely before torch.distributed/JVM init."""
+    req = str(config.everlight_device).strip()
+    if req.lower() != "auto":
+        return req
+    base_dev = resolve_device(config.device)
+    if base_dev.type == "cuda":
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        return f"cuda:{local_rank}" if world_size > 1 else "cuda"
+    return "cpu"
 
 
 def _init_distributed_if_needed(requested_device: str) -> tuple[int, int, int, torch.device]:
@@ -810,6 +839,48 @@ class RecurrentPPOLearner:
 
     def __init__(self, config: PPOConfig) -> None:
         self.config = config
+        self._prestarted_everlight: Any | None = None
+        self._fl_catalog: Any | None = None
+        if _config_uses_opponent(config, "everlight"):
+            from teachers.fl_royale_adapter import (
+                FirstLightBatchedPolicyOpponent,
+                FirstLightCatalogIndex,
+                resolve_firstlight_paths,
+            )
+
+            fl_dir, fl_ckpt = resolve_firstlight_paths(
+                config.everlight_dir or None,
+                config.everlight_checkpoint or None,
+            )
+            self._fl_catalog = FirstLightCatalogIndex(fl_dir)
+            ev_dev = _resolve_everlight_device(config)
+            fl_opp = FirstLightBatchedPolicyOpponent(
+                checkpoint=fl_ckpt,
+                firstlight_dir=fl_dir,
+                device=ev_dev,
+                sample=bool(config.everlight_sample),
+            )
+            fl_opp.start_process(wait_ready=True)
+            self._prestarted_everlight = fl_opp
+            if int(os.environ.get("RANK", "0")) == 0:
+                print(
+                    f"[PPO] pre-started Everlight batch server "
+                    f"(device={ev_dev}, ckpt={fl_ckpt.name}) before JVM/DDP init",
+                    flush=True,
+                )
+
+        try:
+            self._init_after_prestart(config)
+        except Exception:
+            if self._prestarted_everlight is not None:
+                try:
+                    self._prestarted_everlight.close()
+                except Exception:
+                    pass
+                self._prestarted_everlight = None
+            raise
+
+    def _init_after_prestart(self, config: PPOConfig) -> None:
         self.rank, self.world_size, self.local_rank, self.device = _init_distributed_if_needed(
             config.device
         )
@@ -881,7 +952,6 @@ class RecurrentPPOLearner:
             self.env_indices = np.arange(n_envs, dtype=np.int32)
             self.seat_indices = (np.arange(n_envs, dtype=np.int32)) % 2
 
-        self._fl_catalog: Any | None = None
         self._fl_adapters: dict[int, Any] = {}
         self._fl_session_started = np.zeros(n_envs, dtype=bool)
         self._fl_ep_seq: int = 0
@@ -1012,6 +1082,8 @@ class RecurrentPPOLearner:
             teacher.bind(self.env.vb)
             return teacher
         if name == "everlight":
+            if self._prestarted_everlight is not None:
+                return self._prestarted_everlight
             from teachers.fl_royale_adapter import (
                 FirstLightBatchedPolicyOpponent,
                 FirstLightCatalogIndex,
@@ -1024,11 +1096,7 @@ class RecurrentPPOLearner:
             )
             if self._fl_catalog is None:
                 self._fl_catalog = FirstLightCatalogIndex(fl_dir)
-            ev_dev = (
-                str(self.device)
-                if str(self.config.everlight_device).lower() == "auto"
-                else str(self.config.everlight_device)
-            )
+            ev_dev = _resolve_everlight_device(self.config)
             return FirstLightBatchedPolicyOpponent(
                 checkpoint=fl_ckpt,
                 firstlight_dir=fl_dir,
@@ -1340,7 +1408,10 @@ class RecurrentPPOLearner:
     def _update_ema(self) -> None:
         if self.ema_model is None:
             return
-        decay = float(np.clip(self.config.ema_decay, 0.0, 1.0))
+        target_decay = float(np.clip(self.config.ema_decay, 0.0, 1.0))
+        step = max(0, int(self.update_step))
+        warmup_decay = float(1 + step) / float(10 + step)
+        decay = min(target_decay, warmup_decay)
         with torch.no_grad():
             for p_ema, p_cur in zip(
                 self.ema_model.parameters(), self.model.parameters(), strict=True
@@ -1991,8 +2062,14 @@ class RecurrentPPOLearner:
         pw_active = float(pw_mask.sum().item()) >= 1.0
         if pw_active:
             pw_denom = pw_mask.sum().clamp(min=1.0)
+            pw_eps = float(np.clip(self.config.p_win_label_smoothing, 0.0, 0.49))
+            pw_target = (
+                mb_outcome_target * (1.0 - pw_eps) + 0.5 * pw_eps
+                if pw_eps > 0.0
+                else mb_outcome_target
+            )
             pw_bce = fn.binary_cross_entropy_with_logits(
-                p_win_logit_f, mb_outcome_target, reduction="none"
+                p_win_logit_f, pw_target, reduction="none"
             )
             p_win_loss = (pw_bce * pw_mask).sum() / pw_denom
             with torch.no_grad():
@@ -3591,10 +3668,20 @@ class RecurrentPPOLearner:
         return history
 
     def close(self) -> None:
+        closed_ids: set[int] = set()
         for opp in self._opp_callables.values():
+            if id(opp) in closed_ids:
+                continue
+            closed_ids.add(id(opp))
             close_fn = getattr(opp, "close", None)
             if callable(close_fn):
                 close_fn()
+        if (
+            self._prestarted_everlight is not None
+            and id(self._prestarted_everlight) not in closed_ids
+        ):
+            self._prestarted_everlight.close()
+        self._prestarted_everlight = None
         self.env.close()
 
     def __enter__(self) -> RecurrentPPOLearner:

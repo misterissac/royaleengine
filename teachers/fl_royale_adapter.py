@@ -11,8 +11,10 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -761,8 +763,14 @@ class CrforgeToFirstLightAdapter:
                 "form_code": int(hand_forms[slot]),
             }
             if meta.building_footprint is not None:
-                pm_entry["footprint_width_tiles"] = meta.building_footprint[0]
-                pm_entry["footprint_height_tiles"] = meta.building_footprint[1]
+                fw = int(meta.building_footprint[0])
+                fh = int(meta.building_footprint[1])
+                pm_entry["footprint_width_tiles"] = fw
+                pm_entry["footprint_height_tiles"] = fh
+                pm_entry["model_subcell_offset"] = [
+                    0.5 if fw % 2 == 0 else 0.0,
+                    0.5 if fh % 2 == 0 else 0.0,
+                ]
             placement_masks[str(slot)] = pm_entry
 
         queue_vocab = [int(x) for x in s.field(seat_obs, "queue")]
@@ -904,6 +912,77 @@ class CrforgeToFirstLightAdapter:
         return s.wait
 
 
+_DDP_EXACT_ENV_KEYS = frozenset(
+    {
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "LOCAL_WORLD_SIZE",
+        "GROUP_RANK",
+        "ROLE_RANK",
+        "ROLE_WORLD_SIZE",
+        "ROLE_NAME",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "LOCAL_ADDR",
+    }
+)
+_DDP_ENV_PREFIXES = (
+    "NCCL_",
+    "TORCH_NCCL_",
+    "TORCHELASTIC_",
+    "TORCH_DISTRIBUTED_",
+    "GLOO_",
+    "C10D_",
+)
+
+
+def _build_clean_firstlight_env(firstlight_dir: Path, *, device: str) -> dict[str, str]:
+    """Return a subprocess environment free of DDP/NCCL/TorchElastic variables."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _DDP_EXACT_ENV_KEYS and not k.startswith(_DDP_ENV_PREFIXES)
+    }
+    env["PYTHONPATH"] = str(firstlight_dir)
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    if str(device).strip().lower() == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
+def _resolve_python_executable(python_executable: str | Path | None) -> str:
+    """Resolve an executable path with non-empty dirname while keeping venv symlinks intact."""
+    raw = str(python_executable or sys.executable)
+    if not os.path.dirname(raw):
+        found = shutil.which(raw)
+        if found:
+            raw = found
+    return os.path.abspath(raw)
+
+
+def _read_stderr_tail(stderr_file: Any | None, max_chars: int = 4096) -> str:
+    """Read the trailing characters from a temporary stderr log file."""
+    if stderr_file is None:
+        return ""
+    try:
+        stderr_file.flush()
+        stderr_file.seek(0)
+        text = stderr_file.read()
+        return text[-max_chars:] if len(text) > max_chars else text
+    except Exception:
+        return ""
+
+
+def _close_stderr_file(stderr_file: Any | None) -> None:
+    if stderr_file is not None:
+        try:
+            stderr_file.close()
+        except Exception:
+            pass
+
+
 class FirstLightPolicyOpponent:
     """Subprocess policy runner wrapping FirstLight_CR's serve_policy.py over JSON lines."""
 
@@ -918,16 +997,19 @@ class FirstLightPolicyOpponent:
     ) -> None:
         self.checkpoint = Path(checkpoint).expanduser().resolve()
         self.firstlight_dir = Path(firstlight_dir).expanduser().resolve()
-        self.python_executable = str(python_executable or sys.executable)
+        self.python_executable = _resolve_python_executable(python_executable)
         self.device = device
         self.sample = sample
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_file: Any | None = None
         self.inference_ms_history: list[float] = []
         self.first_decision_tick = 90
 
     def start_process(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
+        _close_stderr_file(self._stderr_file)
+        self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
         cmd = [
             self.python_executable,
             "-m",
@@ -939,17 +1021,17 @@ class FirstLightPolicyOpponent:
         ]
         if self.sample:
             cmd.append("--sample")
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(self.firstlight_dir)
+        env = _build_clean_firstlight_env(self.firstlight_dir, device=self.device)
         self._proc = subprocess.Popen(
             cmd,
-            cwd=str(self.firstlight_dir),
+            cwd=None,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_file,
             text=True,
             encoding="utf-8",
             env=env,
+            close_fds=False,
         )
 
     def _rpc(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -959,7 +1041,7 @@ class FirstLightPolicyOpponent:
         self._proc.stdin.flush()
         line = self._proc.stdout.readline()
         if not line:
-            err = self._proc.stderr.read() if self._proc.stderr else ""
+            err = _read_stderr_tail(self._stderr_file)
             raise RuntimeError(f"serve_policy exited unexpectedly: {err}")
         resp = json.loads(line)
         if not resp.get("ok"):
@@ -1009,6 +1091,8 @@ class FirstLightPolicyOpponent:
                 self._proc.kill()
             finally:
                 self._proc = None
+                _close_stderr_file(self._stderr_file)
+                self._stderr_file = None
 
     def __enter__(self) -> FirstLightPolicyOpponent:
         self.start_process()
@@ -1034,18 +1118,23 @@ class FirstLightBatchedPolicyOpponent:
         fl_root, ckpt_path = resolve_firstlight_paths(firstlight_dir, checkpoint)
         self.firstlight_dir = fl_root
         self.checkpoint = ckpt_path
-        self.python_executable = str(python_executable or sys.executable)
+        self.python_executable = _resolve_python_executable(python_executable)
         self.device = str(device)
         self.sample = bool(sample)
         self.fp16 = (self.device.startswith("cuda")) if fp16 is None else bool(fp16)
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_file: Any | None = None
         self.inference_ms_history: list[float] = []
         self.first_decision_tick = 90
         self._active_sessions: set[str] = set()
 
-    def start_process(self) -> None:
+    def start_process(self, *, wait_ready: bool = False) -> None:
         if self._proc is not None and self._proc.poll() is None:
+            if wait_ready:
+                self.ping()
             return
+        _close_stderr_file(self._stderr_file)
+        self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
         cmd = [
             self.python_executable,
             str(_BATCH_SERVER_SCRIPT),
@@ -1053,23 +1142,31 @@ class FirstLightBatchedPolicyOpponent:
             str(self.checkpoint),
             "--device",
             self.device,
+            "--firstlight-dir",
+            str(self.firstlight_dir),
         ]
         if self.sample:
             cmd.append("--sample")
         if self.fp16 and self.device.startswith("cuda"):
             cmd.append("--fp16")
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(self.firstlight_dir)
+        env = _build_clean_firstlight_env(self.firstlight_dir, device=self.device)
         self._proc = subprocess.Popen(
             cmd,
-            cwd=str(self.firstlight_dir),
+            cwd=None,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_file,
             text=True,
             encoding="utf-8",
             env=env,
+            close_fds=False,
         )
+        if wait_ready:
+            self.ping()
+
+    def ping(self) -> dict[str, Any]:
+        """Synchronously verify the batch server has loaded its checkpoint and is ready."""
+        return self._rpc({"op": "ping"})
 
     def _rpc(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
@@ -1078,7 +1175,7 @@ class FirstLightBatchedPolicyOpponent:
         self._proc.stdin.flush()
         line = self._proc.stdout.readline()
         if not line:
-            err = self._proc.stderr.read() if self._proc.stderr else ""
+            err = _read_stderr_tail(self._stderr_file)
             raise RuntimeError(f"fl_batch_server exited unexpectedly: {err}")
         resp = json.loads(line)
         if not resp.get("ok"):
@@ -1165,6 +1262,8 @@ class FirstLightBatchedPolicyOpponent:
             finally:
                 self._proc = None
                 self._active_sessions.clear()
+                _close_stderr_file(self._stderr_file)
+                self._stderr_file = None
 
     def __enter__(self) -> FirstLightBatchedPolicyOpponent:
         self.start_process()

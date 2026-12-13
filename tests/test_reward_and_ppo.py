@@ -779,11 +779,11 @@ def test_v14_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     phase2 = PPOConfig.from_yaml("configs/phase2_hog26_2p4m.yaml")
     for cfg_obj in (smoke, default, phase2):
         assert cfg_obj.mirror_kl_coef == pytest.approx(0.12)
-        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.30)
+        assert cfg_obj.mirror_kl_tile_weight == pytest.approx(0.35)
         assert cfg_obj.mirror_kl_tile_mode == "logit_mse"
         assert cfg_obj.mirror_kl_epochs == 0
         assert cfg_obj.mirror_kl_mb_stride == 1
-        assert cfg_obj.mirror_kl_tile_peak_weight == pytest.approx(0.10)
+        assert cfg_obj.mirror_kl_tile_peak_weight == pytest.approx(0.15)
         assert cfg_obj.bc_kl_coef_start == pytest.approx(0.035)
         assert cfg_obj.bc_kl_coef_end == pytest.approx(0.010)
         assert cfg_obj.frozen_bc_kl_coef == pytest.approx(0.025)
@@ -808,8 +808,9 @@ def test_v14_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
         assert cfg_obj.reward.beta_hp == pytest.approx(0.35)
         assert cfg_obj.lr_end == pytest.approx(3e-5)
         assert cfg_obj.lr_schedule == "cosine"
-        assert cfg_obj.ema_decay == pytest.approx(0.995)
+        assert cfg_obj.ema_decay == pytest.approx(0.990)
         assert cfg_obj.p_win_coef == pytest.approx(0.50)
+        assert cfg_obj.p_win_label_smoothing == pytest.approx(0.05)
         assert cfg_obj.entropy_coef_end == pytest.approx(0.0015)
         assert cfg_obj.ent_tile_weight == pytest.approx(0.0015)
         assert cfg_obj.slot_uniform_kl_coef == pytest.approx(0.015)
@@ -835,11 +836,18 @@ def test_v14_configs_dual_anchor_symmetry_bc_aux_and_slot_l2(tmp_path) -> None:
     assert phase2.num_minibatches == 4
     assert phase2.total_updates == 600
     assert phase2.best_det_min_update == 200
-    assert phase2.max_wall_minutes == pytest.approx(630.0)
+    assert phase2.max_wall_minutes == pytest.approx(600.0)
     assert phase2.det_eval_d1_episodes == 12
     assert phase2.det_eval_micro_tests is True
+    assert phase2.milestone_updates == [300, 450, 600]
     assert any(
-        int(st.get("min_update", 0)) == 300 and "everlight" in (st.get("mix") or {})
+        int(st.get("min_update", 0)) == 300
+        and float((st.get("mix") or {}).get("everlight", 0.0)) == pytest.approx(0.10)
+        for st in phase2.opponent_curriculum
+    )
+    assert any(
+        int(st.get("min_update", 0)) == 450
+        and float((st.get("mix") or {}).get("everlight", 0.0)) == pytest.approx(0.25)
         for st in phase2.opponent_curriculum
     )
 
@@ -1432,4 +1440,248 @@ def test_ppo_microbatch_gradient_accumulation(tmp_path: Path) -> None:
     assert len(lines) == 1
     parsed = json.loads(lines[0])
     assert int(parsed["update"]) == 1
+
+
+def test_v14b_ema_warmup_pwin_smoothing_and_distributed_everlight_boundary(tmp_path: Path) -> None:
+    """Verify EMA bias-corrected warmup, p_win label smoothing, and 2-rank Everlight resume."""
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    import torch.nn.functional as fn
+    import yaml
+
+    from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT
+
+    # 1. Bias-corrected EMA warmup + p_win_label_smoothing unit checks
+    mcfg = DilatedResNetGRUConfig(channels=16, num_blocks=2, dilations=(1, 2), gru_dim=32)
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "ema_pw_unit"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=1,
+        update_epochs=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        bc_aux_coef=0.0,
+        ema_decay=0.990,
+        p_win_coef=0.50,
+        p_win_label_smoothing=0.05,
+        det_eval_interval=0,
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        learner.prepare_initialization()
+        assert learner.ema_model is not None
+        with torch.no_grad():
+            for p_ema in learner.ema_model.parameters():
+                p_ema.zero_()
+            for p_cur in learner.model.parameters():
+                p_cur.fill_(1.0)
+        learner.update_step = 1
+        learner._update_ema()
+        expected_decay_u1 = 2.0 / 11.0
+        first_p = next(learner.ema_model.parameters())
+        assert float(first_p.mean().item()) == pytest.approx(1.0 - expected_decay_u1, abs=1e-5)
+
+        with torch.no_grad():
+            for p_ema in learner.ema_model.parameters():
+                p_ema.zero_()
+        learner.update_step = 1000
+        learner._update_ema()
+        assert float(next(learner.ema_model.parameters()).mean().item()) == pytest.approx(
+            1.0 - 0.990, abs=1e-5
+        )
+
+        # p_win_label_smoothing=0.05 smooths BCE target (0.975) while leaving Brier unsmoothed (1.0)
+        obs_all, masks_all, _ = learner.env.reset_from_pool(
+            seed=learner.rank_seed,
+            own_deck=HOG_26_EQ,
+            opp_decks=[HOG_26_EQ],
+        )
+        enc_b = learner.encoder.encode_batch(
+            obs_all[learner.env_indices, learner.seat_indices],
+            masks_all[learner.env_indices, learner.seat_indices],
+            delay_pending=None,
+            opp_obs=obs_all[learner.env_indices, 1 - learner.seat_indices],
+        )
+        enc_t = enc_b.to_torch(learner.device)
+        seq_t = 4
+        n_seq = learner.num_seats
+        gpu_seq: dict[str, torch.Tensor] = {
+            k: v.unsqueeze(1).expand(n_seq, seq_t, *v.shape[1:]).clone()
+            for k, v in enc_t.items()
+        }
+        gpu_seq.update(
+            {
+                "actions": torch.zeros((n_seq, seq_t), dtype=torch.long, device=learner.device),
+                "old_lp_type": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "old_lp_slot": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "old_lp_tile": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "old_values_full": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "advantages": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "returns": torch.ones((n_seq, seq_t), dtype=torch.float32, device=learner.device),
+                "valid": torch.ones((n_seq, seq_t), dtype=torch.float32, device=learner.device),
+                "opp_tier": torch.zeros((n_seq, seq_t), dtype=torch.long, device=learner.device),
+                "outcome_target": torch.ones(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "outcome_mask": torch.ones(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "dones_gru": torch.zeros(
+                    (n_seq, seq_t), dtype=torch.float32, device=learner.device
+                ),
+                "hx0": torch.zeros(
+                    (n_seq, mcfg.gru_dim), dtype=torch.float32, device=learner.device
+                ),
+            }
+        )
+        learner.optimizer.zero_grad(set_to_none=True)
+        ms = learner._ppo_microbatch_backward(
+            gpu_seq,
+            np.arange(n_seq, dtype=np.int64),
+            loss_weight=1.0,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+        )
+        with torch.no_grad():
+            seq_b = {
+                k: gpu_seq[k].transpose(0, 1).contiguous()
+                for k in enc_t
+            }
+            learner.model.forward_sequence(
+                seq_b, gpu_seq["hx0"].unsqueeze(0), gpu_seq["dones_gru"].transpose(0, 1)
+            )
+            pw_logit = learner.model.last_p_win_logit().float()
+            expected_bce = float(
+                fn.binary_cross_entropy_with_logits(
+                    pw_logit, torch.full_like(pw_logit, 0.975), reduction="mean"
+                ).item()
+            )
+            expected_brier = float(((torch.sigmoid(pw_logit) - 1.0) ** 2).mean().item())
+        assert ms["p_win_loss"] == pytest.approx(expected_bce, rel=1e-4)
+        assert ms["p_win_brier"] == pytest.approx(expected_brier, rel=1e-4)
+
+    # 2. 2-rank gloo distributed resume crossing curriculum boundary into Everlight
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port1 = int(sock.getsockname()[1])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port2 = int(sock.getsockname()[1])
+
+    out_dir = tmp_path / "dist_ev_ppo"
+    cfg_path = tmp_path / "dist_ev_cfg.yaml"
+    cfg_dict = {
+        "out_dir": str(out_dir),
+        "device": "cpu",
+        "seed": 19,
+        "opponent": "mixed",
+        "opponent_mix": {"scripted": 1.0},
+        "opponent_curriculum": [
+            {"min_update": 2, "mix": {"everlight": 1.0}},
+        ],
+        "everlight_device": "cpu",
+        "everlight_sample": True,
+        "ema_decay": 0.990,
+        "p_win_label_smoothing": 0.05,
+        "bc_aux_coef": 0.0,
+        "env": {
+            "num_envs": 2,
+            "threads": 2,
+            "decision_ticks": 10,
+            "fast_chain_ticks": 1,
+            "max_fast_chain": 3,
+            "max_ticks": None,
+            "inactivity_mode": "none",
+            "force_opening_play": True,
+        },
+        "model": mcfg.to_dict(),
+        "bc_warmstart": {"enabled": False},
+        "reward": {"beta_hp": 0.30, "lambda_leak": 0.10, "lambda_stall": 0.0},
+        "ppo": {
+            "steps_per_rollout": 32,
+            "seq_len": 8,
+            "total_updates": 2,
+            "num_minibatches": 1,
+            "update_epochs": 1,
+            "save_every_updates": 1,
+            "det_eval_interval": 0,
+        },
+        "checkpoint_sync": {"sync_interval_minutes": 0.0},
+    }
+    cfg_dict["model"]["wait_bias"] = 0.0
+    cfg_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False), encoding="utf-8")
+
+    env = os.environ.copy()
+    env.setdefault("MASTER_ADDR", "127.0.0.1")
+    if sys.platform == "darwin":
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+
+    def _run_dist(port: int, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--nnodes=1",
+                "--nproc_per_node=2",
+                "--master_addr=127.0.0.1",
+                f"--master_port={port}",
+                "--local_addr=127.0.0.1",
+                "-m",
+                "training.ppo_learner",
+                "--config",
+                str(cfg_path),
+                "--out-dir",
+                str(out_dir),
+                *extra_args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+
+    proc1 = _run_dist(port1, ["--updates", "1"])
+    assert proc1.returncode == 0, f"STDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}"
+    assert "pre-started Everlight batch server" in proc1.stdout
+
+    proc2 = _run_dist(port2, ["--resume", "--updates", "2"])
+    assert proc2.returncode == 0, f"STDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
+    assert "resume=True update=1" in proc2.stdout
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [int(r["update"]) for r in rows] == [1, 2]
+    assert rows[-1]["env_steps"] > rows[0]["env_steps"]
+    assert np.isfinite(float(rows[-1]["p_win_brier"]))
 
