@@ -168,6 +168,17 @@ class CrforgeVecEnv:
         self.env_slots1: list[list[int]] = [[0] * 8 for _ in range(self.num_envs)]
         self.env_towers0: list[str] = ["King_PrincessTowers"] * self.num_envs
         self.env_towers1: list[str] = ["King_PrincessTowers"] * self.num_envs
+        self._pending_env_resets: dict[
+            int,
+            tuple[
+                list[str],
+                list[str],
+                list[int],
+                list[int],
+                SideSetup | None,
+                SideSetup | None,
+            ],
+        ] = {}
 
         self._episode_counter = np.zeros(self.num_envs, dtype=np.int64)
         self._opening_starter = np.zeros(self.num_envs, dtype=np.int32)
@@ -410,6 +421,123 @@ class CrforgeVecEnv:
                 self._prev_play_open[m] = obs[m, :, self._play_open_idx]
                 self._stall_decisions[m] = 0
 
+    def set_pending_env_decks(
+        self,
+        env_idx: int,
+        deck0: Sequence[str],
+        deck1: Sequence[str],
+        *,
+        slots0: Sequence[int] | None = None,
+        slots1: Sequence[int] | None = None,
+        setup0: SideSetup | None = None,
+        setup1: SideSetup | None = None,
+    ) -> None:
+        """Queue a per-environment deck/slot/tower override for the next autoreset."""
+        idx = int(env_idx)
+        if not (0 <= idx < self.num_envs):
+            raise ValueError(f"env_idx out of range [0, {self.num_envs}): {idx}")
+        s0 = [int(v) for v in slots0] if slots0 is not None else [0] * 8
+        s1 = [int(v) for v in slots1] if slots1 is not None else [0] * 8
+        self._pending_env_resets[idx] = (list(deck0), list(deck1), s0, s1, setup0, setup1)
+
+    def set_pending_opponent_deck(
+        self,
+        env_idx: int,
+        own_seat: int,
+        own_deck: DeckSpec,
+        opp_deck: DeckSpec,
+    ) -> None:
+        """Queue a per-environment opponent deck override mapped by `own_seat` (0 or 1)."""
+        if int(own_seat) == 0:
+            self.set_pending_env_decks(
+                env_idx,
+                own_deck.cards,
+                opp_deck.cards,
+                slots0=own_deck.slots,
+                slots1=opp_deck.slots,
+                setup0=SideSetup(towers=own_deck.tower_troop),
+                setup1=SideSetup(towers=opp_deck.tower_troop),
+            )
+        else:
+            self.set_pending_env_decks(
+                env_idx,
+                opp_deck.cards,
+                own_deck.cards,
+                slots0=opp_deck.slots,
+                slots1=own_deck.slots,
+                setup0=SideSetup(towers=opp_deck.tower_troop),
+                setup1=SideSetup(towers=own_deck.tower_troop),
+            )
+
+    def _to_java_side_setup(self, setup: SideSetup | None):
+        if setup is None:
+            return None
+        import jpype
+        from crforge_env import _jvm
+
+        config = (self.vb.metadata or {}).get("config")
+        if config is None:
+            return None
+        side_setup = _jvm.java_class("org.crforge.env.SideSetup")
+        princess = str(
+            _jvm.java_class("org.crforge.core.battle.unit.Standard1v1Battle").PRINCESS_TOWERS
+        )
+        levels = (
+            [int(config["level"])] * self.schema.deck_size
+            if setup.card_levels is None
+            else [int(level) for level in setup.card_levels]
+        )
+        tower_level = int(config["tower_level"])
+        return side_setup(
+            princess if setup.towers is None else str(setup.towers),
+            tower_level if setup.king_level is None else int(setup.king_level),
+            tower_level if setup.tower_level is None else int(setup.tower_level),
+            jpype.JArray(jpype.JInt)(levels),
+        )
+
+    def _apply_env_deck_reset(
+        self,
+        env_idx: int,
+        deck0: list[str],
+        deck1: list[str],
+        slots0: list[int],
+        slots1: list[int],
+        setup0: SideSetup | None,
+        setup1: SideSetup | None,
+    ) -> None:
+        self.env_decks0[env_idx] = list(deck0)
+        self.env_decks1[env_idx] = list(deck1)
+        self.env_slots0[env_idx] = [int(v) for v in slots0]
+        self.env_slots1[env_idx] = [int(v) for v in slots1]
+        self.env_towers0[env_idx] = (
+            str(getattr(setup0, "towers", "King_PrincessTowers") or "King_PrincessTowers")
+            if setup0 is not None
+            else "King_PrincessTowers"
+        )
+        self.env_towers1[env_idx] = (
+            str(getattr(setup1, "towers", "King_PrincessTowers") or "King_PrincessTowers")
+            if setup1 is not None
+            else "King_PrincessTowers"
+        )
+        if (
+            getattr(self.vb, "engine", "") == "ladder"
+            and hasattr(self.vb, "_env")
+            and hasattr(self.vb._env, "env")
+        ):
+            import jpype
+
+            j_env = self.vb._env.env(int(env_idx))
+            arrays_cls = jpype.JClass("java.util.Arrays")
+            j_d0 = arrays_cls.asList(jpype.JArray(jpype.JString)(deck0))
+            j_d1 = arrays_cls.asList(jpype.JArray(jpype.JString)(deck1))
+            j_s0 = jpype.JArray(jpype.JInt)([int(x) for x in slots0])
+            j_s1 = jpype.JArray(jpype.JInt)([int(x) for x in slots1])
+            j_st0 = self._to_java_side_setup(setup0)
+            j_st1 = self._to_java_side_setup(setup1)
+            seed = int(self.rng.integers(1, 2**31 - 1))
+            j_env.reset(seed, j_d0, j_d1, j_s0, j_s1, j_st0, j_st1)
+            self.vb.dones[env_idx] = 1 if bool(j_env.done()) else 0
+
     def reset(
         self,
         seeds: Sequence[int],
@@ -421,6 +549,7 @@ class CrforgeVecEnv:
         setup1: SideSetup | Sequence[SideSetup | None] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Reset all environments with explicit decks, slot flags, and optional setups."""
+        self._pending_env_resets.clear()
         self.vb.reset(
             seeds, deck0, deck1, slots0=slots0, slots1=slots1, setup0=setup0, setup1=setup1
         )
@@ -485,6 +614,7 @@ class CrforgeVecEnv:
         *,
         mirror_prob: float = 0.0,
         swap_seats_odd: bool = True,
+        opp_deck_overrides: Sequence[DeckSpec | None] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Reset environments pairing `own_deck` against sampled opponents from `opp_decks`.
 
@@ -502,7 +632,14 @@ class CrforgeVecEnv:
 
         opp_perm = rng.permutation(len(opp_decks)) if len(opp_decks) > 0 else None
         for i in range(self.num_envs):
-            if opp_perm is None or rng.random() < mirror_prob:
+            override = (
+                opp_deck_overrides[i]
+                if (opp_deck_overrides is not None and i < len(opp_deck_overrides))
+                else None
+            )
+            if override is not None:
+                opp = override
+            elif opp_perm is None or rng.random() < mirror_prob:
                 opp = own_deck
             else:
                 opp = opp_decks[int(opp_perm[i % len(opp_decks)])]
@@ -659,6 +796,12 @@ class CrforgeVecEnv:
 
         # 5. Reset buffers on fresh episodes and update prev telemetry & opening masks
         if np.any(reset_flags):
+            if self._pending_env_resets:
+                for env_i in np.flatnonzero(reset_flags):
+                    pending = self._pending_env_resets.pop(int(env_i), None)
+                    if pending is not None:
+                        self._apply_env_deck_reset(int(env_i), *pending)
+                        dones[env_i] = bool(self.vb.dones[env_i])
             self.delay_buffer.reset_envs(reset_flags)
             self._stall_decisions[reset_flags] = 0
             self._init_opening_envs(reset_flags)

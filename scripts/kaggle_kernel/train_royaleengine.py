@@ -88,6 +88,50 @@ def _setup_secrets() -> tuple[str, str]:
     return hf_token, hf_repo_id
 
 
+def _download_hf_artifact(
+    repo_id: str,
+    token: str,
+    source_prefix: str,
+    filename: str,
+    dest_dir: Path,
+) -> Path:
+    """Download a HF Hub artifact (extracting `.tar.gz` archives) and return the local file path."""
+    from huggingface_hub import hf_hub_download
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    remote_path = f"{source_prefix.strip('/')}/{filename}" if source_prefix.strip("/") else filename
+    cached = Path(
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=remote_path,
+            repo_type="model",
+            token=token,
+            force_download=True,
+        )
+    )
+    if filename.endswith(".tar.gz"):
+        stem = filename[: -len(".tar.gz")]
+        extract_dir = dest_dir / stem
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(cached, "r:gz") as tf:
+            try:
+                tf.extractall(extract_dir, filter="data")
+            except TypeError:
+                tf.extractall(extract_dir)
+        latest_pt = extract_dir / "latest.pt"
+        if latest_pt.is_file():
+            return latest_pt
+        found_pts = sorted(extract_dir.rglob("*.pt"))
+        if not found_pts:
+            raise FileNotFoundError(f"No .pt file found inside {remote_path}")
+        return found_pts[0]
+    out_path = dest_dir / Path(filename).name
+    shutil.copy2(cached, out_path)
+    return out_path
+
+
 def _locate_prebuilt_crforge() -> Path:
     candidates = [
         Path("/kaggle/input/crforge-prebuilt-17456"),
@@ -144,7 +188,7 @@ def _ensure_java_21() -> None:
 
 
 def main() -> int:
-    _, hf_repo_id = _setup_secrets()
+    hf_token, hf_repo_id = _setup_secrets()
 
     prebuilt_root = _locate_prebuilt_crforge()
     os.environ["CRFORGE_INSTALL"] = str(prebuilt_root / "env")
@@ -195,10 +239,16 @@ def main() -> int:
     gpu_names = [torch.cuda.get_device_name(i) for i in range(n_gpus)]
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
-    cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2_hog26_2p4m_v14")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2_hog26_2p4m_v14")
+    cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v15")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v15")
+    source_prefix = os.environ.get("ROYALE_SOURCE_PREFIX", "royaleengine/phase2_hog26_2p4m_v14")
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
+    hydrate_v14_seeds = os.environ.get("ROYALE_HYDRATE_V14_SEEDS", "1").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     updates_override = os.environ.get("ROYALE_UPDATES")
     everlight_dev_override = os.environ.get("ROYALE_EVERLIGHT_DEVICE", "").strip()
     use_ddp_env = os.environ.get("ROYALE_USE_DDP", "").strip().lower()
@@ -244,6 +294,35 @@ def main() -> int:
     sync_cfg["sync_prefix"] = sync_prefix
     sync_cfg["sync_interval_minutes"] = 10.0
     cfg["checkpoint_sync"] = sync_cfg
+
+    if (
+        hydrate_v14_seeds
+        and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
+        and not str(cfg.get("init_checkpoint", "")).strip()
+    ):
+        seeds_dir = Path("/kaggle/working/v15_seeds")
+        u599_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, source_prefix, "checkpoint_step_005654293.tar.gz", seeds_dir
+        )
+        u275_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, source_prefix, "checkpoint_step_002594461.tar.gz", seeds_dir
+        )
+        u450_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, source_prefix, "ckpt_u450.pt", seeds_dir
+        )
+        aux_v14_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, source_prefix, "bc_aux_chunks_v14.pt", seeds_dir
+        )
+        cfg["init_checkpoint"] = str(u599_pt)
+        cfg["frozen_bc_checkpoint"] = str(u275_pt)
+        cfg["snapshot_seed_checkpoints"] = [str(u275_pt), str(u450_pt), str(u599_pt)]
+        cfg["bc_aux_chunks_path"] = str(aux_v14_pt)
+        print(
+            f"Hydrated v14->v15 seeds from {source_prefix}: "
+            f"init={u599_pt.name}, frozen_bc={u275_pt.name}, "
+            f"snaps={[p.name for p in (u275_pt, u450_pt, u599_pt)]}, aux={aux_v14_pt.name}",
+            flush=True,
+        )
 
     run_cfg_path = Path(f"/kaggle/working/kaggle_{run_name}.yaml")
     run_cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")

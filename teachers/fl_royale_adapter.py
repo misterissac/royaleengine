@@ -1216,6 +1216,8 @@ class FirstLightBatchedPolicyOpponent:
     def step_batch(
         self,
         items: Sequence[tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]],
+        *,
+        sample: bool | None = None,
     ) -> list[int]:
         """Step multiple active Everlight sessions in a single batched GPU/CPU forward pass."""
         if not items:
@@ -1232,7 +1234,10 @@ class FirstLightBatchedPolicyOpponent:
                     "mode": mode,
                 }
             )
-        resp = self._rpc({"op": "act_batch", "items": rpc_items})
+        payload: dict[str, Any] = {"op": "act_batch", "items": rpc_items}
+        if sample is not None:
+            payload["sample"] = bool(sample)
+        resp = self._rpc(payload)
         if "inference_ms" in resp:
             self.inference_ms_history.append(float(resp["inference_ms"]))
         results = resp.get("results") or []

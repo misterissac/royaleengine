@@ -701,6 +701,9 @@ def run_fast_det_eval(
     d1_episodes: int = 0,
     d1_max_candidates: int = 4,
     d1_horizon_ticks: int = 10,
+    everlight_episodes: int = 0,
+    everlight_opponent: Any | None = None,
+    everlight_catalog: Any | None = None,
     eval_micro_tests: bool = False,
     install: str | Path | None = None,
     tables: str | Path | None = None,
@@ -714,7 +717,8 @@ def run_fast_det_eval(
     inst, tbl = resolve_crforge_paths(install, tables)
     eps = max(1, int(episodes_per_opponent))
     d1_eps = max(0, int(d1_episodes))
-    batch_envs = min(8, max(eps, d1_eps))
+    el_eps = max(0, int(everlight_episodes)) if everlight_opponent is not None else 0
+    batch_envs = min(8, max(eps, d1_eps, el_eps))
     use_chain = 0 < int(fast_chain_ticks) < int(decision_ticks)
     vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
     sub_steps = max(1, int(decision_ticks) // vb_ticks)
@@ -740,6 +744,14 @@ def run_fast_det_eval(
     ]
     if teacher_d1 is not None:
         opponents.append(("search_d1", teacher_d1, d1_eps))
+    if el_eps > 0 and everlight_opponent is not None:
+        opponents.append(("everlight", everlight_opponent, el_eps))
+
+    fl_catalog = everlight_catalog
+    if el_eps > 0 and everlight_opponent is not None and fl_catalog is None:
+        from teachers.fl_royale_adapter import FirstLightCatalogIndex
+
+        fl_catalog = FirstLightCatalogIndex(getattr(everlight_opponent, "firstlight_dir", None))
 
     wr_by_opp: dict[str, float] = {}
     hog_card_counts: dict[str, int] = {c: 0 for c in HOG_26_EQ.cards}
@@ -772,6 +784,7 @@ def run_fast_det_eval(
                     opp_bind(vb)
                 wins = 0
                 is_batched_d1 = opp_name == "search_d1"
+                is_everlight = opp_name == "everlight"
                 track_cards = opp_name in ("scripted", "search_d0")
 
                 for start_ep in range(0, opp_eps, batch_envs):
@@ -827,99 +840,99 @@ def run_fast_det_eval(
                     cand_chain_cnt = np.zeros(batch_envs, dtype=np.int32)
                     cand_last_nw = np.zeros(batch_envs, dtype=bool)
 
-                    while not bool(done_ep[:n_chunk].all()):
-                        active = np.flatnonzero(~done_ep)
-                        full_actions = np.zeros((batch_envs, 2), dtype=np.int32)
-                        if tick_in_window == 0:
-                            cand_chain_cnt[active] = 0
-                            cand_last_nw[active] = False
-                            if is_batched_d1:
-                                opp_seats_act = 1 - cand_seats[active]
-                                opp_acts = opp_pol.act_batch(vb, active, opp_seats_act, opp_rngs[0])
+                    fl_adapters: dict[int, Any] = {}
+                    if is_everlight:
+                        from teachers.fl_royale_adapter import CrforgeToFirstLightAdapter
+
+                        assert fl_catalog is not None
+                        for i in range(n_chunk):
+                            o_seat = 1 - int(cand_seats[i])
+                            sid = f"det_eval_{i}"
+                            adapter = CrforgeToFirstLightAdapter(
+                                fl_catalog,
+                                s,
+                                vocab,
+                                seat=o_seat,
+                                own_deck=d0_list[i] if o_seat == 0 else d1_list[i],
+                                own_slots=sl0_list[i] if o_seat == 0 else sl1_list[i],
+                                enemy_deck=d1_list[i] if o_seat == 0 else d0_list[i],
+                                enemy_slots=sl1_list[i] if o_seat == 0 else sl0_list[i],
+                                own_tower_troop=(
+                                    st0_list[i].towers if o_seat == 0 else st1_list[i].towers
+                                ),
+                                enemy_tower_troop=(
+                                    st1_list[i].towers if o_seat == 0 else st0_list[i].towers
+                                ),
+                                episode_id=f"det_eval_{seed}_{start_ep + i}",
+                                seed=int(seed + opp_idx * 1000 + start_ep + i),
+                            )
+                            fl_adapters[i] = adapter
+                            opp_pol.start_session(
+                                sid,
+                                adapter,
+                                vb.observations[i, o_seat],
+                                vb.masks[i, o_seat],
+                            )
+
+                    try:
+                        while not bool(done_ep[:n_chunk].all()):
+                            active = np.flatnonzero(~done_ep)
+                            full_actions = np.zeros((batch_envs, 2), dtype=np.int32)
+                            if tick_in_window == 0:
+                                cand_chain_cnt[active] = 0
+                                cand_last_nw[active] = False
+                                if is_batched_d1:
+                                    opp_seats_act = 1 - cand_seats[active]
+                                    opp_acts = opp_pol.act_batch(
+                                        vb, active, opp_seats_act, opp_rngs[0]
+                                    )
+                                    for k_idx, i in enumerate(active):
+                                        full_actions[i, int(opp_seats_act[k_idx])] = int(
+                                            opp_acts[k_idx]
+                                        )
+                                elif is_everlight:
+                                    fl_items = [
+                                        (
+                                            f"det_eval_{int(i)}",
+                                            fl_adapters[int(i)],
+                                            vb.observations[int(i), 1 - int(cand_seats[int(i)])],
+                                            vb.masks[int(i), 1 - int(cand_seats[int(i)])],
+                                        )
+                                        for i in active
+                                    ]
+                                    fl_acts = opp_pol.step_batch(fl_items, sample=False)
+                                    for i, act_v in zip(active, fl_acts, strict=True):
+                                        full_actions[int(i), 1 - int(cand_seats[int(i)])] = int(
+                                            act_v
+                                        )
+                                else:
+                                    for i in active:
+                                        o_seat = 1 - int(cand_seats[i])
+                                        full_actions[i, o_seat] = int(
+                                            opp_pol(
+                                                vb.observations[i, o_seat],
+                                                vb.masks[i, o_seat],
+                                                opp_rngs[i],
+                                            )
+                                        )
+                                enc = encoder.encode_batch(
+                                    vb.observations[active, cand_seats[active]],
+                                    vb.masks[active, cand_seats[active]],
+                                )
+                                acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
+                                    model,
+                                    enc,
+                                    hx[:, active],
+                                    hx_mir[:, active] if hx_mir is not None else None,
+                                    device,
+                                    amp_enabled,
+                                    mirror_average,
+                                )
+                                hx[:, active] = next_hx
+                                if hx_mir is not None and next_hx_mir is not None:
+                                    hx_mir[:, active] = next_hx_mir
                                 for k_idx, i in enumerate(active):
-                                    full_actions[i, int(opp_seats_act[k_idx])] = int(
-                                        opp_acts[k_idx]
-                                    )
-                            else:
-                                for i in active:
-                                    o_seat = 1 - int(cand_seats[i])
-                                    full_actions[i, o_seat] = int(
-                                        opp_pol(
-                                            vb.observations[i, o_seat],
-                                            vb.masks[i, o_seat],
-                                            opp_rngs[i],
-                                        )
-                                    )
-                            enc = encoder.encode_batch(
-                                vb.observations[active, cand_seats[active]],
-                                vb.masks[active, cand_seats[active]],
-                            )
-                            acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
-                                model,
-                                enc,
-                                hx[:, active],
-                                hx_mir[:, active] if hx_mir is not None else None,
-                                device,
-                                amp_enabled,
-                                mirror_average,
-                            )
-                            hx[:, active] = next_hx
-                            if hx_mir is not None and next_hx_mir is not None:
-                                hx_mir[:, active] = next_hx_mir
-                            for k_idx, i in enumerate(active):
-                                act_i = int(acts[k_idx])
-                                c_seat = int(cand_seats[i])
-                                full_actions[i, c_seat] = act_i
-                                if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
-                                    sl = (act_i - 1) // NUM_TILES
-                                    cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
-                                    if 0 <= cid < len(vocab):
-                                        cname = hero_or_evo_base_name(vocab[cid])
-                                        if cname in hog_card_counts:
-                                            hog_card_counts[cname] += 1
-                                if act_i != ACTION_WAIT:
-                                    cand_last_nw[i] = True
-                                    cand_chain_cnt[i] = 1
-                        else:
-                            chain_list: list[int] = []
-                            if use_chain:
-                                for i in active:
-                                    c_seat = int(cand_seats[i])
-                                    if (
-                                        cand_last_nw[i]
-                                        and cand_chain_cnt[i] < max_ch
-                                        and _has_non_pending_fast_chain(
-                                            vb.observations[i, c_seat],
-                                            vb.masks[i, c_seat],
-                                            ab_cmd_idx,
-                                            ab_slots,
-                                        )
-                                    ):
-                                        chain_list.append(int(i))
-                                    else:
-                                        cand_last_nw[i] = False
-                            if chain_list:
-                                ch_arr = np.asarray(chain_list, dtype=np.int64)
-                                enc_ch = encoder.encode_batch(
-                                    vb.observations[ch_arr, cand_seats[ch_arr]],
-                                    vb.masks[ch_arr, cand_seats[ch_arr]],
-                                )
-                                acts_ch, next_hx_ch, next_hx_mir_ch = (
-                                    _greedy_actions_with_mirror_avg(
-                                        model,
-                                        enc_ch,
-                                        hx[:, ch_arr],
-                                        hx_mir[:, ch_arr] if hx_mir is not None else None,
-                                        device,
-                                        amp_enabled,
-                                        mirror_average,
-                                    )
-                                )
-                                hx[:, ch_arr] = next_hx_ch
-                                if hx_mir is not None and next_hx_mir_ch is not None:
-                                    hx_mir[:, ch_arr] = next_hx_mir_ch
-                                for k_idx, i in enumerate(ch_arr):
-                                    act_i = int(acts_ch[k_idx])
+                                    act_i = int(acts[k_idx])
                                     c_seat = int(cand_seats[i])
                                     full_actions[i, c_seat] = act_i
                                     if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
@@ -930,17 +943,75 @@ def run_fast_det_eval(
                                             if cname in hog_card_counts:
                                                 hog_card_counts[cname] += 1
                                     if act_i != ACTION_WAIT:
-                                        cand_chain_cnt[i] += 1
-                                    else:
-                                        cand_last_nw[i] = False
+                                        cand_last_nw[i] = True
+                                        cand_chain_cnt[i] = 1
+                            else:
+                                chain_list: list[int] = []
+                                if use_chain:
+                                    for i in active:
+                                        c_seat = int(cand_seats[i])
+                                        if (
+                                            cand_last_nw[i]
+                                            and cand_chain_cnt[i] < max_ch
+                                            and _has_non_pending_fast_chain(
+                                                vb.observations[i, c_seat],
+                                                vb.masks[i, c_seat],
+                                                ab_cmd_idx,
+                                                ab_slots,
+                                            )
+                                        ):
+                                            chain_list.append(int(i))
+                                        else:
+                                            cand_last_nw[i] = False
+                                if chain_list:
+                                    ch_arr = np.asarray(chain_list, dtype=np.int64)
+                                    enc_ch = encoder.encode_batch(
+                                        vb.observations[ch_arr, cand_seats[ch_arr]],
+                                        vb.masks[ch_arr, cand_seats[ch_arr]],
+                                    )
+                                    acts_ch, next_hx_ch, next_hx_mir_ch = (
+                                        _greedy_actions_with_mirror_avg(
+                                            model,
+                                            enc_ch,
+                                            hx[:, ch_arr],
+                                            hx_mir[:, ch_arr] if hx_mir is not None else None,
+                                            device,
+                                            amp_enabled,
+                                            mirror_average,
+                                        )
+                                    )
+                                    hx[:, ch_arr] = next_hx_ch
+                                    if hx_mir is not None and next_hx_mir_ch is not None:
+                                        hx_mir[:, ch_arr] = next_hx_mir_ch
+                                    for k_idx, i in enumerate(ch_arr):
+                                        act_i = int(acts_ch[k_idx])
+                                        c_seat = int(cand_seats[i])
+                                        full_actions[i, c_seat] = act_i
+                                        if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
+                                            sl = (act_i - 1) // NUM_TILES
+                                            cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
+                                            if 0 <= cid < len(vocab):
+                                                cname = hero_or_evo_base_name(vocab[cid])
+                                                if cname in hog_card_counts:
+                                                    hog_card_counts[cname] += 1
+                                        if act_i != ACTION_WAIT:
+                                            cand_chain_cnt[i] += 1
+                                        else:
+                                            cand_last_nw[i] = False
 
-                        vb.step(full_actions)
-                        tick_in_window = (tick_in_window + 1) % sub_steps
-                        for i in active:
-                            if bool(vb.dones[i]):
-                                done_ep[i] = True
-                                if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
-                                    wins += 1
+                            vb.step(full_actions)
+                            tick_in_window = (tick_in_window + 1) % sub_steps
+                            for i in active:
+                                if bool(vb.dones[i]):
+                                    done_ep[i] = True
+                                    if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
+                                        wins += 1
+                                    if is_everlight:
+                                        opp_pol.end_session(f"det_eval_{int(i)}")
+                    finally:
+                        if is_everlight:
+                            for i in range(n_chunk):
+                                opp_pol.end_session(f"det_eval_{int(i)}")
 
                 wr_by_opp[opp_name] = float(wins) / float(opp_eps)
     finally:
@@ -968,12 +1039,21 @@ def run_fast_det_eval(
     wr_s = wr_by_opp.get("scripted", 0.0)
     wr_t = wr_by_opp.get("search_d0", 0.0)
     wr_d1 = wr_by_opp.get("search_d1", 0.0)
+    wr_el = wr_by_opp.get("everlight", 0.0)
+    has_el = el_eps > 0 and everlight_opponent is not None
     active_cards = sum(1 for v in hog_card_counts.values() if v > 0)
-    wr_score = (
-        (0.35 * wr_s + 0.25 * wr_t + 0.40 * wr_d1)
-        if d1_eps > 0
-        else (0.5 * wr_s + 0.5 * wr_t)
-    )
+    if has_el:
+        wr_score = (
+            (0.20 * wr_s + 0.20 * wr_t + 0.25 * wr_d1 + 0.35 * wr_el)
+            if d1_eps > 0
+            else (0.325 * wr_s + 0.325 * wr_t + 0.35 * wr_el)
+        )
+    else:
+        wr_score = (
+            (0.35 * wr_s + 0.25 * wr_t + 0.40 * wr_d1)
+            if d1_eps > 0
+            else (0.5 * wr_s + 0.5 * wr_t)
+        )
     base_score = (0.80 * wr_score + 0.20 * micro_pass_rate) if eval_micro_tests else wr_score
     composite_score = base_score + 0.05 * (float(active_cards) / float(len(HOG_26_EQ.cards)))
 
@@ -981,6 +1061,7 @@ def run_fast_det_eval(
         "det_wr_scripted": wr_s,
         "det_wr_search_d0": wr_t,
         "det_wr_search_d1": wr_d1,
+        "det_wr_everlight": wr_el,
         "det_min_wr": min(wr_s, wr_t),
         "det_mean_wr": 0.5 * (wr_s + wr_t),
         "det_micro_pass_rate": micro_pass_rate,
@@ -989,5 +1070,5 @@ def run_fast_det_eval(
         "det_eq_plays": float(hog_card_counts.get("Earthquake", 0)),
         "det_log_plays": float(hog_card_counts.get("BarbLog", 0)),
         "det_composite_score": composite_score,
-        "det_episodes": float(2 * eps + d1_eps),
+        "det_episodes": float(2 * eps + d1_eps + (el_eps if has_el else 0)),
     }

@@ -8,6 +8,7 @@ import gc
 import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ from sim.action_space import (
     NUM_TILES,
 )
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
 from sim.delay_wrapper import DelayWrapperConfig
 from teachers.search_teacher import SearchTeacher
 
@@ -310,8 +311,9 @@ def collect_teacher_episodes(
     env: CrforgeVecEnv | None = None,
     encoder: ObsEncoder | None = None,
     reward_cfg: RewardConfig | None = None,
+    opp_decks: Sequence[DeckSpec] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Collect full-game trajectories using `SearchTeacher(depth=0)` vs mixed opponents."""
+    """Collect full-game trajectories using `SearchTeacher` vs mixed opponents."""
     if cfg.episodes <= 0:
         return [], {"raw_episodes": 0, "win_rate": 0.0, "play_rate": 0.0}
 
@@ -362,7 +364,11 @@ def collect_teacher_episodes(
     ab_cmd_idx = np.asarray(env.schema.header["ability_command_ticks"], dtype=np.int64)
     ab_slots = min(env.schema.ability_slots, len(ab_cmd_idx))
 
-    opp_pool = META_OPPONENT_DECKS if cfg.use_meta_pool else ()
+    opp_pool: Sequence[DeckSpec] = (
+        opp_decks
+        if opp_decks is not None
+        else (META_OPPONENT_DECKS if cfg.use_meta_pool else ())
+    )
     obs0, _, own_seats = env.reset_from_pool(
         seed=cfg.seed,
         own_deck=HOG_26_EQ,
@@ -963,6 +969,91 @@ def extract_bc_aux_chunks(
         chunk["is_sb_play"] = sb_arr
         chunks.append(chunk)
     return chunks
+
+
+_TARGETED_D1_KEY_CARDS: frozenset[str] = frozenset(
+    {
+        "GoblinBarrel",
+        "Musketeer",
+        "Cannon",
+        "Tesla",
+        "XBow",
+        "Mortar",
+        "ElixirCollector",
+        "GoblinDrill",
+        "InfernoTower",
+        "Giant",
+        "Golem",
+        "Pekka",
+    }
+)
+
+
+def collect_targeted_d1_aux_chunks(
+    env: CrforgeVecEnv,
+    encoder: ObsEncoder,
+    *,
+    num_episodes: int = 24,
+    max_chunks: int = 32,
+    seq_len: int = 32,
+    burn_in: int = 8,
+    seed: int = 123,
+    decision_ticks: int = 10,
+    fast_chain_ticks: int = 1,
+    max_fast_chain: int = 3,
+    gamma: float = 0.998,
+    reward_cfg: RewardConfig | None = None,
+) -> list[dict[str, np.ndarray]]:
+    """Collect targeted `SearchTeacher(d=1)` replay chunks vs spell/building-heavy meta decks."""
+    if int(num_episodes) <= 0 or int(max_chunks) <= 0:
+        return []
+    targeted_decks = [
+        d for d in META_OPPONENT_DECKS if any(c in _TARGETED_D1_KEY_CARDS for c in d.cards)
+    ]
+    if not targeted_decks:
+        targeted_decks = list(META_OPPONENT_DECKS)
+    bc_cfg = BCWarmstartConfig(
+        episodes=int(num_episodes),
+        num_envs=env.num_envs,
+        threads=env.config.threads,
+        decision_ticks=int(decision_ticks),
+        fast_chain_ticks=int(fast_chain_ticks),
+        max_fast_chain=int(max_fast_chain),
+        level=env.config.level,
+        tower_level=env.config.tower_level,
+        max_ticks=env.config.max_ticks,
+        inactivity_limit_seconds=env.config.inactivity_limit_seconds,
+        inactivity_mode=env.config.inactivity_mode,
+        force_opening_play=env.config.force_opening_play,
+        opening_trigger_elixir=env.config.opening_trigger_elixir,
+        opening_cycle_max_cost=env.config.opening_cycle_max_cost,
+        extra_delay_enabled=env.config.delay.enabled,
+        extra_delay_min_ticks=env.config.delay.min_ticks,
+        extra_delay_max_ticks=env.config.delay.max_ticks,
+        use_meta_pool=True,
+        gamma=float(gamma),
+        teacher_depth=1,
+        teacher_d1_prob=0.0,
+        opponent_mix={"scripted": 0.5, "search_d0": 0.5},
+        seed=int(seed),
+    )
+    raw_eps, _ = collect_teacher_episodes(
+        bc_cfg,
+        env=env,
+        encoder=encoder,
+        reward_cfg=reward_cfg,
+        opp_decks=targeted_decks,
+    )
+    return extract_bc_aux_chunks(
+        raw_eps,
+        encoder.card_stats_matrix,
+        seq_len=int(seq_len),
+        max_chunks=int(max_chunks),
+        seed=int(seed),
+        spell_quota_frac=0.65,
+        wincon_bldg_quota_frac=0.35,
+        burn_in=int(burn_in),
+    )
 
 
 def _dist_info() -> tuple[int, int]:

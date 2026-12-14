@@ -1609,7 +1609,15 @@ def test_v14b_ema_warmup_pwin_smoothing_and_distributed_everlight_boundary(tmp_p
         "everlight_sample": True,
         "ema_decay": 0.990,
         "p_win_label_smoothing": 0.05,
-        "bc_aux_coef": 0.0,
+        "bc_aux_coef": 0.025,
+        "bc_aux_coef_end": 0.010,
+        "bc_aux_anneal_updates": 2,
+        "bc_aux_max_chunks": 8,
+        "bc_aux_batch_chunks": 2,
+        "bc_aux_burn_in": 4,
+        "bc_aux_targeted_d1_episodes": 2,
+        "bc_aux_targeted_d1_chunks": 4,
+        "bc_cache_aux_name": "bc_aux_chunks_v15_test.pt",
         "env": {
             "num_envs": 2,
             "threads": 2,
@@ -1684,4 +1692,472 @@ def test_v14b_ema_warmup_pwin_smoothing_and_distributed_everlight_boundary(tmp_p
     assert [int(r["update"]) for r in rows] == [1, 2]
     assert rows[-1]["env_steps"] > rows[0]["env_steps"]
     assert np.isfinite(float(rows[-1]["p_win_brier"]))
+
+
+def _ddp_norm_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    adv_shard: np.ndarray,
+    valid_shard: np.ndarray,
+    tier_shard: np.ndarray,
+    out_t_shard: np.ndarray,
+    out_m_shard: np.ndarray,
+    out_q,
+) -> None:
+    import os
+    import sys
+
+    import torch.distributed as dist
+
+    from training.ppo_learner import normalize_rollout_advantages
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if sys.platform == "darwin":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        res = normalize_rollout_advantages(
+            torch.from_numpy(adv_shard),
+            torch.from_numpy(valid_shard),
+            torch.from_numpy(tier_shard),
+            outcome_target=torch.from_numpy(out_t_shard),
+            outcome_mask=torch.from_numpy(out_m_shard),
+            is_distributed=True,
+            min_tier_samples=64,
+            min_tier_win_frames=32,
+        )
+        out_q.put((rank, res.numpy()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
+    """Verify v15 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    from sim.crforge_env import CrforgeVecEnv, EnvConfig
+    from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
+
+    cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
+    assert cfg.everlight_sample is False
+    assert cfg.init_use_ema is True
+    assert cfg.bc_warmstart.enabled is False
+    assert cfg.lr == pytest.approx(1.2e-4)
+    assert cfg.lr_end == pytest.approx(3.5e-5)
+    assert cfg.total_updates == 400
+    assert cfg.frozen_bc_kl_coef == pytest.approx(0.015)
+    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.005)
+    assert cfg.anchor_refresh_pin_slot is False
+    assert cfg.slot_logit_mean_l2_coef == pytest.approx(1e-4)
+    assert cfg.adv_norm_min_tier_samples == 64
+    assert cfg.adv_norm_min_tier_win_frames == 32
+    assert cfg.det_eval_seed == 20_000
+    assert cfg.det_eval_everlight_episodes == 12
+    assert cfg.best_det_min_micro_rate == pytest.approx(0.785)
+    assert cfg.max_wall_minutes == pytest.approx(570.0)
+
+    meta_deck = META_OPPONENT_DECKS[0]
+    assert set(meta_deck.cards) != set(HOG_26_EQ.cards)
+    hog_set = set(HOG_26_EQ.cards)
+
+    env_cfg = EnvConfig(
+        num_envs=2,
+        threads=1,
+        decision_ticks=10,
+        fast_chain_ticks=1,
+        max_fast_chain=1,
+        max_ticks=40,
+        inactivity_mode="none",
+        force_opening_play=False,
+    )
+    with CrforgeVecEnv(env_cfg) as env:
+        vocab = env.vocab_names
+        hand_card_idx = np.asarray(env.schema.header["hand_card"], dtype=np.int64)
+        _, _, own_seats = env.reset_from_pool(
+            seed=101,
+            own_deck=HOG_26_EQ,
+            opp_decks=[meta_deck],
+            mirror_prob=0.0,
+            swap_seats_odd=True,
+            opp_deck_overrides=[HOG_26_EQ, None],
+        )
+        assert int(own_seats[0]) == 0 and int(own_seats[1]) == 1
+        assert set(env.env_decks1[0]) == hog_set
+        assert set(env.env_decks0[1]) == set(meta_deck.cards)
+
+        # Queue swapped overrides: env 0 -> meta_deck, env 1 -> HOG_26_EQ on next autoreset
+        env.set_pending_opponent_deck(0, int(own_seats[0]), HOG_26_EQ, meta_deck)
+        env.set_pending_opponent_deck(1, int(own_seats[1]), HOG_26_EQ, HOG_26_EQ)
+
+        saw_reset = np.zeros(2, dtype=bool)
+        actions = np.zeros((2, 2), dtype=np.int32)
+        for _ in range(60):
+            res = env.step(actions)
+            if np.any(res.reset_flags):
+                saw_reset |= res.reset_flags
+                if bool(saw_reset.all()):
+                    break
+        assert bool(saw_reset.all())
+        assert set(env.env_decks1[0]) == set(meta_deck.cards)
+        assert set(env.env_decks0[1]) == hog_set
+
+        # Verify actual JVM observation hand cards match the overridden decks
+        opp_hand_0 = [vocab[int(c)] for c in env.observations[0, 1, hand_card_idx]]
+        opp_hand_1 = [vocab[int(c)] for c in env.observations[1, 0, hand_card_idx]]
+        assert all(c in set(meta_deck.cards) for c in opp_hand_0)
+        assert all(c in hog_set for c in opp_hand_1)
+
+
+def test_v15_global_rollout_adv_norm_and_slot_mean_l2() -> None:
+    """Verify rollout advantage norm guards losing tiers, matches 2-rank DDP, & bounds logits."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    from training.ppo_learner import _masked_slot_mean_l2, normalize_rollout_advantages
+
+    rng = np.random.default_rng(7)
+    n_seq, seq_t = 12, 16  # 192 frames total
+    adv = np.zeros((n_seq, seq_t), dtype=np.float32)
+    valid = np.ones((n_seq, seq_t), dtype=np.float32)
+    opp_tier = np.zeros((n_seq, seq_t), dtype=np.int64)
+    out_target = np.zeros((n_seq, seq_t), dtype=np.float32)
+    out_mask = np.ones((n_seq, seq_t), dtype=np.float32)
+
+    # Seq 0..7: tier 1 (scripted), 64 wins + 64 losses around positive mean +1.0
+    opp_tier[:8] = 1
+    adv[:4] = rng.normal(loc=1.5, scale=0.4, size=(4, seq_t)).astype(np.float32)
+    out_target[:4] = 1.0  # 64 won frames
+    adv[4:8] = rng.normal(loc=0.5, scale=0.4, size=(4, seq_t)).astype(np.float32)
+    out_target[4:8] = 0.0
+
+    # Seq 8..11: tier 3 (everlight), all losses with negative advantages (-1.5)
+    opp_tier[8:] = 3
+    adv[8:] = rng.normal(loc=-1.5, scale=0.3, size=(4, seq_t)).astype(np.float32)
+    out_target[8:] = 0.0  # 0 won frames (< min_tier_win_frames=32)
+
+    normed = normalize_rollout_advantages(
+        torch.from_numpy(adv),
+        torch.from_numpy(valid),
+        torch.from_numpy(opp_tier),
+        outcome_target=torch.from_numpy(out_target),
+        outcome_mask=torch.from_numpy(out_mask),
+        is_distributed=False,
+        min_tier_samples=64,
+        min_tier_win_frames=32,
+    )
+    # Tier 1 meets >=64 samples & >=32 win frames -> zero-mean, unit-std within tier 1
+    assert float(normed[:8].mean().item()) == pytest.approx(0.0, abs=1e-4)
+    assert float(normed[:8].std(unbiased=False).item()) == pytest.approx(1.0, abs=1e-3)
+    # Tier 3 has 0 won frames -> falls back to global norm, preserving negative mean!
+    assert float(normed[8:].mean().item()) < -0.5
+
+    # Verify 2-rank DDP matches single-process global normalization
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    p0 = ctx.Process(
+        target=_ddp_norm_worker,
+        args=(0, 2, port, adv[:6], valid[:6], opp_tier[:6], out_target[:6], out_mask[:6], out_q),
+    )
+    p1 = ctx.Process(
+        target=_ddp_norm_worker,
+        args=(1, 2, port, adv[6:], valid[6:], opp_tier[6:], out_target[6:], out_mask[6:], out_q),
+    )
+    p0.start()
+    p1.start()
+    results = dict([out_q.get(timeout=30), out_q.get(timeout=30)])
+    p0.join(timeout=30)
+    p1.join(timeout=30)
+    assert p0.exitcode == 0 and p1.exitcode == 0
+    np.testing.assert_allclose(results[0], normed[:6].numpy(), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(results[1], normed[6:].numpy(), atol=1e-5, rtol=1e-5)
+
+    # Verify _masked_slot_mean_l2 penalizes -25 drifted logits toward 0
+    slot_logits = torch.full((2, 4), -25.0, requires_grad=True)
+    slot_mask = torch.tensor([[True, True, False, False], [True, False, False, False]])
+    loss = _masked_slot_mean_l2(slot_logits, slot_mask).mean()
+    assert float(loss.item()) == pytest.approx(625.0)
+    loss.backward()
+    assert slot_logits.grad is not None
+    # Negative grad -> gradient descent step increases -25 toward 0
+    assert float(slot_logits.grad[0, 0].item()) < -10.0
+    assert float(slot_logits.grad[0, 2].item()) == pytest.approx(0.0)
+
+
+def test_v15_ema_init_anchor_handoff_snapshot_seeding_and_best_det_gate(tmp_path: Path) -> None:
+    """Verify EMA init, distinct frozen_bc handoff, snapshot seeding, aux path, & micro gate."""
+    from models.dilated_resnet_gru import DilatedResNetGRU
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    # Build reference weights via a tiny learner to obtain card_stats_matrix
+    probe_cfg = PPOConfig(
+        out_dir=str(tmp_path / "probe"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(probe_cfg) as p_learner:
+        card_stats_mat = p_learner.encoder.card_stats_matrix
+
+    m_u599_raw = DilatedResNetGRU(card_stats_mat, mcfg)
+    m_u599_ema = DilatedResNetGRU(card_stats_mat, mcfg)
+    m_u275_ema = DilatedResNetGRU(card_stats_mat, mcfg)
+    with torch.no_grad():
+        for p in m_u599_raw.parameters():
+            p.fill_(0.05)
+        for p in m_u599_ema.parameters():
+            p.fill_(0.25)
+        for p in m_u275_ema.parameters():
+            p.fill_(-0.15)
+
+    p_u599 = tmp_path / "u599.pt"
+    p_u275 = tmp_path / "u275.pt"
+    torch.save(
+        {
+            "model_state": m_u599_raw.state_dict(),
+            "ema_model_state": m_u599_ema.state_dict(),
+            "update": 599,
+            "env_steps": 5_654_293,
+        },
+        p_u599,
+    )
+    torch.save(
+        {
+            "model_state": m_u599_raw.state_dict(),
+            "ema_model_state": m_u275_ema.state_dict(),
+            "update": 275,
+            "env_steps": 2_594_461,
+        },
+        p_u275,
+    )
+
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v15_init"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=4,
+        num_minibatches=1,
+        update_epochs=1,
+        opponent="mixed",
+        opponent_mix={"scripted": 0.5, "self_snapshot": 0.5},
+        init_checkpoint=str(p_u599),
+        init_use_ema=True,
+        frozen_bc_checkpoint=str(p_u275),
+        snapshot_seed_checkpoints=[str(p_u275), str(p_u599)],
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        bc_kl_coef_start=0.020,
+        bc_kl_coef_end=0.005,
+        frozen_bc_kl_coef=0.015,
+        frozen_bc_kl_coef_end=0.005,
+        frozen_bc_kl_anneal_updates=3,
+        bc_aux_coef=0.0,
+        det_eval_interval=1,
+        det_eval_episodes=2,
+        det_eval_micro_tests=True,
+        best_det_min_update=1,
+        best_det_min_micro_rate=0.99,  # intentionally higher than untrained smoke model
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        learner.prepare_initialization()
+        # Model + anchor initialized from u599 EMA (0.25), frozen_bc from u275 EMA (-0.15)
+        assert float(next(learner.model.parameters()).mean().item()) == pytest.approx(0.25)
+        assert learner.anchor_model is not None
+        assert float(next(learner.anchor_model.parameters()).mean().item()) == pytest.approx(0.25)
+        assert learner.frozen_bc_model is not None
+        assert float(next(learner.frozen_bc_model.parameters()).mean().item()) == pytest.approx(
+            -0.15
+        )
+        assert len(learner._snapshot_pool) == 2
+
+        learner.update_step = 1
+        assert learner._current_frozen_bc_kl_coef() == pytest.approx(0.015)
+        learner.update_step = 2
+        assert learner._current_frozen_bc_kl_coef() == pytest.approx(0.010)
+        learner.update_step = 3
+        assert learner._current_frozen_bc_kl_coef() == pytest.approx(0.005)
+        learner.update_step = 0
+
+        hist = learner.train(updates=1)
+        assert len(hist) == 1
+        assert hist[0]["frozen_bc_kl_coef"] == pytest.approx(0.015)
+        # best_det_min_micro_rate=0.99 blocked promotion of untrained smoke model
+        assert not (Path(cfg.out_dir) / "best_det.pt").exists()
+
+
+def test_v15_distributed_two_rank_continuation_with_everlight_and_det_eval(
+    tmp_path: Path,
+) -> None:
+    """Verify 2-rank v15 continuation with Everlight sample=False, snapshot seeds, & DET_EVAL."""
+    import json
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    import yaml
+
+    from models.dilated_resnet_gru import DilatedResNetGRU
+    from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT
+
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present")
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    probe_cfg = PPOConfig(
+        out_dir=str(tmp_path / "probe_d"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(probe_cfg) as p_learner:
+        card_stats_mat = p_learner.encoder.card_stats_matrix
+
+    m_init = DilatedResNetGRU(card_stats_mat, mcfg)
+    m_fbc = DilatedResNetGRU(card_stats_mat, mcfg)
+    p_init = tmp_path / "init_u599.pt"
+    p_fbc = tmp_path / "fbc_u275.pt"
+    torch.save(
+        {"model_state": m_init.state_dict(), "ema_model_state": m_init.state_dict()},
+        p_init,
+    )
+    torch.save(
+        {"model_state": m_fbc.state_dict(), "ema_model_state": m_fbc.state_dict()},
+        p_fbc,
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    out_dir = tmp_path / "v15_dist_ppo"
+    cfg_path = tmp_path / "v15_dist_cfg.yaml"
+    cfg_dict = {
+        "out_dir": str(out_dir),
+        "device": "cpu",
+        "seed": 31,
+        "opponent": "mixed",
+        "opponent_mix": {"everlight": 0.5, "self_snapshot": 0.5},
+        "everlight_device": "cpu",
+        "everlight_sample": False,
+        "init_checkpoint": str(p_init),
+        "init_use_ema": True,
+        "frozen_bc_checkpoint": str(p_fbc),
+        "snapshot_seed_checkpoints": [str(p_fbc), str(p_init)],
+        "bc_kl_coef_start": 0.020,
+        "bc_kl_coef_end": 0.005,
+        "frozen_bc_kl_coef": 0.015,
+        "frozen_bc_kl_coef_end": 0.005,
+        "frozen_bc_kl_anneal_updates": 2,
+        "anchor_refresh_pin_slot": False,
+        "ema_decay": 0.990,
+        "p_win_label_smoothing": 0.05,
+        "bc_aux_coef": 0.025,
+        "bc_aux_coef_end": 0.010,
+        "bc_aux_anneal_updates": 2,
+        "bc_aux_max_chunks": 8,
+        "bc_aux_batch_chunks": 2,
+        "bc_aux_burn_in": 4,
+        "bc_aux_targeted_d1_episodes": 2,
+        "bc_aux_targeted_d1_chunks": 4,
+        "bc_cache_aux_name": "bc_aux_chunks_v15_test.pt",
+        "env": {
+            "num_envs": 2,
+            "threads": 2,
+            "decision_ticks": 10,
+            "fast_chain_ticks": 1,
+            "max_fast_chain": 3,
+            "max_ticks": None,
+            "inactivity_mode": "none",
+            "force_opening_play": True,
+        },
+        "model": mcfg.to_dict(),
+        "bc_warmstart": {"enabled": False},
+        "reward": {"beta_hp": 0.30, "lambda_leak": 0.10, "lambda_stall": 0.0},
+        "ppo": {
+            "steps_per_rollout": 16,
+            "seq_len": 8,
+            "total_updates": 2,
+            "lr": 1.2e-4,
+            "lr_end": 3.5e-5,
+            "slot_logit_mean_l2_coef": 1e-4,
+            "adv_norm_min_tier_samples": 16,
+            "adv_norm_min_tier_win_frames": 8,
+            "num_minibatches": 1,
+            "update_epochs": 1,
+            "save_every_updates": 1,
+            "det_eval_interval": 2,
+            "det_eval_episodes": 2,
+            "det_eval_d1_episodes": 0,
+            "det_eval_everlight_episodes": 2,
+            "det_eval_seed": 20_000,
+            "det_eval_micro_tests": False,
+            "best_det_min_update": 1,
+        },
+        "checkpoint_sync": {"sync_interval_minutes": 0.0},
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False), encoding="utf-8")
+
+    env = os.environ.copy()
+    env.setdefault("MASTER_ADDR", "127.0.0.1")
+    if sys.platform == "darwin":
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--nproc_per_node=2",
+            "--master_addr=127.0.0.1",
+            f"--master_port={port}",
+            "--local_addr=127.0.0.1",
+            "-m",
+            "training.ppo_learner",
+            "--config",
+            str(cfg_path),
+            "--out-dir",
+            str(out_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "pre-seeded snapshot_pool with 2 checkpoints" in proc.stdout
+    assert "detEL=" in proc.stdout
+    assert (out_dir / "latest.pt").is_file()
+    assert (out_dir / "best_det.pt").is_file()
+    assert (out_dir / "bc_aux_chunks_v15_test.pt").is_file()
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [int(r["update"]) for r in rows] == [1, 2]
+    assert rows[-1]["faults"] == 0.0
+    assert rows[0]["frozen_bc_kl_coef"] == pytest.approx(0.015)
+    assert rows[1]["frozen_bc_kl_coef"] == pytest.approx(0.005)
+    assert "det_wr_everlight" in rows[-1]
+    assert np.isfinite(float(rows[-1]["policy_loss"]))
+    assert np.isfinite(float(rows[-1]["value_loss"]))
+
 

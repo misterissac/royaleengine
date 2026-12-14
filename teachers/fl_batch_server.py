@@ -87,8 +87,14 @@ class BatchedPolicyService:
             "checkpoint_sha256": self.loaded.checkpoint_sha256,
         }
 
-    def _act_batch(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+    def _act_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        sample_override: bool | None = None,
+    ) -> dict[str, Any]:
         started_ns = time.perf_counter_ns()
+        use_sample = self.sample if sample_override is None else bool(sample_override)
         results_by_idx: list[dict[str, Any] | None] = [None] * len(items)
         act_indices: list[int] = []
         act_slots: list[_SessionSlot] = []
@@ -134,7 +140,7 @@ class BatchedPolicyService:
                     dtype=torch.float16,
                     enabled=self.fp16,
                 ):
-                    if self.sample:
+                    if use_sample:
                         output = self.loaded.model.sample_for_ppo_rollout(
                             model_batch, combined_state, episode_start=ep_start, validate=False
                         )
@@ -206,7 +212,11 @@ class BatchedPolicyService:
                 self.end_session(str(sid))
             return {"ok": True}
         if op in ("act_batch", "step_batch"):
-            return self._act_batch(list(request.get("items") or ()))
+            req_sample = request.get("sample")
+            return self._act_batch(
+                list(request.get("items") or ()),
+                sample_override=(None if req_sample is None else bool(req_sample)),
+            )
         if op in ("observe", "act"):
             sid = str(request.get("session_id", "default"))
             batch_resp = self._act_batch(
