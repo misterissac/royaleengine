@@ -1734,7 +1734,7 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v15 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v16 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
@@ -1742,18 +1742,33 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.everlight_sample is False
     assert cfg.init_use_ema is True
     assert cfg.bc_warmstart.enabled is False
-    assert cfg.lr == pytest.approx(1.2e-4)
-    assert cfg.lr_end == pytest.approx(3.5e-5)
-    assert cfg.total_updates == 400
-    assert cfg.frozen_bc_kl_coef == pytest.approx(0.015)
-    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.005)
+    assert cfg.lr == pytest.approx(1.0e-4)
+    assert cfg.lr_end == pytest.approx(5.0e-5)
+    assert cfg.total_updates == 350
+    assert cfg.bc_kl_coef_start == pytest.approx(0.015)
+    assert cfg.bc_kl_coef_end == pytest.approx(0.003)
+    assert cfg.anchor_refresh_interval == 50
+    assert cfg.frozen_bc_kl_coef == pytest.approx(0.005)
+    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.0)
     assert cfg.anchor_refresh_pin_slot is False
     assert cfg.slot_logit_mean_l2_coef == pytest.approx(1e-4)
     assert cfg.adv_norm_min_tier_samples == 64
     assert cfg.adv_norm_min_tier_win_frames == 32
+    assert cfg.adv_stage_center is True
+    assert cfg.adv_stage_scale_std is True
+    assert cfg.bc_aux_sil_enabled is True
+    assert cfg.bc_aux_sil_sample_frac == pytest.approx(0.65)
+    assert cfg.bc_aux_chunks_path == ""
+    assert cfg.bc_aux_targeted_d1_episodes == 32
+    assert cfg.bc_aux_targeted_d1_chunks == 48
+    assert cfg.reward.beta_hp == pytest.approx(0.25)
     assert cfg.det_eval_seed == 20_000
-    assert cfg.det_eval_everlight_episodes == 12
-    assert cfg.best_det_min_micro_rate == pytest.approx(0.785)
+    assert cfg.det_eval_everlight_episodes == 24
+    assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
+    assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
+    assert cfg.det_eval_keep_top_k == 3
+    assert cfg.best_det_min_micro_rate == pytest.approx(0.0)
+    assert cfg.best_el_min_update == 50
     assert cfg.max_wall_minutes == pytest.approx(570.0)
 
     meta_deck = META_OPPONENT_DECKS[0]
@@ -2159,5 +2174,340 @@ def test_v15_distributed_two_rank_continuation_with_everlight_and_det_eval(
     assert "det_wr_everlight" in rows[-1]
     assert np.isfinite(float(rows[-1]["policy_loss"]))
     assert np.isfinite(float(rows[-1]["value_loss"]))
+
+
+def _ddp_stage_center_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    adv_shard: np.ndarray,
+    mask_shard: np.ndarray,
+    scale_std: bool,
+    out_q,
+) -> None:
+    import os
+    import sys
+
+    import torch.distributed as dist
+
+    from training.ppo_learner import center_stage_advantages
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if sys.platform == "darwin":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        res = center_stage_advantages(
+            torch.from_numpy(adv_shard),
+            torch.from_numpy(mask_shard),
+            is_distributed=True,
+            scale_std=scale_std,
+        )
+        out_q.put((rank, res.numpy()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_v16_stage_centered_advantages_and_mps_parity(tmp_path: Path) -> None:
+    """Verify stage-centered slot/tile adv, 2-rank DDP, MPS parity, and unbiased lr=0 PG."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    from training.ppo_learner import center_stage_advantages, normalize_rollout_advantages
+
+    rng = np.random.default_rng(17)
+    n_seq, seq_t = 10, 16
+    is_play = np.zeros((n_seq, seq_t), dtype=bool)
+    is_play[:, :2] = True  # ~12.5% PLAY vs 87.5% WAIT
+    adv = rng.normal(loc=0.15, scale=0.25, size=(n_seq, seq_t)).astype(np.float32)
+    adv[is_play] = rng.normal(loc=-0.35, scale=0.20, size=int(is_play.sum())).astype(np.float32)
+    valid = np.ones((n_seq, seq_t), dtype=np.float32)
+    opp_tier = np.zeros((n_seq, seq_t), dtype=np.int64)
+    slot_mask = is_play.astype(np.float32)
+    slot_mask[:2, 1] = 0.0  # subset of PLAY frames with >=2 legal slots
+
+    adv_global = normalize_rollout_advantages(
+        torch.from_numpy(adv),
+        torch.from_numpy(valid),
+        torch.from_numpy(opp_tier),
+        is_distributed=False,
+    )
+    # Without stage-centering, PLAY advantages have negative mean
+    assert float(adv_global[torch.from_numpy(is_play)].mean().item()) < -0.5
+
+    adv_slot = center_stage_advantages(
+        adv_global,
+        torch.from_numpy(slot_mask),
+        is_distributed=False,
+        scale_std=True,
+    )
+    sm_bool = torch.from_numpy(slot_mask > 0.5)
+    assert float(adv_slot[sm_bool].mean().item()) == pytest.approx(0.0, abs=1e-5)
+    assert float(adv_slot[sm_bool].std(unbiased=False).item()) == pytest.approx(1.0, abs=1e-4)
+    assert float(adv_slot[~sm_bool].abs().max().item()) == pytest.approx(0.0)
+
+    # 2-rank DDP parity for center_stage_advantages
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    p0 = ctx.Process(
+        target=_ddp_stage_center_worker,
+        args=(0, 2, port, adv_global[:5].numpy(), slot_mask[:5], True, out_q),
+    )
+    p1 = ctx.Process(
+        target=_ddp_stage_center_worker,
+        args=(1, 2, port, adv_global[5:].numpy(), slot_mask[5:], True, out_q),
+    )
+    p0.start()
+    p1.start()
+    ddp_res = dict([out_q.get(timeout=30), out_q.get(timeout=30)])
+    p0.join(timeout=30)
+    p1.join(timeout=30)
+    assert p0.exitcode == 0 and p1.exitcode == 0
+    np.testing.assert_allclose(ddp_res[0], adv_slot[:5].numpy(), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(ddp_res[1], adv_slot[5:].numpy(), atol=1e-5, rtol=1e-5)
+
+    # MPS portability & CPU parity (when Apple Silicon MPS is available)
+    if torch.backends.mps.is_available():
+        mps_dev = torch.device("mps")
+        adv_global_mps = normalize_rollout_advantages(
+            torch.from_numpy(adv).to(mps_dev),
+            torch.from_numpy(valid).to(mps_dev),
+            torch.from_numpy(opp_tier).to(mps_dev),
+            is_distributed=False,
+        )
+        np.testing.assert_allclose(adv_global_mps.cpu().numpy(), adv_global.numpy(), atol=1e-5)
+        adv_slot_mps = center_stage_advantages(
+            adv_global_mps,
+            torch.from_numpy(slot_mask).to(mps_dev),
+            is_distributed=False,
+            scale_std=True,
+        )
+        np.testing.assert_allclose(adv_slot_mps.cpu().numpy(), adv_slot.numpy(), atol=1e-5)
+
+    # Live lr=0.0 PPO rollout: stage-centered pg_type, pg_slot, pg_tile, policy_loss must be ~0
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "adv_diag_lr0"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=4,
+        threads=2,
+        steps_per_rollout=32,
+        seq_len=16,
+        total_updates=2,
+        num_minibatches=1,
+        update_epochs=1,
+        lr=0.0,
+        lr_end=0.0,
+        adv_stage_center=True,
+        adv_stage_scale_std=True,
+        bc_kl_coef_start=0.0,
+        bc_kl_coef_end=0.0,
+        opponent="scripted",
+        force_opening_play=True,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        hist = learner.train(updates=2)
+    assert len(hist) == 2
+    for row in hist:
+        assert abs(float(row["pg_type"])) < 1e-4
+        assert abs(float(row["pg_slot"])) < 1e-4
+        assert abs(float(row["pg_tile"])) < 1e-4
+        assert abs(float(row["policy_loss"])) < 1e-4
+
+
+def test_v16_online_sil_buffer_and_soft_micro_best_el_topk(tmp_path: Path) -> None:
+    """Verify SIL harvesting/sampling, sil_chunks.pt resume, soft micro penalty, & top-K/best_el."""
+    from eval.gauntlet import run_fast_det_eval
+    from features.card_stats import STAT_NAMES
+    from sim.action_space import ACTION_PLAY_CARD
+    from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT
+    from training.bc_warmstart import _ACTOR_OBS_KEYS
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    out_dir = tmp_path / "v16_sil_topk"
+    remote_dir = tmp_path / "v16_remote"
+    cfg = PPOConfig(
+        out_dir=str(out_dir),
+        sync_backend="local",
+        sync_local_dir=str(remote_dir),
+        sync_interval_minutes=0.01,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=1,
+        update_epochs=1,
+        opponent="scripted",
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        bc_aux_coef=0.02,
+        bc_aux_coef_end=0.01,
+        bc_aux_burn_in=2,
+        bc_aux_batch_chunks=4,
+        bc_aux_sil_enabled=True,
+        bc_aux_sil_sample_frac=0.65,
+        bc_aux_sil_everlight_max_chunks=8,
+        bc_aux_sil_mirror_max_chunks=4,
+        bc_aux_sil_max_add_everlight=4,
+        bc_aux_sil_max_add_mirror=4,
+        det_eval_interval=1,
+        det_eval_episodes=2,
+        det_eval_micro_tests=True,
+        det_eval_micro_penalty_threshold=0.99,
+        det_eval_micro_penalty=0.10,
+        det_eval_keep_top_k=2,
+        best_det_min_update=1,
+        best_det_min_micro_rate=0.0,
+        save_every_updates=1,
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        learner.prepare_initialization()
+        # Verify soft micro penalty in run_fast_det_eval
+        res_nopen = run_fast_det_eval(
+            learner.model,
+            learner.encoder,
+            learner.card_stats,
+            learner.device,
+            episodes_per_opponent=2,
+            seed=20_000,
+            threads=1,
+            eval_micro_tests=True,
+            micro_penalty_threshold=0.99,
+            micro_penalty=0.0,
+        )
+        res_pen = run_fast_det_eval(
+            learner.model,
+            learner.encoder,
+            learner.card_stats,
+            learner.device,
+            episodes_per_opponent=2,
+            seed=20_000,
+            threads=1,
+            eval_micro_tests=True,
+            micro_penalty_threshold=0.99,
+            micro_penalty=0.10,
+        )
+        assert res_nopen["det_micro_pass_rate"] < 0.99
+        assert res_pen["det_composite_score"] == pytest.approx(
+            res_nopen["det_composite_score"] - 0.10, abs=1e-6
+        )
+
+        # Build synthetic seq_data to test _harvest_sil_chunks & boundary masking
+        sl = 8
+        n_seq = 3
+        spell_idx = int(
+            np.flatnonzero(
+                learner.encoder.card_stats_matrix[:, STAT_NAMES.index("is_spell")] > 0.5
+            )[0]
+        )
+        seq_data: dict[str, np.ndarray] = {
+            "grid_base": np.zeros((n_seq, sl, 24, 32, 18), dtype=np.float32),
+            "grid_friendly_ids": np.zeros((n_seq, sl, 32, 18), dtype=np.int64),
+            "grid_enemy_ids": np.zeros((n_seq, sl, 32, 18), dtype=np.int64),
+            "global_scalars": np.zeros((n_seq, sl, 110), dtype=np.float32),
+            "hand_meta": np.zeros((n_seq, sl, 4, 6), dtype=np.float32),
+            "hand_ids": np.full((n_seq, sl, 4), spell_idx, dtype=np.int64),
+            "next_id": np.zeros((n_seq, sl), dtype=np.int64),
+            "queue_ids": np.zeros((n_seq, sl, 4), dtype=np.int64),
+            "ability_champ_ids": np.zeros((n_seq, sl, 2), dtype=np.int64),
+            "enemy_seen_ids": np.zeros((n_seq, sl, 8), dtype=np.int64),
+            "enemy_seen_meta": np.zeros((n_seq, sl, 8, 10), dtype=np.float32),
+            "type_mask": np.ones((n_seq, sl, 4), dtype=bool),
+            "slot_mask": np.ones((n_seq, sl, 4), dtype=bool),
+            "tile_mask": np.ones((n_seq, sl, 4, 576), dtype=bool),
+            "actions": np.full((n_seq, sl), ACTION_PLAY_CARD + 10, dtype=np.int64),
+            "dones_gru": np.zeros((n_seq, sl), dtype=np.float32),
+            "valid": np.ones((n_seq, sl), dtype=np.float32),
+            "opp_tier": np.zeros((n_seq, sl), dtype=np.int64),
+            "outcome_target": np.zeros((n_seq, sl), dtype=np.float32),
+            "outcome_mask": np.ones((n_seq, sl), dtype=np.float32),
+        }
+        # Chunk 0: tier 3 (everlight), straddles win [0..4] and loss [4..8]
+        seq_data["opp_tier"][0, :] = 3
+        seq_data["outcome_target"][0, :4] = 1.0
+        seq_data["outcome_target"][0, 4:] = 0.0
+        # Chunk 1: tier 4 (self_snapshot), all won
+        seq_data["opp_tier"][1, :] = 4
+        seq_data["outcome_target"][1, :] = 1.0
+        # Chunk 2: tier 1 (scripted), all won -> must NOT be harvested into SIL
+        seq_data["opp_tier"][2, :] = 1
+        seq_data["outcome_target"][2, :] = 1.0
+
+        added_el, added_mir = learner._harvest_sil_chunks(seq_data)
+        assert added_el == 1 and added_mir == 1
+        assert len(learner._sil_everlight_chunks) == 1
+        assert len(learner._sil_mirror_chunks) == 1
+        el_ch = learner._sil_everlight_chunks[0]
+        assert set(_ACTOR_OBS_KEYS).issubset(el_ch.keys())
+        assert np.array_equal(el_ch["valid"], np.array([True] * 4 + [False] * 4))
+        assert bool(el_ch["is_spell_play"][2]) is True
+
+        # _compute_bc_aux_loss runs cleanly over SIL chunks with finite gradients
+        learner._has_bc_aux = True
+        learner.optimizer.zero_grad(set_to_none=True)
+        aux_loss = learner._compute_bc_aux_loss()
+        assert torch.isfinite(aux_loss) and float(aux_loss.item()) > 0.0
+        aux_loss.backward()
+        assert any(p.grad is not None for p in learner.model.parameters())
+
+        # Save sil_chunks.pt and run 2 updates for top-K retention & sil_chunks persistence
+        learner.train(updates=2)
+        assert (out_dir / "best_det.pt").is_file()
+        assert (out_dir / "sil_chunks.pt").is_file()
+        assert len(learner._top_det_ckpts) >= 1
+        assert len(learner._top_det_ckpts) <= 2
+
+    # Verify reload restores SIL chunks and top_det_ckpts
+    with RecurrentPPOLearner(cfg) as learner2:
+        assert learner2.try_resume() is True
+        learner2.prepare_initialization()
+        assert len(learner2._sil_everlight_chunks) >= 1
+        assert len(learner2._sil_mirror_chunks) >= 1
+        assert len(learner2._top_det_ckpts) >= 1
+
+    # Verify best_el.pt when Everlight checkpoint is available
+    if DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        el_dir = tmp_path / "v16_best_el"
+        el_cfg = PPOConfig(
+            out_dir=str(el_dir),
+            sync_interval_minutes=0.0,
+            device="cpu",
+            num_envs=2,
+            threads=1,
+            steps_per_rollout=16,
+            seq_len=8,
+            total_updates=1,
+            num_minibatches=1,
+            update_epochs=1,
+            opponent="scripted",
+            everlight_device="cpu",
+            everlight_sample=False,
+            bc_warmstart=BCWarmstartConfig(enabled=False),
+            det_eval_interval=1,
+            det_eval_episodes=2,
+            det_eval_everlight_episodes=2,
+            det_eval_micro_tests=False,
+            det_eval_keep_top_k=2,
+            best_det_min_update=1,
+            best_el_min_update=1,
+            model=mcfg,
+        )
+        with RecurrentPPOLearner(el_cfg) as el_learner:
+            el_learner.train(updates=1)
+        assert (el_dir / "best_det.pt").is_file()
+        assert (el_dir / "best_el.pt").is_file()
+        assert (el_dir / "top_det_u1.pt").is_file()
 
 

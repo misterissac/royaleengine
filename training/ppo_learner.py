@@ -21,7 +21,7 @@ import yaml
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
-from features.card_stats import CardStatsTable
+from features.card_stats import STAT_NAMES, CardStatsTable
 from features.encoder import (
     ENCODER_VERSION,
     OPP_TIER_DIM,
@@ -53,6 +53,7 @@ from sim.delay_wrapper import DelayWrapperConfig
 
 from .bc_warmstart import (
     _ACTOR_OBS_KEYS,
+    _COMPACT_DTYPES,
     _RUNTIME_DTYPES,
     BCWarmstartConfig,
     collect_targeted_d1_aux_chunks,
@@ -178,6 +179,14 @@ class PPOConfig:
     bc_aux_chunks_path: str = ""
     bc_aux_targeted_d1_episodes: int = 0
     bc_aux_targeted_d1_chunks: int = 0
+    bc_aux_sil_enabled: bool = False
+    bc_aux_sil_sample_frac: float = 0.65
+    bc_aux_sil_everlight_max_chunks: int = 80
+    bc_aux_sil_mirror_max_chunks: int = 48
+    bc_aux_sil_everlight_frac: float = 0.70
+    bc_aux_sil_max_add_everlight: int = 8
+    bc_aux_sil_max_add_mirror: int = 4
+    mask_critic_opp_tier: bool = False
 
     # Reward
     reward: RewardConfig = field(default_factory=RewardConfig)
@@ -208,6 +217,8 @@ class PPOConfig:
     slot_logit_mean_l2_coef: float = 0.0
     adv_norm_min_tier_samples: int = 64
     adv_norm_min_tier_win_frames: int = 32
+    adv_stage_center: bool = True
+    adv_stage_scale_std: bool = True
     pg_type_weight: float = 1.0
     pg_slot_weight: float = 1.2
     pg_tile_weight: float = 0.60
@@ -238,8 +249,12 @@ class PPOConfig:
     det_eval_everlight_episodes: int = 0
     det_eval_seed: int = 20_000
     det_eval_micro_tests: bool = False
+    det_eval_micro_penalty_threshold: float = 0.75
+    det_eval_micro_penalty: float = 0.0
+    det_eval_keep_top_k: int = 0
     best_det_min_update: int = 0
     best_det_min_micro_rate: float = 0.0
+    best_el_min_update: int = -1
     max_wall_minutes: float = 0.0
     bc_cache_init_name: str = "bc_init.pt"
     bc_cache_aux_name: str = "bc_aux_chunks.pt"
@@ -490,12 +505,13 @@ def normalize_rollout_advantages(
 ) -> torch.Tensor:
     """Globally (DDP-synced) normalize rollout advantages with sparse/all-loss tier guard."""
     dev = adv.device
-    m = (valid > 0.5).to(dtype=torch.float64)
-    a = adv.to(dtype=torch.float64)
+    acc_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    m = (valid > 0.5).to(dtype=acc_dtype)
+    a = adv.to(dtype=acc_dtype)
     t_ids = opp_tier.to(dtype=torch.long)
 
     # Pass 1: global & per-tier counts, sums, and won-episode frame counts
-    stats1 = torch.zeros(2 + 3 * OPP_TIER_DIM, dtype=torch.float64, device=dev)
+    stats1 = torch.zeros(2 + 3 * OPP_TIER_DIM, dtype=acc_dtype, device=dev)
     stats1[0] = m.sum()
     stats1[1] = (a * m).sum()
     has_out = outcome_target is not None and outcome_mask is not None
@@ -505,11 +521,11 @@ def normalize_rollout_advantages(
     else:
         win_mask = None
     for tid in range(OPP_TIER_DIM):
-        tm = m * (t_ids == tid).to(dtype=torch.float64)
+        tm = m * (t_ids == tid).to(dtype=acc_dtype)
         stats1[2 + 3 * tid] = tm.sum()
         stats1[2 + 3 * tid + 1] = (a * tm).sum()
         if win_mask is not None:
-            stats1[2 + 3 * tid + 2] = (tm * win_mask.to(dtype=torch.float64)).sum()
+            stats1[2 + 3 * tid + 2] = (tm * win_mask.to(dtype=acc_dtype)).sum()
 
     if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
         torch_dist.all_reduce(stats1, op=torch_dist.ReduceOp.SUM)
@@ -524,10 +540,10 @@ def normalize_rollout_advantages(
     t_win_frames = [stats1[2 + 3 * tid + 2] for tid in range(OPP_TIER_DIM)]
 
     # Pass 2: exact centered sum-of-squares across ranks
-    stats2 = torch.zeros(1 + OPP_TIER_DIM, dtype=torch.float64, device=dev)
+    stats2 = torch.zeros(1 + OPP_TIER_DIM, dtype=acc_dtype, device=dev)
     stats2[0] = ((a - g_mean).pow(2) * m).sum()
     for tid in range(OPP_TIER_DIM):
-        tm = m * (t_ids == tid).to(dtype=torch.float64)
+        tm = m * (t_ids == tid).to(dtype=acc_dtype)
         stats2[1 + tid] = ((a - t_means[tid]).pow(2) * tm).sum()
 
     if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
@@ -553,6 +569,41 @@ def normalize_rollout_advantages(
             out = torch.where(tm_bool, t_normed, out)
 
     return out.to(dtype=adv.dtype)
+
+
+def center_stage_advantages(
+    adv: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    is_distributed: bool = False,
+    scale_std: bool = False,
+) -> torch.Tensor:
+    """Center (and optionally std-normalize) advantages strictly within one stage's active mask."""
+    dev = adv.device
+    acc_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    m = (mask > 0.5).to(dtype=acc_dtype)
+    a = adv.to(dtype=acc_dtype)
+
+    stats1 = torch.zeros(2, dtype=acc_dtype, device=dev)
+    stats1[0] = m.sum()
+    stats1[1] = (a * m).sum()
+    if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+        torch_dist.all_reduce(stats1, op=torch_dist.ReduceOp.SUM)
+
+    count = stats1[0]
+    if float(count.item()) < 2.0:
+        return (a * m).to(dtype=adv.dtype)
+
+    mean = stats1[1] / count.clamp(min=1.0)
+    centered = (a - mean) * m
+    if scale_std:
+        var_sum = (centered.pow(2) * m).sum()
+        if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+            torch_dist.all_reduce(var_sum, op=torch_dist.ReduceOp.SUM)
+        std = (var_sum / count.clamp(min=1.0)).sqrt()
+        if float(std.item()) > 1e-8:
+            centered = (centered / (std + 1e-8)) * m
+    return centered.to(dtype=adv.dtype)
 
 
 def _masked_clipped_pg(
@@ -1110,6 +1161,8 @@ class RecurrentPPOLearner:
         self._opp_hx: torch.Tensor | None = None
         self._env_snap_id = np.full(n_envs, -1, dtype=np.int64)
         self._best_det_key: tuple[float, float] = (-1.0, -1.0)
+        self._best_el_key: tuple[float, float] = (-1.0, -1.0)
+        self._top_det_ckpts: list[tuple[float, float, int, str]] = []
         self._last_det_wr_scripted: float = 0.0
         self._last_det_wr_search_d0: float = 0.0
         self._last_det_wr_search_d1: float = 0.0
@@ -1120,6 +1173,33 @@ class RecurrentPPOLearner:
         self._last_det_active_cards: float = 0.0
         self._last_det_composite_score: float = 0.0
         self._bc_aux_chunks: list[dict[str, np.ndarray]] = []
+        self._sil_everlight_chunks: deque[dict[str, np.ndarray]] = deque(
+            maxlen=max(1, int(config.bc_aux_sil_everlight_max_chunks))
+        )
+        self._sil_mirror_chunks: deque[dict[str, np.ndarray]] = deque(
+            maxlen=max(1, int(config.bc_aux_sil_mirror_max_chunks))
+        )
+        self._sil_is_spell_lut = (
+            np.asarray(
+                self.encoder.card_stats_matrix[:, STAT_NAMES.index("is_spell")],
+                dtype=np.float32,
+            )
+            > 0.5
+        )
+        self._sil_is_bldg_lut = (
+            np.asarray(
+                self.encoder.card_stats_matrix[:, STAT_NAMES.index("is_building")],
+                dtype=np.float32,
+            )
+            > 0.5
+        )
+        self._sil_is_wincon_lut = (
+            np.asarray(
+                self.encoder.card_stats_matrix[:, STAT_NAMES.index("targets_buildings_only")],
+                dtype=np.float32,
+            )
+            > 0.5
+        )
         self._has_bc_aux: bool = False
         self._initialized = False
         self.syncer = self._build_syncer() if self.is_main_process else None
@@ -1532,10 +1612,49 @@ class RecurrentPPOLearner:
         if self.is_distributed:
             torch_dist.barrier()
             _broadcast_model(self.model, src=0)
-        has_aux_local = int(bc_aux_enabled and len(self._bc_aux_chunks) > 0)
+        if (
+            self.update_step > 0
+            and bool(self.config.bc_aux_sil_enabled)
+            and not self._sil_everlight_chunks
+            and not self._sil_mirror_chunks
+        ):
+            sil_cache_path = self.out_dir / "sil_chunks.pt"
+            if self.is_main_process and self.syncer is not None and not sil_cache_path.is_file():
+                self.syncer.download_auxiliary_file("sil_chunks.pt", sil_cache_path)
+            if self.is_distributed:
+                torch_dist.barrier()
+            if sil_cache_path.is_file():
+                try:
+                    sil_data = torch.load(sil_cache_path, map_location="cpu", weights_only=False)
+                    if isinstance(sil_data, dict):
+                        for ch in sil_data.get("everlight", []) or []:
+                            self._sil_everlight_chunks.append(ch)
+                        for ch in sil_data.get("mirror", []) or []:
+                            self._sil_mirror_chunks.append(ch)
+                except Exception:
+                    self._sil_everlight_chunks.clear()
+                    self._sil_mirror_chunks.clear()
+        has_aux_local = int(
+            bc_aux_enabled
+            and (
+                len(self._bc_aux_chunks) > 0
+                or (
+                    bool(self.config.bc_aux_sil_enabled)
+                    and (
+                        len(self._sil_everlight_chunks) > 0
+                        or len(self._sil_mirror_chunks) > 0
+                    )
+                )
+            )
+        )
         if self.is_distributed:
             aux_flag_t = torch.tensor([has_aux_local], dtype=torch.int32, device=self.device)
-            torch_dist.all_reduce(aux_flag_t, op=torch_dist.ReduceOp.MIN)
+            op = (
+                torch_dist.ReduceOp.MAX
+                if bool(self.config.bc_aux_sil_enabled)
+                else torch_dist.ReduceOp.MIN
+            )
+            torch_dist.all_reduce(aux_flag_t, op=op)
             has_aux_local = int(aux_flag_t.item())
         self._has_bc_aux = has_aux_local > 0
         if self._has_bc_aux and self.is_main_process:
@@ -1546,7 +1665,9 @@ class RecurrentPPOLearner:
             )
             print(
                 f"[PPO] cached {len(self._bc_aux_chunks)} BC aux replay chunks "
-                f"(coef={float(self.config.bc_aux_coef):.3f}->{aux_end:.3f}, "
+                f"(sil_el={len(self._sil_everlight_chunks)}, "
+                f"sil_mir={len(self._sil_mirror_chunks)}, "
+                f"coef={float(self.config.bc_aux_coef):.3f}->{aux_end:.3f}, "
                 f"int={int(self.config.bc_aux_interval)}, "
                 f"all_ep={bool(self.config.bc_aux_all_epochs)}, "
                 f"sp={float(self.config.bc_aux_spell_quota):.2f}"
@@ -1902,13 +2023,156 @@ class RecurrentPPOLearner:
         frac = min(1.0, float(max(0, self.update_step - 1)) / float(anneal - 1))
         return float(start + frac * (end - start))
 
+    def _harvest_sil_chunks(self, seq_data: dict[str, np.ndarray]) -> tuple[int, int]:
+        """Harvest won Everlight (tier=3) and self_snapshot (tier=4) chunks for SIL replay."""
+        if not bool(self.config.bc_aux_sil_enabled):
+            return 0, 0
+        actions_all = seq_data["actions"]
+        n_seq, sl = actions_all.shape
+        if n_seq == 0 or sl == 0:
+            return 0, 0
+        eff_burn_in = min(max(0, int(self.config.bc_aux_burn_in)), sl // 2)
+        valid_all = seq_data["valid"] > 0.5
+        out_ok_all = (seq_data["outcome_mask"] > 0.5) & (seq_data["outcome_target"] > 0.5)
+        tier_all = seq_data["opp_tier"]
+        hand_ids_all = seq_data["hand_ids"]
+        dones_all = seq_data["dones_gru"]
+        n_vocab = max(1, len(self._sil_is_spell_lut))
+
+        added_counts: list[int] = []
+        tier_specs = (
+            (3, self._sil_everlight_chunks, max(0, int(self.config.bc_aux_sil_max_add_everlight))),
+            (4, self._sil_mirror_chunks, max(0, int(self.config.bc_aux_sil_max_add_mirror))),
+        )
+        for tid, pool_dq, max_add in tier_specs:
+            if max_add <= 0:
+                added_counts.append(0)
+                continue
+            cands: list[
+                tuple[int, int, int, float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+            ] = []
+            for c in range(n_seq):
+                win_valid = valid_all[c] & out_ok_all[c] & (tier_all[c] == tid)
+                if not np.any(win_valid[eff_burn_in:]):
+                    continue
+                acts_sl = actions_all[c]
+                is_play_sl = (
+                    win_valid & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
+                )
+                play_cnt = int(is_play_sl[eff_burn_in:].sum())
+                if play_cnt <= 0:
+                    continue
+                is_spell_play = np.zeros(sl, dtype=bool)
+                is_bldg_play = np.zeros(sl, dtype=bool)
+                is_wincon_play = np.zeros(sl, dtype=bool)
+                play_idx = np.flatnonzero(is_play_sl)
+                slots = np.clip(
+                    (acts_sl[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
+                )
+                cids = np.clip(hand_ids_all[c, play_idx, slots], 0, n_vocab - 1)
+                is_spell_play[play_idx] = self._sil_is_spell_lut[cids]
+                is_bldg_play[play_idx] = self._sil_is_bldg_lut[cids]
+                is_wincon_play[play_idx] = self._sil_is_wincon_lut[cids]
+                is_wb_play = is_wincon_play | is_bldg_play
+                is_sb_play = is_spell_play | is_wb_play
+                spell_cnt = int(is_spell_play[eff_burn_in:].sum())
+                wb_cnt = int(is_wb_play[eff_burn_in:].sum())
+                cands.append(
+                    (
+                        spell_cnt,
+                        wb_cnt,
+                        play_cnt,
+                        float(self.rng.random()),
+                        c,
+                        win_valid,
+                        is_spell_play,
+                        is_wb_play,
+                        is_sb_play,
+                    )
+                )
+            cands.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+            added = 0
+            for _, _, _, _, c, win_valid, is_spell_sl, is_wb_sl, is_sb_sl in cands[:max_add]:
+                chunk: dict[str, np.ndarray] = {}
+                for k in _ACTOR_OBS_KEYS:
+                    arr = seq_data[k][c]
+                    dt = _COMPACT_DTYPES.get(k, arr.dtype)
+                    chunk[k] = np.array(arr, dtype=dt, copy=True)
+                chunk["actions"] = np.array(actions_all[c], dtype=np.int64, copy=True)
+                chunk["dones"] = np.array(dones_all[c], dtype=np.float32, copy=True)
+                chunk["valid"] = np.array(win_valid, dtype=bool, copy=True)
+                chunk["is_spell_play"] = np.array(is_spell_sl, dtype=bool, copy=True)
+                chunk["is_wincon_bldg_play"] = np.array(is_wb_sl, dtype=bool, copy=True)
+                chunk["is_sb_play"] = np.array(is_sb_sl, dtype=bool, copy=True)
+                pool_dq.append(chunk)
+                added += 1
+            added_counts.append(added)
+        return added_counts[0], added_counts[1]
+
+    def _sample_bc_aux_chunks(self, b_aux: int) -> list[dict[str, np.ndarray]]:
+        """Sample up to `b_aux` chunks across static `d1` and online SIL pools."""
+        static_pool = self._bc_aux_chunks
+        if not bool(self.config.bc_aux_sil_enabled) or (
+            not self._sil_everlight_chunks and not self._sil_mirror_chunks
+        ):
+            chosen = self.rng.choice(len(static_pool), size=b_aux, replace=False)
+            return [static_pool[int(ci)] for ci in chosen]
+
+        el_pool = list(self._sil_everlight_chunks)
+        mir_pool = list(self._sil_mirror_chunks)
+        sil_frac = float(np.clip(self.config.bc_aux_sil_sample_frac, 0.0, 1.0))
+        n_sil_target = b_aux if not static_pool else int(round(sil_frac * float(b_aux)))
+        n_sil_target = max(0, min(b_aux, n_sil_target))
+
+        el_frac = float(np.clip(self.config.bc_aux_sil_everlight_frac, 0.0, 1.0))
+        if el_pool and mir_pool:
+            n_el = min(len(el_pool), int(round(el_frac * float(n_sil_target))))
+            n_mir = min(len(mir_pool), n_sil_target - n_el)
+            if n_el + n_mir < n_sil_target:
+                n_el = min(len(el_pool), n_sil_target - n_mir)
+        elif el_pool:
+            n_el = min(len(el_pool), n_sil_target)
+            n_mir = 0
+        else:
+            n_el = 0
+            n_mir = min(len(mir_pool), n_sil_target)
+
+        n_static = min(len(static_pool), b_aux - (n_el + n_mir))
+        rem = b_aux - (n_el + n_mir + n_static)
+        if rem > 0 and n_el < len(el_pool):
+            add = min(rem, len(el_pool) - n_el)
+            n_el += add
+            rem -= add
+        if rem > 0 and n_mir < len(mir_pool):
+            add = min(rem, len(mir_pool) - n_mir)
+            n_mir += add
+            rem -= add
+        if rem > 0 and n_static < len(static_pool):
+            add = min(rem, len(static_pool) - n_static)
+            n_static += add
+
+        sampled: list[dict[str, np.ndarray]] = []
+        for pool, cnt in ((el_pool, n_el), (mir_pool, n_mir), (static_pool, n_static)):
+            if cnt > 0 and pool:
+                idxs = self.rng.choice(len(pool), size=cnt, replace=False)
+                sampled.extend(pool[int(ci)] for ci in idxs)
+        return sampled
+
     def _compute_bc_aux_loss(self) -> torch.Tensor:
-        """Compute stratified de-biased BC slot/tile NLL with GRU burn-in on cached chunks."""
-        n_avail = len(self._bc_aux_chunks)
+        """Compute stratified de-biased BC slot/tile NLL with GRU burn-in on cached/SIL chunks."""
+        n_sil = (
+            len(self._sil_everlight_chunks) + len(self._sil_mirror_chunks)
+            if bool(self.config.bc_aux_sil_enabled)
+            else 0
+        )
+        n_avail = len(self._bc_aux_chunks) + n_sil
         if n_avail == 0:
             return torch.zeros((), device=self.device, dtype=torch.float32)
         b_aux = min(max(1, int(self.config.bc_aux_batch_chunks)), n_avail)
-        chosen = self.rng.choice(n_avail, size=b_aux, replace=False)
+        chosen_chunks = self._sample_bc_aux_chunks(b_aux)
+        if not chosen_chunks:
+            return torch.zeros((), device=self.device, dtype=torch.float32)
+        b_aux = len(chosen_chunks)
 
         sel_obs: list[dict[str, np.ndarray]] = []
         sel_acts: list[np.ndarray] = []
@@ -1917,8 +2181,7 @@ class RecurrentPPOLearner:
         sel_spell: list[np.ndarray] = []
         sel_wb: list[np.ndarray] = []
         has_stratified = True
-        for ci in chosen:
-            ch = self._bc_aux_chunks[int(ci)]
+        for ch in chosen_chunks:
             obs_d = {
                 k: np.asarray(ch[k], dtype=_RUNTIME_DTYPES.get(k, ch[k].dtype))
                 for k in _ACTOR_OBS_KEYS
@@ -2099,7 +2362,7 @@ class RecurrentPPOLearner:
             actor_masks,
             delay_pending=actor_delay,
             opp_obs=opp_obs,
-            opp_tier=tiers,
+            opp_tier=None if bool(self.config.mask_critic_opp_tier) else tiers,
         )
         if self.config.mirror_augment:
             mir_mask = self._seat_mirrored if seat_sel is None else self._seat_mirrored[seat_sel]
@@ -2138,6 +2401,11 @@ class RecurrentPPOLearner:
             "env_steps": self.env_steps,
             "metrics": dict(metrics or {}),
             "best_det_key": [float(self._best_det_key[0]), float(self._best_det_key[1])],
+            "best_el_key": [float(self._best_el_key[0]), float(self._best_el_key[1])],
+            "top_det_ckpts": [
+                [float(c), float(mw), int(u), str(fn_s)]
+                for c, mw, u, fn_s in self._top_det_ckpts
+            ],
             "next_snap_id": int(self._next_snap_id),
         }
         if model_override is not None:
@@ -2211,9 +2479,35 @@ class RecurrentPPOLearner:
             bk = ckpt["best_det_key"]
             if len(bk) >= 2:
                 self._best_det_key = (float(bk[0]), float(bk[1]))
+        if "best_el_key" in ckpt and isinstance(ckpt["best_el_key"], (list, tuple)):
+            ek = ckpt["best_el_key"]
+            if len(ek) >= 2:
+                self._best_el_key = (float(ek[0]), float(ek[1]))
+        if "top_det_ckpts" in ckpt and isinstance(ckpt["top_det_ckpts"], list):
+            parsed_top: list[tuple[float, float, int, str]] = []
+            for item in ckpt["top_det_ckpts"]:
+                if isinstance(item, (list, tuple)) and len(item) >= 4:
+                    parsed_top.append((float(item[0]), float(item[1]), int(item[2]), str(item[3])))
+            self._top_det_ckpts = parsed_top
         self.update_step = int(ckpt.get("update", 0))
         self.env_steps = int(ckpt.get("env_steps", 0))
         return ckpt
+
+    def _save_sil_chunks(self) -> Path | None:
+        """Persist rolling SIL replay pools locally when enabled and non-empty."""
+        if not bool(self.config.bc_aux_sil_enabled) or (
+            not self._sil_everlight_chunks and not self._sil_mirror_chunks
+        ):
+            return None
+        sil_path = self.out_dir / "sil_chunks.pt"
+        torch.save(
+            {
+                "everlight": list(self._sil_everlight_chunks),
+                "mirror": list(self._sil_mirror_chunks),
+            },
+            sil_path,
+        )
+        return sil_path
 
     def try_resume(self) -> bool:
         """Resume from `out_dir/latest.pt` or remote `CheckpointSyncer` if available."""
@@ -2271,6 +2565,16 @@ class RecurrentPPOLearner:
         mb_old_lptl = gpu_seq["old_lp_tile"][idx_t].transpose(0, 1).reshape(-1)
         mb_old_vf = gpu_seq["old_values_full"][idx_t].transpose(0, 1).reshape(-1)
         mb_adv = gpu_seq["advantages"][idx_t].transpose(0, 1).reshape(-1)
+        mb_adv_slot = (
+            gpu_seq.get("advantages_slot", gpu_seq["advantages"])[idx_t]
+            .transpose(0, 1)
+            .reshape(-1)
+        )
+        mb_adv_tile = (
+            gpu_seq.get("advantages_tile", gpu_seq["advantages"])[idx_t]
+            .transpose(0, 1)
+            .reshape(-1)
+        )
         mb_ret = gpu_seq["returns"][idx_t].transpose(0, 1).reshape(-1)
         mb_valid = gpu_seq["valid"][idx_t].transpose(0, 1).reshape(-1)
         mb_outcome_target = gpu_seq["outcome_target"][idx_t].transpose(0, 1).reshape(-1)
@@ -2313,7 +2617,7 @@ class RecurrentPPOLearner:
         pg_slot, kl_slot_t, _ = _masked_clipped_pg(
             lp_s,
             mb_old_lps,
-            mb_adv,
+            mb_adv_slot,
             slot_act_mask,
             self.config.clip_coef,
             normalize_adv=False,
@@ -2321,7 +2625,7 @@ class RecurrentPPOLearner:
         pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
             lp_tl,
             mb_old_lptl,
-            mb_adv,
+            mb_adv_tile,
             tile_act_mask,
             self.config.clip_coef,
             normalize_adv=False,
@@ -2558,6 +2862,9 @@ class RecurrentPPOLearner:
         return {
             "kl_type": float(kl_type_t.item()),
             "pg_loss": float(pg_loss.item()),
+            "pg_type": float(pg_type.item()),
+            "pg_slot": float(pg_slot.item()),
+            "pg_tile": float(pg_tile.item()),
             "vf_loss": float(vf_loss.item()),
             "v_obs_loss": float(v_obs_loss.item()),
             "pw_active": bool(pw_active),
@@ -2674,6 +2981,7 @@ class RecurrentPPOLearner:
                             self.out_dir / "latest.pt",
                             metrics=last_m or None,
                         )
+                        sil_path = self._save_sil_chunks()
                         if self.syncer is not None:
                             self.syncer.save_checkpoint(
                                 step=self.env_steps,
@@ -2695,6 +3003,8 @@ class RecurrentPPOLearner:
                                 },
                             )
                             self.syncer.sync_auxiliary_file(metrics_path, "metrics.jsonl")
+                            if sil_path is not None:
+                                self.syncer.sync_auxiliary_file(sil_path, "sil_chunks.pt")
                         print(
                             f"[PPO] max_wall_minutes={float(self.config.max_wall_minutes):.1f} "
                             f"reached at upd={self.update_step}; saved & synced latest.pt cleanly.",
@@ -3363,6 +3673,22 @@ class RecurrentPPOLearner:
                 self.config.gae_lambda,
                 self.config.decision_ticks,
             )
+            self._harvest_sil_chunks(seq_data)
+            bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
+                self.config.bc_aux_coef_end is not None
+                and float(self.config.bc_aux_coef_end) > 0.0
+            )
+            if bool(self.config.bc_aux_sil_enabled) and bc_aux_enabled:
+                has_aux_now = int(
+                    len(self._bc_aux_chunks) > 0
+                    or len(self._sil_everlight_chunks) > 0
+                    or len(self._sil_mirror_chunks) > 0
+                )
+                if self.is_distributed:
+                    aux_now_t = torch.tensor([has_aux_now], dtype=torch.int32, device=self.device)
+                    torch_dist.all_reduce(aux_now_t, op=torch_dist.ReduceOp.MAX)
+                    has_aux_now = int(aux_now_t.item())
+                self._has_bc_aux = has_aux_now > 0
             n_seq = seq_data["actions"].shape[0]
             n_mb = min(n_seq, max(1, int(self.config.num_minibatches)))
             if self.is_distributed:
@@ -3378,9 +3704,11 @@ class RecurrentPPOLearner:
                     t_arr = t_arr.half()
                 gpu_seq[k] = t_arr
 
-            gpu_seq["advantages"] = normalize_rollout_advantages(
+            valid_b = gpu_seq["valid"] > 0.5
+            policy_mask_r = valid_b & (gpu_seq["type_mask"].sum(dim=-1) > 1)
+            adv_base = normalize_rollout_advantages(
                 gpu_seq["advantages"],
-                gpu_seq["valid"],
+                policy_mask_r.float() if bool(self.config.adv_stage_center) else gpu_seq["valid"],
                 gpu_seq["opp_tier"],
                 outcome_target=gpu_seq["outcome_target"],
                 outcome_mask=gpu_seq["outcome_mask"],
@@ -3388,10 +3716,39 @@ class RecurrentPPOLearner:
                 min_tier_samples=int(self.config.adv_norm_min_tier_samples),
                 min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
             )
+            if bool(self.config.adv_stage_center):
+                is_play_r = (gpu_seq["actions"] >= ACTION_PLAY_CARD) & (
+                    gpu_seq["actions"] < FIRST_ABILITY_ACTION
+                )
+                slot_act_mask_r = valid_b & is_play_r & (gpu_seq["slot_mask"].sum(dim=-1) > 1)
+                tile_act_mask_r = valid_b & is_play_r
+                gpu_seq["advantages"] = center_stage_advantages(
+                    adv_base,
+                    policy_mask_r,
+                    is_distributed=self.is_distributed,
+                    scale_std=False,
+                )
+                gpu_seq["advantages_slot"] = center_stage_advantages(
+                    adv_base,
+                    slot_act_mask_r,
+                    is_distributed=self.is_distributed,
+                    scale_std=bool(self.config.adv_stage_scale_std),
+                )
+                gpu_seq["advantages_tile"] = center_stage_advantages(
+                    adv_base,
+                    tile_act_mask_r,
+                    is_distributed=self.is_distributed,
+                    scale_std=bool(self.config.adv_stage_scale_std),
+                )
+            else:
+                gpu_seq["advantages"] = adv_base
 
             # 2. PPO Recurrent Optimization (stage-balanced surrogate + per-stage KL freeze)
             self.model.train()
             pg_losses: list[float] = []
+            pg_type_losses: list[float] = []
+            pg_slot_losses: list[float] = []
+            pg_tile_losses: list[float] = []
             vf_losses: list[float] = []
             vo_losses: list[float] = []
             p_win_losses: list[float] = []
@@ -3454,6 +3811,9 @@ class RecurrentPPOLearner:
                     mb_stats = {
                         "kl_type": 0.0,
                         "pg_loss": 0.0,
+                        "pg_type": 0.0,
+                        "pg_slot": 0.0,
+                        "pg_tile": 0.0,
                         "vf_loss": 0.0,
                         "v_obs_loss": 0.0,
                         "bc_kl": 0.0,
@@ -3535,6 +3895,9 @@ class RecurrentPPOLearner:
                     kl_val = mb_stats["kl_type"]
                     epoch_kl_type.append(kl_val)
                     pg_losses.append(mb_stats["pg_loss"])
+                    pg_type_losses.append(mb_stats["pg_type"])
+                    pg_slot_losses.append(mb_stats["pg_slot"])
+                    pg_tile_losses.append(mb_stats["pg_tile"])
                     vf_losses.append(mb_stats["vf_loss"])
                     vo_losses.append(mb_stats["v_obs_loss"])
                     if mb_pw_w > 0.0:
@@ -3563,6 +3926,7 @@ class RecurrentPPOLearner:
                     h_tiles.append(mb_stats["h_tile"])
 
                 if self.config.target_kl > 0.0:
+                    acc_dtype = torch.float32 if self.device.type == "mps" else torch.float64
                     kl_stats = torch.tensor(
                         [
                             float(sum(epoch_kl_type)),
@@ -3572,7 +3936,7 @@ class RecurrentPPOLearner:
                             float(sum(epoch_kl_tile)),
                             float(len(epoch_kl_tile)),
                         ],
-                        dtype=torch.float64,
+                        dtype=acc_dtype,
                         device=self.device,
                     )
                     if self.is_distributed:
@@ -3619,6 +3983,7 @@ class RecurrentPPOLearner:
             self._gc_opp_models()
 
             if self.is_distributed:
+                acc_dtype = torch.float32 if self.device.type == "mps" else torch.float64
                 cnt_t = torch.tensor(
                     [
                         float(ep_wins),
@@ -3632,7 +3997,7 @@ class RecurrentPPOLearner:
                         float(chain_opps),
                         float(ep_reward_sum),
                     ],
-                    dtype=torch.float64,
+                    dtype=acc_dtype,
                     device=self.device,
                 )
                 torch_dist.all_reduce(cnt_t, op=torch_dist.ReduceOp.SUM)
@@ -3676,8 +4041,11 @@ class RecurrentPPOLearner:
                         float(sum(p_win_losses)),
                         float(len(p_win_losses)),
                         float(sum(p_win_briers)),
+                        float(np.mean(pg_type_losses)),
+                        float(np.mean(pg_slot_losses)),
+                        float(np.mean(pg_tile_losses)),
                     ],
-                    dtype=torch.float64,
+                    dtype=acc_dtype,
                     device=self.device,
                 )
                 torch_dist.all_reduce(diag_t, op=torch_dist.ReduceOp.SUM)
@@ -3716,8 +4084,14 @@ class RecurrentPPOLearner:
                 pw_cnt = float(diag_t[23].item())
                 p_win_loss_mean = float(diag_t[22].item()) / pw_cnt if pw_cnt > 0.0 else 0.0
                 p_win_brier_mean = float(diag_t[24].item()) / pw_cnt if pw_cnt > 0.0 else 0.0
+                pg_type_mean = float(diag_t[25].item()) * inv_w
+                pg_slot_mean = float(diag_t[26].item()) * inv_w
+                pg_tile_mean = float(diag_t[27].item()) * inv_w
             else:
                 pg_mean = float(np.mean(pg_losses))
+                pg_type_mean = float(np.mean(pg_type_losses))
+                pg_slot_mean = float(np.mean(pg_slot_losses))
+                pg_tile_mean = float(np.mean(pg_tile_losses))
                 vf_mean = float(np.mean(vf_losses))
                 vo_mean = float(np.mean(vo_losses))
                 bc_kl_mean = float(np.mean(bc_kls))
@@ -3833,6 +4207,10 @@ class RecurrentPPOLearner:
                         everlight_opponent=el_eval_opp,
                         everlight_catalog=self._fl_catalog,
                         eval_micro_tests=bool(self.config.det_eval_micro_tests),
+                        micro_penalty_threshold=float(
+                            self.config.det_eval_micro_penalty_threshold
+                        ),
+                        micro_penalty=float(self.config.det_eval_micro_penalty),
                     )
                     cur_key = (
                         float(det_res["det_composite_score"]),
@@ -3845,20 +4223,76 @@ class RecurrentPPOLearner:
                     eligible_best = (
                         self.update_step >= int(self.config.best_det_min_update)
                     ) and micro_ok
+                    det_ckpt_metrics = {
+                        "update": float(self.update_step),
+                        "env_steps": float(self.env_steps),
+                        **det_res,
+                    }
                     improved = eligible_best and (cur_key > self._best_det_key)
                     if improved:
                         self._best_det_key = cur_key
                         best_det_path = self.save_checkpoint(
                             self.out_dir / "best_det.pt",
-                            metrics={
-                                "update": float(self.update_step),
-                                "env_steps": float(self.env_steps),
-                                **det_res,
-                            },
+                            metrics=det_ckpt_metrics,
                             model_override=eval_model,
                         )
                         if self.syncer is not None:
                             self.syncer.sync_auxiliary_file(best_det_path, "best_det.pt")
+                    el_min_upd = (
+                        int(self.config.best_el_min_update)
+                        if int(self.config.best_el_min_update) >= 0
+                        else int(self.config.best_det_min_update)
+                    )
+                    if (
+                        el_eval_eps > 0
+                        and el_eval_opp is not None
+                        and self.update_step >= el_min_upd
+                    ):
+                        el_key = (
+                            float(det_res.get("det_wr_everlight", 0.0)),
+                            float(det_res["det_composite_score"]),
+                        )
+                        if el_key > self._best_el_key:
+                            self._best_el_key = el_key
+                            best_el_path = self.save_checkpoint(
+                                self.out_dir / "best_el.pt",
+                                metrics=det_ckpt_metrics,
+                                model_override=eval_model,
+                            )
+                            if self.syncer is not None:
+                                self.syncer.sync_auxiliary_file(best_el_path, "best_el.pt")
+                    top_k = max(0, int(self.config.det_eval_keep_top_k))
+                    if eligible_best and top_k > 0:
+                        qualifies = len(self._top_det_ckpts) < top_k or (
+                            cur_key > (self._top_det_ckpts[-1][0], self._top_det_ckpts[-1][1])
+                        )
+                        if qualifies:
+                            top_name = f"top_det_u{self.update_step}.pt"
+                            top_path = self.save_checkpoint(
+                                self.out_dir / top_name,
+                                metrics=det_ckpt_metrics,
+                                model_override=eval_model,
+                            )
+                            if self.syncer is not None:
+                                self.syncer.sync_auxiliary_file(top_path, top_name)
+                            filtered = [
+                                item
+                                for item in self._top_det_ckpts
+                                if item[2] != int(self.update_step) and item[3] != top_name
+                            ]
+                            filtered.append(
+                                (cur_key[0], cur_key[1], int(self.update_step), top_name)
+                            )
+                            filtered.sort(
+                                key=lambda item: (item[0], item[1], item[2]), reverse=True
+                            )
+                            self._top_det_ckpts = filtered[:top_k]
+                            for _, _, _, ev_name in filtered[top_k:]:
+                                ev_p = self.out_dir / ev_name
+                                if ev_p.is_file():
+                                    ev_p.unlink()
+                                if self.syncer is not None:
+                                    self.syncer.backend.delete_file(ev_name)
                     det_payload = [
                         float(det_res["det_wr_scripted"]),
                         float(det_res["det_wr_search_d0"]),
@@ -3900,6 +4334,11 @@ class RecurrentPPOLearner:
                         if bool(self.config.det_eval_micro_tests)
                         else ""
                     )
+                    best_el_str = (
+                        f" bestEL={max(0.0, self._best_el_key[0]):.2f}"
+                        if el_eval_eps > 0 and el_eval_opp is not None
+                        else ""
+                    )
                     print(
                         f"[DET_EVAL] upd={self.update_step} "
                         f"detS={self._last_det_wr_scripted:.2f} "
@@ -3907,7 +4346,7 @@ class RecurrentPPOLearner:
                         f"{d1_str}{el_str}{mic_str} "
                         f"cards={int(self._last_det_active_cards)}/8 "
                         f"comp={self._last_det_composite_score:.3f} "
-                        f"bestComp={self._best_det_key[0]:.3f}",
+                        f"bestComp={self._best_det_key[0]:.3f}{best_el_str}",
                         flush=True,
                     )
 
@@ -3943,6 +4382,9 @@ class RecurrentPPOLearner:
                 "faults": float(ep_faults),
                 "mean_step_reward": round(ep_reward_sum / float(max(1, decisions_collected)), 5),
                 "policy_loss": round(pg_mean, 5),
+                "pg_type": round(pg_type_mean, 5),
+                "pg_slot": round(pg_slot_mean, 5),
+                "pg_tile": round(pg_tile_mean, 5),
                 "value_loss": round(vf_mean, 5),
                 "v_obs_loss": round(vo_mean, 5),
                 "p_win_loss": round(p_win_loss_mean, 5),
@@ -3954,6 +4396,8 @@ class RecurrentPPOLearner:
                 "mir_kl": round(mir_kl_mean, 5),
                 "bc_aux_loss": round(bc_aux_mean, 5),
                 "bc_aux_coef": round(bc_aux_coef_now, 5),
+                "sil_el_chunks": float(len(self._sil_everlight_chunks)),
+                "sil_mir_chunks": float(len(self._sil_mirror_chunks)),
                 "explained_variance": round(ev_mean, 4),
                 "entropy": round(ent_mean, 4),
                 "h_type": round(h_type_mean, 4),
@@ -3980,6 +4424,7 @@ class RecurrentPPOLearner:
                     or self.update_step == target_updates
                 ):
                     ckpt_path = self.save_checkpoint(self.out_dir / "latest.pt", metrics=row)
+                    sil_path = self._save_sil_chunks()
                     if self.syncer is not None and (
                         self.syncer.should_sync(self.config.sync_interval_minutes)
                         or self.update_step == target_updates
@@ -4002,6 +4447,8 @@ class RecurrentPPOLearner:
                             },
                         )
                         self.syncer.sync_auxiliary_file(metrics_path, "metrics.jsonl")
+                        if sil_path is not None:
+                            self.syncer.sync_auxiliary_file(sil_path, "sil_chunks.pt")
                 if self.update_step in {int(u) for u in self.config.milestone_updates}:
                     eval_m = self.ema_model if self.ema_model is not None else self.model
                     ms_name = f"ckpt_u{self.update_step}.pt"

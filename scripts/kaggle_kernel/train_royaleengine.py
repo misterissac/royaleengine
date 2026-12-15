@@ -132,6 +132,40 @@ def _download_hf_artifact(
     return out_path
 
 
+def _download_hf_latest_checkpoint(
+    repo_id: str,
+    token: str,
+    source_prefix: str,
+    dest_dir: Path,
+    preferred_filename: str,
+) -> Path:
+    """Download `preferred_filename` or fall back to the highest-step entry in `manifest.json`."""
+    try:
+        return _download_hf_artifact(repo_id, token, source_prefix, preferred_filename, dest_dir)
+    except Exception:
+        from huggingface_hub import hf_hub_download
+
+        clean_prefix = source_prefix.strip("/")
+        manifest_remote = f"{clean_prefix}/manifest.json" if clean_prefix else "manifest.json"
+        manifest_path = Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=manifest_remote,
+                repo_type="model",
+                token=token,
+                force_download=True,
+            )
+        )
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        records = list(doc.get("checkpoints") or [])
+        if not records:
+            raise FileNotFoundError(f"No checkpoints found in {manifest_remote}") from None
+        latest_rec = max(records, key=lambda r: int(r["step"]))
+        return _download_hf_artifact(
+            repo_id, token, source_prefix, str(latest_rec["filename"]), dest_dir
+        )
+
+
 def _locate_prebuilt_crforge() -> Path:
     candidates = [
         Path("/kaggle/input/crforge-prebuilt-17456"),
@@ -240,11 +274,16 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v15")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v15")
-    source_prefix = os.environ.get("ROYALE_SOURCE_PREFIX", "royaleengine/phase2_hog26_2p4m_v14")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v16")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v16")
+    source_prefix = os.environ.get("ROYALE_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v15")
+    v14_source_prefix = os.environ.get(
+        "ROYALE_V14_SOURCE_PREFIX", "royaleengine/phase2_hog26_2p4m_v14"
+    )
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
-    hydrate_v14_seeds = os.environ.get("ROYALE_HYDRATE_V14_SEEDS", "1").lower() in (
+    hydrate_seeds = os.environ.get(
+        "ROYALE_HYDRATE_SEEDS", os.environ.get("ROYALE_HYDRATE_V14_SEEDS", "1")
+    ).lower() in (
         "1",
         "true",
         "yes",
@@ -296,31 +335,31 @@ def main() -> int:
     cfg["checkpoint_sync"] = sync_cfg
 
     if (
-        hydrate_v14_seeds
+        hydrate_seeds
         and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
         and not str(cfg.get("init_checkpoint", "")).strip()
     ):
-        seeds_dir = Path("/kaggle/working/v15_seeds")
+        seeds_dir = Path("/kaggle/working/v16_seeds")
+        u293_pt = _download_hf_latest_checkpoint(
+            hf_repo_id,
+            hf_token,
+            source_prefix,
+            seeds_dir,
+            "checkpoint_step_002770902.tar.gz",
+        )
+        u125_best_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, source_prefix, "best_det.pt", seeds_dir
+        )
         u599_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, source_prefix, "checkpoint_step_005654293.tar.gz", seeds_dir
+            hf_repo_id, hf_token, v14_source_prefix, "checkpoint_step_005654293.tar.gz", seeds_dir
         )
-        u275_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, source_prefix, "checkpoint_step_002594461.tar.gz", seeds_dir
-        )
-        u450_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, source_prefix, "ckpt_u450.pt", seeds_dir
-        )
-        aux_v14_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, source_prefix, "bc_aux_chunks_v14.pt", seeds_dir
-        )
-        cfg["init_checkpoint"] = str(u599_pt)
-        cfg["frozen_bc_checkpoint"] = str(u275_pt)
-        cfg["snapshot_seed_checkpoints"] = [str(u275_pt), str(u450_pt), str(u599_pt)]
-        cfg["bc_aux_chunks_path"] = str(aux_v14_pt)
+        cfg["init_checkpoint"] = str(u293_pt)
+        cfg["frozen_bc_checkpoint"] = str(u125_best_pt)
+        cfg["snapshot_seed_checkpoints"] = [str(u599_pt), str(u125_best_pt), str(u293_pt)]
         print(
-            f"Hydrated v14->v15 seeds from {source_prefix}: "
-            f"init={u599_pt.name}, frozen_bc={u275_pt.name}, "
-            f"snaps={[p.name for p in (u275_pt, u450_pt, u599_pt)]}, aux={aux_v14_pt.name}",
+            f"Hydrated v15->v16 seeds from {source_prefix} & {v14_source_prefix}: "
+            f"init={u293_pt.name}, frozen_bc={u125_best_pt.name}, "
+            f"snaps={[p.name for p in (u599_pt, u125_best_pt, u293_pt)]}",
             flush=True,
         )
 

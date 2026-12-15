@@ -705,6 +705,8 @@ def run_fast_det_eval(
     everlight_opponent: Any | None = None,
     everlight_catalog: Any | None = None,
     eval_micro_tests: bool = False,
+    micro_penalty_threshold: float = 0.75,
+    micro_penalty: float = 0.0,
     install: str | Path | None = None,
     tables: str | Path | None = None,
 ) -> dict[str, float]:
@@ -1056,6 +1058,12 @@ def run_fast_det_eval(
         )
     base_score = (0.80 * wr_score + 0.20 * micro_pass_rate) if eval_micro_tests else wr_score
     composite_score = base_score + 0.05 * (float(active_cards) / float(len(HOG_26_EQ.cards)))
+    if (
+        eval_micro_tests
+        and float(micro_penalty) > 0.0
+        and micro_pass_rate < float(micro_penalty_threshold)
+    ):
+        composite_score -= float(micro_penalty)
 
     return {
         "det_wr_scripted": wr_s,
