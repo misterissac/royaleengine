@@ -1,4 +1,4 @@
-# Phase 2B Continuation Backbone A (2.51M params, v16) configuration for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.51M params, v17) configuration for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
@@ -6,19 +6,11 @@ opponent: "mixed"
 opponent_mix:
   random: 0.05
   scripted: 0.10
-  search_d0: 0.15
+  search_d0: 0.10
   search_d1: 0.15
   everlight: 0.35
-  self_snapshot: 0.20
-opponent_curriculum:
-  - min_update: 150
-    mix:
-      random: 0.05
-      scripted: 0.05
-      search_d0: 0.10
-      search_d1: 0.15
-      everlight: 0.45
-      self_snapshot: 0.20
+  self_snapshot: 0.25
+opponent_curriculum: []
 random_cap_wr_threshold: 0.95
 random_cap_prob: 0.10
 snapshot_interval_updates: 25
@@ -53,11 +45,11 @@ anchor_refresh_interval: 50
 anchor_refresh_ema: 0.90
 anchor_refresh_min_wr: 0.60
 anchor_refresh_pin_slot: false
-bc_aux_coef: 0.015
-bc_aux_coef_end: 0.005
+bc_aux_coef: 0.008
+bc_aux_coef_end: 0.002
 bc_aux_anneal_updates: 350
-bc_aux_interval: 1
-bc_aux_all_epochs: true
+bc_aux_interval: 2
+bc_aux_all_epochs: false
 bc_aux_max_chunks: 48
 bc_aux_batch_chunks: 8
 bc_aux_sb_weight: 1.75
@@ -67,18 +59,27 @@ bc_aux_wb_quota: 0.20
 bc_aux_spell_weight: 3.0
 bc_aux_wb_weight: 1.5
 bc_aux_type_weight: 0.0
-bc_aux_tile_weight: 0.25
+bc_aux_tile_weight: 0.10
 bc_aux_burn_in: 8
 bc_aux_chunks_path: ""
-bc_aux_targeted_d1_episodes: 32
-bc_aux_targeted_d1_chunks: 48
+bc_aux_targeted_d0_episodes: 24
+bc_aux_targeted_d0_chunks: 24
+bc_aux_targeted_d1_episodes: 24
+bc_aux_targeted_d1_chunks: 16
+bc_aux_targeted_d1_horizon_ticks: 40
+bc_aux_include_spell_micro_drills: true
 bc_aux_sil_enabled: true
-bc_aux_sil_sample_frac: 0.65
+bc_aux_sil_sample_frac: 0.35
 bc_aux_sil_everlight_max_chunks: 80
 bc_aux_sil_mirror_max_chunks: 48
 bc_aux_sil_everlight_frac: 0.70
 bc_aux_sil_max_add_everlight: 8
 bc_aux_sil_max_add_mirror: 4
+bc_aux_sil_min_adv: 0.0
+bc_aux_sil_min_slot_prob: 0.15
+bc_aux_sil_min_tile_prob: 0.03
+bc_aux_sil_awr_beta: 1.0
+bc_aux_sil_awr_max_weight: 5.0
 mask_critic_opp_tier: false
 
 env:
@@ -167,15 +168,16 @@ ppo:
   p_win_label_smoothing: 0.05
   entropy_coef_start: 0.004
   entropy_coef_end: 0.001
-  ent_slot_weight: 0.50
+  ent_slot_weight: 0.25
   ent_tile_weight: 0.0005
-  slot_uniform_kl_coef: 0.015
+  slot_uniform_kl_coef: 0.005
   slot_logit_l2_coef: 0.005
   slot_logit_mean_l2_coef: 1.0e-4
   adv_norm_min_tier_samples: 64
   adv_norm_min_tier_win_frames: 32
   adv_stage_center: true
   adv_stage_scale_std: true
+  adv_stage_min_tier_samples: 16
   pg_type_weight: 1.0
   pg_slot_weight: 1.0
   pg_tile_weight: 0.60
@@ -194,7 +196,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v16"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v17"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -214,5 +216,5 @@ checkpoint_sync:
   best_el_min_update: 50
   max_wall_minutes: 570.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v16_d1.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v17.pt"
   milestone_updates: [100, 200, 300, 350]

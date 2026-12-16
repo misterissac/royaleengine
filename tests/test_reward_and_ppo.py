@@ -1734,7 +1734,7 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v16 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v17 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
@@ -1745,22 +1745,44 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.lr == pytest.approx(1.0e-4)
     assert cfg.lr_end == pytest.approx(5.0e-5)
     assert cfg.total_updates == 350
+    assert cfg.opponent_curriculum == []
+    assert cfg.opponent_mix["everlight"] == pytest.approx(0.35)
+    assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.25)
     assert cfg.bc_kl_coef_start == pytest.approx(0.015)
     assert cfg.bc_kl_coef_end == pytest.approx(0.003)
     assert cfg.anchor_refresh_interval == 50
     assert cfg.frozen_bc_kl_coef == pytest.approx(0.005)
     assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.0)
     assert cfg.anchor_refresh_pin_slot is False
+    assert cfg.ent_slot_weight == pytest.approx(0.25)
+    assert cfg.slot_uniform_kl_coef == pytest.approx(0.005)
     assert cfg.slot_logit_mean_l2_coef == pytest.approx(1e-4)
     assert cfg.adv_norm_min_tier_samples == 64
     assert cfg.adv_norm_min_tier_win_frames == 32
     assert cfg.adv_stage_center is True
     assert cfg.adv_stage_scale_std is True
+    assert cfg.adv_stage_min_tier_samples == 16
+    assert cfg.bc_aux_coef == pytest.approx(0.008)
+    assert cfg.bc_aux_coef_end == pytest.approx(0.002)
+    assert cfg.bc_aux_interval == 2
+    assert cfg.bc_aux_all_epochs is False
+    assert cfg.bc_aux_tile_weight == pytest.approx(0.10)
     assert cfg.bc_aux_sil_enabled is True
-    assert cfg.bc_aux_sil_sample_frac == pytest.approx(0.65)
+    assert cfg.bc_aux_sil_sample_frac == pytest.approx(0.35)
+    assert cfg.bc_aux_sil_min_adv == pytest.approx(0.0)
+    assert cfg.bc_aux_sil_min_slot_prob == pytest.approx(0.15)
+    assert cfg.bc_aux_sil_min_tile_prob == pytest.approx(0.03)
+    assert cfg.bc_aux_sil_awr_beta == pytest.approx(1.0)
+    assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(5.0)
     assert cfg.bc_aux_chunks_path == ""
-    assert cfg.bc_aux_targeted_d1_episodes == 32
-    assert cfg.bc_aux_targeted_d1_chunks == 48
+    assert cfg.bc_aux_targeted_d0_episodes == 24
+    assert cfg.bc_aux_targeted_d0_chunks == 24
+    assert cfg.bc_aux_targeted_d1_episodes == 24
+    assert cfg.bc_aux_targeted_d1_chunks == 16
+    assert cfg.bc_aux_targeted_d1_horizon_ticks == 40
+    assert cfg.bc_aux_include_spell_micro_drills is True
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v17.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v17"
     assert cfg.reward.beta_hp == pytest.approx(0.25)
     assert cfg.det_eval_seed == 20_000
     assert cfg.det_eval_everlight_episodes == 24
@@ -2433,11 +2455,20 @@ def test_v16_online_sil_buffer_and_soft_micro_best_el_topk(tmp_path: Path) -> No
             "opp_tier": np.zeros((n_seq, sl), dtype=np.int64),
             "outcome_target": np.zeros((n_seq, sl), dtype=np.float32),
             "outcome_mask": np.ones((n_seq, sl), dtype=np.float32),
+            "advantages": np.full((n_seq, sl), 1.0, dtype=np.float32),
+            "old_lp_slot": np.full((n_seq, sl), float(np.log(0.40)), dtype=np.float32),
+            "old_lp_tile": np.full((n_seq, sl), float(np.log(0.10)), dtype=np.float32),
         }
         # Chunk 0: tier 3 (everlight), straddles win [0..4] and loss [4..8]
+        # Frame 0: negative adv -> gated out; frame 1: low p_slot (<0.15) -> gated out;
+        # Frame 2: high adv (+2.0) -> accepted; frame 3: low p_tile (<0.03) -> gated out
         seq_data["opp_tier"][0, :] = 3
         seq_data["outcome_target"][0, :4] = 1.0
         seq_data["outcome_target"][0, 4:] = 0.0
+        seq_data["advantages"][0, 0] = -0.5
+        seq_data["old_lp_slot"][0, 1] = float(np.log(0.05))
+        seq_data["advantages"][0, 2] = 2.0
+        seq_data["old_lp_tile"][0, 3] = float(np.log(0.01))
         # Chunk 1: tier 4 (self_snapshot), all won
         seq_data["opp_tier"][1, :] = 4
         seq_data["outcome_target"][1, :] = 1.0
@@ -2451,8 +2482,16 @@ def test_v16_online_sil_buffer_and_soft_micro_best_el_topk(tmp_path: Path) -> No
         assert len(learner._sil_mirror_chunks) == 1
         el_ch = learner._sil_everlight_chunks[0]
         assert set(_ACTOR_OBS_KEYS).issubset(el_ch.keys())
-        assert np.array_equal(el_ch["valid"], np.array([True] * 4 + [False] * 4))
+        assert np.array_equal(
+            el_ch["valid"], np.array([False, False, True, False, False, False, False, False])
+        )
         assert bool(el_ch["is_spell_play"][2]) is True
+        assert float(el_ch["awr_weight"][2]) == pytest.approx(
+            min(5.0, float(np.exp(2.0))), abs=1e-4
+        )
+        assert float(el_ch["awr_weight"][0]) == pytest.approx(0.0)
+        assert float(el_ch["awr_weight"][1]) == pytest.approx(0.0)
+        assert float(el_ch["awr_weight"][3]) == pytest.approx(0.0)
 
         # _compute_bc_aux_loss runs cleanly over SIL chunks with finite gradients
         learner._has_bc_aux = True
@@ -2509,5 +2548,346 @@ def test_v16_online_sil_buffer_and_soft_micro_best_el_topk(tmp_path: Path) -> No
         assert (el_dir / "best_det.pt").is_file()
         assert (el_dir / "best_el.pt").is_file()
         assert (el_dir / "top_det_u1.pt").is_file()
+
+
+def _ddp_per_tier_stage_center_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    adv_shard: np.ndarray,
+    mask_shard: np.ndarray,
+    tier_shard: np.ndarray,
+    out_t_shard: np.ndarray,
+    out_m_shard: np.ndarray,
+    win_ref_shard: np.ndarray,
+    out_q,
+) -> None:
+    import os
+    import sys
+
+    import torch.distributed as dist
+
+    from training.ppo_learner import center_stage_advantages
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if sys.platform == "darwin":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        res = center_stage_advantages(
+            torch.from_numpy(adv_shard),
+            torch.from_numpy(mask_shard),
+            opp_tier=torch.from_numpy(tier_shard),
+            outcome_target=torch.from_numpy(out_t_shard),
+            outcome_mask=torch.from_numpy(out_m_shard),
+            win_ref_mask=torch.from_numpy(win_ref_shard),
+            is_distributed=True,
+            scale_std=True,
+            min_tier_samples=16,
+            min_tier_win_frames=32,
+        )
+        out_q.put((rank, res.numpy()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_v17_per_tier_stage_centering_play_weighted_mb_and_spell_aux(tmp_path: Path) -> None:
+    """Verify per-tier stage centering, play-weighted microbatches, and spell-rich bc_aux."""
+    import socket
+
+    import torch.multiprocessing as mp
+
+    from features.card_stats import STAT_NAMES
+    from sim.action_space import ACTION_PLAY_CARD, FIRST_ABILITY_ACTION
+    from training.bc_warmstart import collect_spell_micro_drill_aux_chunks
+    from training.ppo_learner import center_stage_advantages
+
+    rng = np.random.default_rng(42)
+    n_seq, seq_t = 12, 16
+    adv = np.zeros((n_seq, seq_t), dtype=np.float32)
+    opp_tier = np.zeros((n_seq, seq_t), dtype=np.int64)
+    out_target = np.zeros((n_seq, seq_t), dtype=np.float32)
+    out_mask = np.ones((n_seq, seq_t), dtype=np.float32)
+    win_ref = np.ones((n_seq, seq_t), dtype=np.float32)
+    slot_mask = np.zeros((n_seq, seq_t), dtype=np.float32)
+
+    # Tier 1 (seq 0..3): positive play adv (+0.8), 32+ win frames
+    opp_tier[:4] = 1
+    out_target[:2] = 1.0  # 32 win frames
+    slot_mask[:4, :6] = 1.0  # 24 play frames (>= 16)
+    adv[:4] = rng.normal(loc=0.8, scale=0.3, size=(4, seq_t)).astype(np.float32)
+
+    # Tier 4 (seq 4..7): moderate positive play adv (+0.3), 32+ win frames
+    opp_tier[4:8] = 4
+    out_target[4:6] = 1.0  # 32 win frames
+    slot_mask[4:8, :6] = 1.0  # 24 play frames (>= 16)
+    adv[4:8] = rng.normal(loc=0.3, scale=0.25, size=(4, seq_t)).astype(np.float32)
+
+    # Tier 3 (seq 8..11): all losses (0 win frames < 32), neg adv (-0.9) -> global fallback
+    opp_tier[8:] = 3
+    out_target[8:] = 0.0
+    slot_mask[8:, :6] = 1.0  # 24 play frames
+    adv[8:] = rng.normal(loc=-0.9, scale=0.2, size=(4, seq_t)).astype(np.float32)
+
+    centered = center_stage_advantages(
+        torch.from_numpy(adv),
+        torch.from_numpy(slot_mask),
+        opp_tier=torch.from_numpy(opp_tier),
+        outcome_target=torch.from_numpy(out_target),
+        outcome_mask=torch.from_numpy(out_mask),
+        win_ref_mask=torch.from_numpy(win_ref),
+        is_distributed=False,
+        scale_std=True,
+        min_tier_samples=16,
+        min_tier_win_frames=32,
+    )
+    sm_b = torch.from_numpy(slot_mask > 0.5)
+    t_b = torch.from_numpy(opp_tier)
+    for tid in (1, 4):
+        m_t = sm_b & (t_b == tid)
+        assert float(centered[m_t].mean().item()) == pytest.approx(0.0, abs=1e-5)
+        assert float(centered[m_t].std(unbiased=False).item()) == pytest.approx(1.0, abs=1e-4)
+    assert float(centered[sm_b & (t_b == 3)].mean().item()) < -0.5
+
+    # 2-rank DDP parity for per-tier center_stage_advantages
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    p0 = ctx.Process(
+        target=_ddp_per_tier_stage_center_worker,
+        args=(
+            0,
+            2,
+            port,
+            adv[:6],
+            slot_mask[:6],
+            opp_tier[:6],
+            out_target[:6],
+            out_mask[:6],
+            win_ref[:6],
+            out_q,
+        ),
+    )
+    p1 = ctx.Process(
+        target=_ddp_per_tier_stage_center_worker,
+        args=(
+            1,
+            2,
+            port,
+            adv[6:],
+            slot_mask[6:],
+            opp_tier[6:],
+            out_target[6:],
+            out_mask[6:],
+            win_ref[6:],
+            out_q,
+        ),
+    )
+    p0.start()
+    p1.start()
+    ddp_res = dict([out_q.get(timeout=30), out_q.get(timeout=30)])
+    p0.join(timeout=30)
+    p1.join(timeout=30)
+    assert p0.exitcode == 0 and p1.exitcode == 0
+    np.testing.assert_allclose(ddp_res[0], centered[:6].numpy(), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(ddp_res[1], centered[6:].numpy(), atol=1e-5, rtol=1e-5)
+
+    # MPS parity when available
+    if torch.backends.mps.is_available():
+        mps_dev = torch.device("mps")
+        centered_mps = center_stage_advantages(
+            torch.from_numpy(adv).to(mps_dev),
+            torch.from_numpy(slot_mask).to(mps_dev),
+            opp_tier=torch.from_numpy(opp_tier).to(mps_dev),
+            outcome_target=torch.from_numpy(out_target).to(mps_dev),
+            outcome_mask=torch.from_numpy(out_mask).to(mps_dev),
+            win_ref_mask=torch.from_numpy(win_ref).to(mps_dev),
+            is_distributed=False,
+            scale_std=True,
+            min_tier_samples=16,
+            min_tier_win_frames=32,
+        )
+        np.testing.assert_allclose(centered_mps.cpu().numpy(), centered.numpy(), atol=1e-5)
+
+    # Live lr=0.0 mixed-tier PPO rollout with num_minibatches=2 & max_frames_per_microbatch=128
+    # Play-count-weighted microbatch accumulation must keep pg_type/pg_slot/pg_tile/policy_loss ~ 0
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v17_lr0_mb"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=8,
+        threads=2,
+        steps_per_rollout=128,
+        seq_len=16,
+        total_updates=2,
+        num_minibatches=2,
+        max_frames_per_microbatch=128,
+        update_epochs=2,
+        lr=0.0,
+        lr_end=0.0,
+        adv_stage_center=True,
+        adv_stage_scale_std=True,
+        adv_stage_min_tier_samples=16,
+        adv_norm_min_tier_samples=32,
+        adv_norm_min_tier_win_frames=0,
+        bc_kl_coef_start=0.0,
+        bc_kl_coef_end=0.0,
+        opponent="mixed",
+        opponent_mix={"random": 0.5, "scripted": 0.5},
+        force_opening_play=True,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        # Microbatch gradient & pg parity on unbalanced play-frame sequences
+        sl_mb = 8
+        n_seq_mb = 4
+        gpu_mb: dict[str, torch.Tensor] = {
+            "grid_base": torch.randn((n_seq_mb, sl_mb, 24, 32, 18), dtype=torch.float32),
+            "grid_friendly_ids": torch.zeros((n_seq_mb, sl_mb, 32, 18), dtype=torch.int64),
+            "grid_enemy_ids": torch.zeros((n_seq_mb, sl_mb, 32, 18), dtype=torch.int64),
+            "global_scalars": torch.randn((n_seq_mb, sl_mb, 110), dtype=torch.float32),
+            "hand_meta": torch.zeros((n_seq_mb, sl_mb, 4, 6), dtype=torch.float32),
+            "hand_ids": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.int64),
+            "next_id": torch.ones((n_seq_mb, sl_mb), dtype=torch.int64),
+            "queue_ids": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.int64),
+            "ability_champ_ids": torch.zeros((n_seq_mb, sl_mb, 2), dtype=torch.int64),
+            "enemy_seen_ids": torch.zeros((n_seq_mb, sl_mb, 8), dtype=torch.int64),
+            "enemy_seen_meta": torch.zeros((n_seq_mb, sl_mb, 8, 10), dtype=torch.float32),
+            "priv_scalars": torch.zeros((n_seq_mb, sl_mb, 81), dtype=torch.float32),
+            "priv_hand_ids": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.int64),
+            "priv_next_id": torch.ones((n_seq_mb, sl_mb), dtype=torch.int64),
+            "priv_queue_ids": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.int64),
+            "priv_deck_ids": torch.ones((n_seq_mb, sl_mb, 8), dtype=torch.int64),
+            "priv_ability_ids": torch.zeros((n_seq_mb, sl_mb, 2), dtype=torch.int64),
+            "type_mask": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.bool),
+            "slot_mask": torch.ones((n_seq_mb, sl_mb, 4), dtype=torch.bool),
+            "tile_mask": torch.ones((n_seq_mb, sl_mb, 4, 576), dtype=torch.bool),
+            "actions": torch.zeros((n_seq_mb, sl_mb), dtype=torch.int64),
+            "old_lp_type": torch.full((n_seq_mb, sl_mb), -0.7, dtype=torch.float32),
+            "old_lp_slot": torch.full((n_seq_mb, sl_mb), -1.4, dtype=torch.float32),
+            "old_lp_tile": torch.full((n_seq_mb, sl_mb), -6.3, dtype=torch.float32),
+            "old_values_full": torch.zeros((n_seq_mb, sl_mb), dtype=torch.float32),
+            "advantages": torch.linspace(-0.5, 0.5, n_seq_mb * sl_mb).reshape(n_seq_mb, sl_mb),
+            "advantages_slot": torch.linspace(-0.4, 0.4, n_seq_mb * sl_mb).reshape(n_seq_mb, sl_mb),
+            "advantages_tile": torch.linspace(-0.3, 0.3, n_seq_mb * sl_mb).reshape(n_seq_mb, sl_mb),
+            "returns": torch.linspace(-0.2, 0.2, n_seq_mb * sl_mb).reshape(n_seq_mb, sl_mb),
+            "valid": torch.ones((n_seq_mb, sl_mb), dtype=torch.float32),
+            "outcome_target": torch.ones((n_seq_mb, sl_mb), dtype=torch.float32),
+            "outcome_mask": torch.ones((n_seq_mb, sl_mb), dtype=torch.float32),
+            "dones_gru": torch.zeros((n_seq_mb, sl_mb), dtype=torch.float32),
+            "hx0": torch.zeros((n_seq_mb, mcfg.gru_dim), dtype=torch.float32),
+        }
+        # Deliberately unbalanced: seq 0..1 have 1 play frame total; seq 2..3 have 15 play frames
+        gpu_mb["actions"][0, 0] = ACTION_PLAY_CARD + 5
+        gpu_mb["actions"][2, :] = ACTION_PLAY_CARD + 12
+        gpu_mb["actions"][3, :7] = ACTION_PLAY_CARD + 20
+        mb_denoms_test = {
+            "valid": float(n_seq_mb * sl_mb),
+            "policy": float(n_seq_mb * sl_mb),
+            "slot_act": 16.0,
+            "tile_act": 16.0,
+            "play_legal": float(n_seq_mb * sl_mb),
+            "slot_multi": float(n_seq_mb * sl_mb),
+            "pw": float(n_seq_mb * sl_mb),
+        }
+        learner.model.train()
+        learner.optimizer.zero_grad(set_to_none=True)
+        ms_full = learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.arange(4),
+            loss_weight=1.0,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+            mb_denoms=mb_denoms_test,
+        )
+        grads_full = [
+            p.grad.detach().clone() for p in learner.model.parameters() if p.grad is not None
+        ]
+        learner.optimizer.zero_grad(set_to_none=True)
+        ms_a = learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.array([0, 1]),
+            loss_weight=0.5,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+            mb_denoms=mb_denoms_test,
+        )
+        ms_b = learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.array([2, 3]),
+            loss_weight=0.5,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+            mb_denoms=mb_denoms_test,
+        )
+        grads_split = [
+            p.grad.detach().clone() for p in learner.model.parameters() if p.grad is not None
+        ]
+        for k in ("pg_type", "pg_slot", "pg_tile", "pg_loss"):
+            assert float(ms_a[k]) + float(ms_b[k]) == pytest.approx(float(ms_full[k]), abs=1e-5)
+        for gf, gs in zip(grads_full, grads_split, strict=True):
+            assert torch.allclose(gf, gs, atol=1e-5, rtol=1e-4)
+
+        hist = learner.train(updates=2)
+        spell_idx_set = set(
+            int(i)
+            for i in np.flatnonzero(
+                learner.encoder.card_stats_matrix[:, STAT_NAMES.index("is_spell")] > 0.5
+            )
+        )
+        drill_chunks = collect_spell_micro_drill_aux_chunks(
+            learner.encoder, seq_len=32, burn_in=8, seed=2025
+        )
+    assert len(hist) == 2
+    for row in hist:
+        assert abs(float(row["pg_type"])) < 1e-4
+        assert abs(float(row["pg_slot"])) < 1e-4
+        assert abs(float(row["pg_tile"])) < 1e-4
+        assert abs(float(row["policy_loss"])) < 1e-4
+
+    # Spell micro-drill chunks: burn-in reset aligned, non-empty, >=35% spells incl. EQ & BarbLog
+    assert len(drill_chunks) == 8
+    total_plays = 0
+    total_spells = 0
+    played_names: set[str] = set()
+    vocab = None
+    for ch in drill_chunks:
+        assert float(ch["dones"][7]) == pytest.approx(1.0)
+        assert not bool(ch["valid"][:8].any())
+        v_post = ch["valid"][8:]
+        a_post = ch["actions"][8:]
+        p_post = v_post & (a_post >= ACTION_PLAY_CARD) & (a_post < FIRST_ABILITY_ACTION)
+        assert int(p_post.sum()) >= 1
+        total_plays += int(p_post.sum())
+        total_spells += int((ch["is_spell_play"][8:] & p_post).sum())
+        slots = np.clip((a_post[p_post] - ACTION_PLAY_CARD) // 576, 0, 3)
+        cids = ch["hand_ids"][8:][p_post, slots]
+        for cid in cids:
+            if int(cid) in spell_idx_set:
+                played_names.add(str(int(cid)))
+    assert float(total_spells) / float(max(1, total_plays)) >= 0.35
+    assert len(played_names) >= 2
+    _ = vocab
 
 

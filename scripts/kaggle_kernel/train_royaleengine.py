@@ -166,6 +166,45 @@ def _download_hf_latest_checkpoint(
         )
 
 
+def _build_checkpoint_soup(
+    ckpt_a_path: Path,
+    ckpt_b_path: Path,
+    alpha: float,
+    out_path: Path,
+) -> Path:
+    """Blend floating-point EMA weights `(1 - alpha) * A + alpha * B` into a clean init ckpt."""
+    import torch
+
+    ck_a = torch.load(ckpt_a_path, map_location="cpu", weights_only=False)
+    ck_b = torch.load(ckpt_b_path, map_location="cpu", weights_only=False)
+    st_a = (
+        ck_a["ema_model_state"]
+        if isinstance(ck_a.get("ema_model_state"), dict)
+        else ck_a["model_state"]
+    )
+    st_b = (
+        ck_b["ema_model_state"]
+        if isinstance(ck_b.get("ema_model_state"), dict)
+        else ck_b["model_state"]
+    )
+    a = float(max(0.0, min(1.0, alpha)))
+    blended: dict[str, torch.Tensor] = {}
+    for k, va in st_a.items():
+        if va.is_floating_point():
+            blended[k] = ((1.0 - a) * va.float() + a * st_b[k].float()).to(va.dtype)
+        else:
+            blended[k] = va.clone()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state": blended,
+        "ema_model_state": {k: v.clone() for k, v in blended.items()},
+        "model_config": ck_a.get("model_config"),
+        "encoder_version": ck_a.get("encoder_version"),
+    }
+    torch.save(payload, out_path)
+    return out_path
+
+
 def _locate_prebuilt_crforge() -> Path:
     candidates = [
         Path("/kaggle/input/crforge-prebuilt-17456"),
@@ -274,12 +313,16 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v16")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v16")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v17")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v17")
     source_prefix = os.environ.get("ROYALE_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v15")
+    v16_source_prefix = os.environ.get(
+        "ROYALE_V16_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v16"
+    )
     v14_source_prefix = os.environ.get(
         "ROYALE_V14_SOURCE_PREFIX", "royaleengine/phase2_hog26_2p4m_v14"
     )
+    soup_alpha = float(os.environ.get("ROYALE_SOUP_ALPHA", "0.30"))
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
     hydrate_seeds = os.environ.get(
         "ROYALE_HYDRATE_SEEDS", os.environ.get("ROYALE_HYDRATE_V14_SEEDS", "1")
@@ -339,7 +382,7 @@ def main() -> int:
         and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
         and not str(cfg.get("init_checkpoint", "")).strip()
     ):
-        seeds_dir = Path("/kaggle/working/v16_seeds")
+        seeds_dir = Path("/kaggle/working/v17_seeds")
         u293_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
             hf_token,
@@ -347,19 +390,35 @@ def main() -> int:
             seeds_dir,
             "checkpoint_step_002770902.tar.gz",
         )
-        u125_best_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, source_prefix, "best_det.pt", seeds_dir
+        u100_best_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v16_source_prefix, "best_det.pt", seeds_dir / "v16"
+        )
+        u225_top_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v16_source_prefix, "top_det_u225.pt", seeds_dir / "v16"
         )
         u599_pt = _download_hf_artifact(
             hf_repo_id, hf_token, v14_source_prefix, "checkpoint_step_005654293.tar.gz", seeds_dir
         )
-        cfg["init_checkpoint"] = str(u293_pt)
-        cfg["frozen_bc_checkpoint"] = str(u125_best_pt)
-        cfg["snapshot_seed_checkpoints"] = [str(u599_pt), str(u125_best_pt), str(u293_pt)]
+        init_pt = (
+            _build_checkpoint_soup(
+                u293_pt, u100_best_pt, soup_alpha, seeds_dir / "v17_soup_init.pt"
+            )
+            if soup_alpha > 0.0
+            else u293_pt
+        )
+        cfg["init_checkpoint"] = str(init_pt)
+        cfg["frozen_bc_checkpoint"] = str(u293_pt)
+        cfg["snapshot_seed_checkpoints"] = [
+            str(u599_pt),
+            str(u293_pt),
+            str(u100_best_pt),
+            str(u225_top_pt),
+        ]
         print(
-            f"Hydrated v15->v16 seeds from {source_prefix} & {v14_source_prefix}: "
-            f"init={u293_pt.name}, frozen_bc={u125_best_pt.name}, "
-            f"snaps={[p.name for p in (u599_pt, u125_best_pt, u293_pt)]}",
+            f"Hydrated v15/v16->v17 seeds from {source_prefix}, {v16_source_prefix} & "
+            f"{v14_source_prefix}: init={init_pt.name} (soup_alpha={soup_alpha:.2f}), "
+            f"frozen_bc={u293_pt.name}, "
+            f"snaps={[p.name for p in (u599_pt, u293_pt, u100_best_pt, u225_top_pt)]}",
             flush=True,
         )
 

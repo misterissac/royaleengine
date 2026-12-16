@@ -56,6 +56,7 @@ from .bc_warmstart import (
     _COMPACT_DTYPES,
     _RUNTIME_DTYPES,
     BCWarmstartConfig,
+    collect_spell_micro_drill_aux_chunks,
     collect_targeted_d1_aux_chunks,
     train_bc_warmstart,
 )
@@ -177,8 +178,12 @@ class PPOConfig:
     bc_aux_tile_weight: float = 0.2
     bc_aux_burn_in: int = 8
     bc_aux_chunks_path: str = ""
+    bc_aux_targeted_d0_episodes: int = 0
+    bc_aux_targeted_d0_chunks: int = 0
     bc_aux_targeted_d1_episodes: int = 0
     bc_aux_targeted_d1_chunks: int = 0
+    bc_aux_targeted_d1_horizon_ticks: int = 25
+    bc_aux_include_spell_micro_drills: bool = False
     bc_aux_sil_enabled: bool = False
     bc_aux_sil_sample_frac: float = 0.65
     bc_aux_sil_everlight_max_chunks: int = 80
@@ -186,6 +191,11 @@ class PPOConfig:
     bc_aux_sil_everlight_frac: float = 0.70
     bc_aux_sil_max_add_everlight: int = 8
     bc_aux_sil_max_add_mirror: int = 4
+    bc_aux_sil_min_adv: float = 0.0
+    bc_aux_sil_min_slot_prob: float = 0.15
+    bc_aux_sil_min_tile_prob: float = 0.03
+    bc_aux_sil_awr_beta: float = 1.0
+    bc_aux_sil_awr_max_weight: float = 5.0
     mask_critic_opp_tier: bool = False
 
     # Reward
@@ -219,6 +229,7 @@ class PPOConfig:
     adv_norm_min_tier_win_frames: int = 32
     adv_stage_center: bool = True
     adv_stage_scale_std: bool = True
+    adv_stage_min_tier_samples: int = 16
     pg_type_weight: float = 1.0
     pg_slot_weight: float = 1.2
     pg_tile_weight: float = 0.60
@@ -575,35 +586,138 @@ def center_stage_advantages(
     adv: torch.Tensor,
     mask: torch.Tensor,
     *,
+    opp_tier: torch.Tensor | None = None,
+    outcome_target: torch.Tensor | None = None,
+    outcome_mask: torch.Tensor | None = None,
+    win_ref_mask: torch.Tensor | None = None,
     is_distributed: bool = False,
     scale_std: bool = False,
+    min_tier_samples: int = 16,
+    min_tier_win_frames: int = 32,
 ) -> torch.Tensor:
-    """Center (and optionally std-normalize) advantages strictly within one stage's active mask."""
+    """Center (and optionally std-normalize) advantages within one stage (per `opp_tier`)."""
     dev = adv.device
     acc_dtype = torch.float32 if dev.type == "mps" else torch.float64
     m = (mask > 0.5).to(dtype=acc_dtype)
     a = adv.to(dtype=acc_dtype)
 
-    stats1 = torch.zeros(2, dtype=acc_dtype, device=dev)
+    if opp_tier is None:
+        stats1 = torch.zeros(2, dtype=acc_dtype, device=dev)
+        stats1[0] = m.sum()
+        stats1[1] = (a * m).sum()
+        if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+            torch_dist.all_reduce(stats1, op=torch_dist.ReduceOp.SUM)
+
+        count = stats1[0]
+        if float(count.item()) < 2.0:
+            return (a * m).to(dtype=adv.dtype)
+
+        mean = stats1[1] / count.clamp(min=1.0)
+        centered = (a - mean) * m
+        if scale_std:
+            var_sum = (centered.pow(2) * m).sum()
+            if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+                torch_dist.all_reduce(var_sum, op=torch_dist.ReduceOp.SUM)
+            std = (var_sum / count.clamp(min=1.0)).sqrt()
+            if float(std.item()) > 1e-8:
+                centered = (centered / (std + 1e-8)) * m
+        return centered.to(dtype=adv.dtype)
+
+    t_ids = opp_tier.to(dtype=torch.long)
+    has_out = outcome_target is not None and outcome_mask is not None
+    stats1 = torch.zeros(2 + 4 * OPP_TIER_DIM, dtype=acc_dtype, device=dev)
     stats1[0] = m.sum()
     stats1[1] = (a * m).sum()
+    if has_out:
+        assert outcome_target is not None and outcome_mask is not None
+        out_b = (outcome_mask > 0.5).to(dtype=acc_dtype)
+        win_b = out_b * (outcome_target > 0.5).to(dtype=acc_dtype)
+        ref_m = (win_ref_mask > 0.5).to(dtype=acc_dtype) if win_ref_mask is not None else m
+    else:
+        out_b = None
+        win_b = None
+        ref_m = None
+
+    for tid in range(OPP_TIER_DIM):
+        t_sel = (t_ids == tid).to(dtype=acc_dtype)
+        tm = m * t_sel
+        stats1[2 + 4 * tid] = tm.sum()
+        stats1[2 + 4 * tid + 1] = (a * tm).sum()
+        if has_out:
+            assert ref_m is not None and win_b is not None and out_b is not None
+            ref_t = ref_m * t_sel
+            stats1[2 + 4 * tid + 2] = (ref_t * win_b).sum()
+            stats1[2 + 4 * tid + 3] = (ref_t * out_b).sum()
+
     if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
         torch_dist.all_reduce(stats1, op=torch_dist.ReduceOp.SUM)
 
-    count = stats1[0]
-    if float(count.item()) < 2.0:
-        return (a * m).to(dtype=adv.dtype)
+    g_count = stats1[0]
+    g_mean = stats1[1] / g_count.clamp(min=1.0)
+    t_counts = [stats1[2 + 4 * tid] for tid in range(OPP_TIER_DIM)]
+    t_means = [
+        stats1[2 + 4 * tid + 1] / t_counts[tid].clamp(min=1.0) for tid in range(OPP_TIER_DIM)
+    ]
+    t_win_frames = [stats1[2 + 4 * tid + 2] for tid in range(OPP_TIER_DIM)]
+    t_out_frames = [stats1[2 + 4 * tid + 3] for tid in range(OPP_TIER_DIM)]
 
-    mean = stats1[1] / count.clamp(min=1.0)
-    centered = (a - mean) * m
     if scale_std:
-        var_sum = (centered.pow(2) * m).sum()
+        stats2 = torch.zeros(1 + OPP_TIER_DIM, dtype=acc_dtype, device=dev)
+        stats2[0] = ((a - g_mean).pow(2) * m).sum()
+        for tid in range(OPP_TIER_DIM):
+            tm = m * (t_ids == tid).to(dtype=acc_dtype)
+            stats2[1 + tid] = ((a - t_means[tid]).pow(2) * tm).sum()
         if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
-            torch_dist.all_reduce(var_sum, op=torch_dist.ReduceOp.SUM)
-        std = (var_sum / count.clamp(min=1.0)).sqrt()
-        if float(std.item()) > 1e-8:
-            centered = (centered / (std + 1e-8)) * m
-    return centered.to(dtype=adv.dtype)
+            torch_dist.all_reduce(stats2, op=torch_dist.ReduceOp.SUM)
+        g_std = (stats2[0] / g_count.clamp(min=1.0)).sqrt()
+        if float(g_count.item()) >= 2.0 and float(g_std.item()) > 1e-8:
+            out = ((a - g_mean) / (g_std + 1e-8)) * m
+        else:
+            out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else (a * m)
+    else:
+        stats2 = None
+        out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else (a * m)
+
+    m_bool = mask > 0.5
+    low_sample_non_guard_tids: list[int] = []
+    for tid in range(OPP_TIER_DIM):
+        t_cnt_f = float(t_counts[tid].item())
+        win_ok = (
+            (not has_out)
+            or (float(t_out_frames[tid].item()) < 0.5)
+            or (float(t_win_frames[tid].item()) >= float(min_tier_win_frames))
+        )
+        if not win_ok:
+            continue
+        if t_cnt_f < max(2.0, float(min_tier_samples)):
+            if t_cnt_f > 0.0:
+                low_sample_non_guard_tids.append(tid)
+            continue
+        tm_bool = m_bool & (t_ids == tid)
+        t_centered = a - t_means[tid]
+        if scale_std:
+            assert stats2 is not None
+            t_std = (stats2[1 + tid] / t_counts[tid].clamp(min=1.0)).sqrt()
+            if float(t_std.item()) <= 1e-8:
+                low_sample_non_guard_tids.append(tid)
+                continue
+            t_centered = t_centered / (t_std + 1e-8)
+        out = torch.where(tm_bool, t_centered, out)
+
+    if low_sample_non_guard_tids:
+        rem_count = sum(t_counts[tid] for tid in low_sample_non_guard_tids)
+        rem_sum = sum(stats1[2 + 4 * tid + 1] for tid in low_sample_non_guard_tids)
+        if float(rem_count.item()) >= 2.0:
+            rem_mean = rem_sum / rem_count.clamp(min=1.0)
+            rem_mask = torch.zeros_like(m_bool)
+            for tid in low_sample_non_guard_tids:
+                rem_mask = rem_mask | (m_bool & (t_ids == tid))
+            rem_centered = a - rem_mean
+            if scale_std and float(g_count.item()) >= 2.0 and float(g_std.item()) > 1e-8:
+                rem_centered = rem_centered / (g_std + 1e-8)
+            out = torch.where(rem_mask, rem_centered, out)
+
+    return out.to(dtype=adv.dtype)
 
 
 def _masked_clipped_pg(
@@ -616,12 +730,27 @@ def _masked_clipped_pg(
     tier_ids: torch.Tensor | None = None,
     min_samples_scale: float = 8.0,
     normalize_adv: bool = True,
+    denom_override: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute masked clipped PPO surrogate, approx KL, and clip fraction for one stage."""
     denom = mask.sum()
-    active = (denom >= 1.0).to(new_lp.dtype)
-    sample_scale = (denom / max(1.0, min_samples_scale)).clamp(max=1.0)
-    denom_safe = denom.clamp(min=1.0)
+    if denom_override is not None:
+        total_d = float(denom_override)
+        active = torch.tensor(
+            1.0 if (total_d >= 1.0 and float(denom.item()) >= 1.0) else 0.0,
+            dtype=new_lp.dtype,
+            device=new_lp.device,
+        )
+        sample_scale = torch.tensor(
+            min(1.0, total_d / max(1.0, float(min_samples_scale))),
+            dtype=new_lp.dtype,
+            device=new_lp.device,
+        )
+        denom_safe = torch.tensor(max(1.0, total_d), dtype=new_lp.dtype, device=new_lp.device)
+    else:
+        active = (denom >= 1.0).to(new_lp.dtype)
+        sample_scale = (denom / max(1.0, min_samples_scale)).clamp(max=1.0)
+        denom_safe = denom.clamp(min=1.0)
     dlp = new_lp - old_lp
     ratio = torch.exp(dlp.clamp(-20.0, 20.0))
     adv_n = _masked_norm(adv, mask, tier_ids=tier_ids) if normalize_adv else (adv * mask)
@@ -1398,32 +1527,99 @@ class RecurrentPPOLearner:
                                 base_chunks = list(
                                     torch.load(base_p, map_location="cpu", weights_only=False)
                                 )
+                        d0_ep_n = int(self.config.bc_aux_targeted_d0_episodes)
+                        d0_ch_n = int(self.config.bc_aux_targeted_d0_chunks)
                         d1_ep_n = int(self.config.bc_aux_targeted_d1_episodes)
                         d1_ch_n = int(self.config.bc_aux_targeted_d1_chunks)
+                        use_spell_drills = bool(self.config.bc_aux_include_spell_micro_drills)
                         if self.is_main_process:
                             targeted_chunks: list[dict[str, np.ndarray]] = []
+                            if use_spell_drills:
+                                targeted_chunks.extend(
+                                    collect_spell_micro_drill_aux_chunks(
+                                        self.encoder,
+                                        seq_len=int(self.config.seq_len),
+                                        burn_in=int(self.config.bc_aux_burn_in),
+                                        install=self.env.install_dir,
+                                        tables=self.env.tables_dir,
+                                        seed=self.rank_seed + 9101,
+                                    )
+                                )
+                            if d0_ep_n > 0 and d0_ch_n > 0:
+                                targeted_chunks.extend(
+                                    collect_targeted_d1_aux_chunks(
+                                        self.env,
+                                        self.encoder,
+                                        num_episodes=d0_ep_n,
+                                        max_chunks=d0_ch_n,
+                                        seq_len=int(self.config.seq_len),
+                                        burn_in=int(self.config.bc_aux_burn_in),
+                                        seed=self.rank_seed + 9051,
+                                        decision_ticks=int(self.config.decision_ticks),
+                                        fast_chain_ticks=int(self.config.fast_chain_ticks),
+                                        max_fast_chain=int(self.config.max_fast_chain),
+                                        gamma=float(self.config.gamma),
+                                        reward_cfg=self.config.reward,
+                                        teacher_depth=0,
+                                        spell_quota_frac=0.80,
+                                        wincon_bldg_quota_frac=0.20,
+                                    )
+                                )
                             if d1_ep_n > 0 and d1_ch_n > 0:
-                                targeted_chunks = collect_targeted_d1_aux_chunks(
-                                    self.env,
-                                    self.encoder,
-                                    num_episodes=d1_ep_n,
-                                    max_chunks=d1_ch_n,
-                                    seq_len=int(self.config.seq_len),
-                                    burn_in=int(self.config.bc_aux_burn_in),
-                                    seed=self.rank_seed + 9001,
-                                    decision_ticks=int(self.config.decision_ticks),
-                                    fast_chain_ticks=int(self.config.fast_chain_ticks),
-                                    max_fast_chain=int(self.config.max_fast_chain),
-                                    gamma=float(self.config.gamma),
-                                    reward_cfg=self.config.reward,
+                                targeted_chunks.extend(
+                                    collect_targeted_d1_aux_chunks(
+                                        self.env,
+                                        self.encoder,
+                                        num_episodes=d1_ep_n,
+                                        max_chunks=d1_ch_n,
+                                        seq_len=int(self.config.seq_len),
+                                        burn_in=int(self.config.bc_aux_burn_in),
+                                        seed=self.rank_seed + 9001,
+                                        decision_ticks=int(self.config.decision_ticks),
+                                        fast_chain_ticks=int(self.config.fast_chain_ticks),
+                                        max_fast_chain=int(self.config.max_fast_chain),
+                                        gamma=float(self.config.gamma),
+                                        reward_cfg=self.config.reward,
+                                        teacher_depth=1,
+                                        horizon_ticks=int(
+                                            self.config.bc_aux_targeted_d1_horizon_ticks
+                                        ),
+                                        spell_quota_frac=0.65,
+                                        wincon_bldg_quota_frac=0.35,
+                                    )
                                 )
                             max_ch_cap = int(self.config.bc_aux_max_chunks)
                             if max_ch_cap > 0:
                                 keep_base = max(0, max_ch_cap - len(targeted_chunks))
-                                merged_chunks = base_chunks[:keep_base] + targeted_chunks
+                                merged_chunks = (base_chunks[:keep_base] + targeted_chunks)[
+                                    :max_ch_cap
+                                ]
                             else:
                                 merged_chunks = base_chunks + targeted_chunks
                             if merged_chunks:
+                                eff_b = min(
+                                    max(0, int(self.config.bc_aux_burn_in)),
+                                    int(self.config.seq_len) // 2,
+                                )
+                                play_n = 0
+                                spell_n = 0
+                                for ch in merged_chunks:
+                                    v_sl = ch["valid"][eff_b:]
+                                    a_sl = ch["actions"][eff_b:]
+                                    p_sl = (
+                                        v_sl
+                                        & (a_sl >= ACTION_PLAY_CARD)
+                                        & (a_sl < FIRST_ABILITY_ACTION)
+                                    )
+                                    play_n += int(p_sl.sum())
+                                    if "is_spell_play" in ch:
+                                        spell_n += int((ch["is_spell_play"][eff_b:] & p_sl).sum())
+                                sp_pct = 100.0 * float(spell_n) / float(max(1, play_n))
+                                print(
+                                    f"[PPO] built {aux_cache_name}: chunks={len(merged_chunks)} "
+                                    f"play_frames={play_n} spell_frames={spell_n} ({sp_pct:.1f}%)",
+                                    flush=True,
+                                )
                                 torch.save(merged_chunks, aux_cache_path)
                                 if self.syncer is not None:
                                     self.syncer.sync_auxiliary_file(
@@ -2023,8 +2219,10 @@ class RecurrentPPOLearner:
         frac = min(1.0, float(max(0, self.update_step - 1)) / float(anneal - 1))
         return float(start + frac * (end - start))
 
-    def _harvest_sil_chunks(self, seq_data: dict[str, np.ndarray]) -> tuple[int, int]:
-        """Harvest won Everlight (tier=3) and self_snapshot (tier=4) chunks for SIL replay."""
+    def _harvest_sil_chunks(
+        self, seq_data: dict[str, np.ndarray], adv_base: np.ndarray | None = None
+    ) -> tuple[int, int]:
+        """Harvest advantage- and probability-gated winning Everlight/mirror chunks for AWR-SIL."""
         if not bool(self.config.bc_aux_sil_enabled):
             return 0, 0
         actions_all = seq_data["actions"]
@@ -2037,6 +2235,15 @@ class RecurrentPPOLearner:
         tier_all = seq_data["opp_tier"]
         hand_ids_all = seq_data["hand_ids"]
         dones_all = seq_data["dones_gru"]
+        adv_all = adv_base if adv_base is not None else seq_data.get("advantages")
+        old_lp_slot_all = seq_data.get("old_lp_slot")
+        old_lp_tile_all = seq_data.get("old_lp_tile")
+        slot_mask_all = seq_data.get("slot_mask")
+        min_adv = float(self.config.bc_aux_sil_min_adv)
+        min_slot_p = float(self.config.bc_aux_sil_min_slot_prob)
+        min_tile_p = float(self.config.bc_aux_sil_min_tile_prob)
+        awr_beta = float(self.config.bc_aux_sil_awr_beta)
+        awr_max = max(1.0, float(self.config.bc_aux_sil_awr_max_weight))
         n_vocab = max(1, len(self._sil_is_spell_lut))
 
         added_counts: list[int] = []
@@ -2049,7 +2256,19 @@ class RecurrentPPOLearner:
                 added_counts.append(0)
                 continue
             cands: list[
-                tuple[int, int, int, float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+                tuple[
+                    int,
+                    int,
+                    int,
+                    float,
+                    float,
+                    int,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                ]
             ] = []
             for c in range(n_seq):
                 win_valid = valid_all[c] & out_ok_all[c] & (tier_all[c] == tid)
@@ -2059,13 +2278,51 @@ class RecurrentPPOLearner:
                 is_play_sl = (
                     win_valid & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
                 )
-                play_cnt = int(is_play_sl[eff_burn_in:].sum())
+                if not np.any(is_play_sl[eff_burn_in:]):
+                    continue
+                if adv_all is not None:
+                    adv_c = np.asarray(adv_all[c], dtype=np.float32)
+                    adv_ok = adv_c > min_adv
+                else:
+                    adv_c = None
+                    adv_ok = np.ones(sl, dtype=bool)
+                if old_lp_slot_all is not None:
+                    slot_multi_sl = (
+                        (slot_mask_all[c].sum(axis=-1) > 1)
+                        if slot_mask_all is not None
+                        else np.ones(sl, dtype=bool)
+                    )
+                    p_slot = np.exp(np.clip(old_lp_slot_all[c], -20.0, 0.0))
+                    p_slot_ok = (~slot_multi_sl) | (p_slot >= min_slot_p)
+                else:
+                    p_slot_ok = np.ones(sl, dtype=bool)
+                if old_lp_tile_all is not None:
+                    p_tile = np.exp(np.clip(old_lp_tile_all[c], -20.0, 0.0))
+                    p_tile_ok = p_tile >= min_tile_p
+                else:
+                    p_tile_ok = np.ones(sl, dtype=bool)
+
+                good_play_sl = is_play_sl & adv_ok & p_slot_ok & p_tile_ok
+                play_cnt = int(good_play_sl[eff_burn_in:].sum())
                 if play_cnt <= 0:
                     continue
+
+                awr_w = np.ones(sl, dtype=np.float32)
+                awr_w[is_play_sl & (~good_play_sl)] = 0.0
+                if adv_c is not None:
+                    good_adv = np.maximum(0.0, adv_c[good_play_sl])
+                    awr_w[good_play_sl] = np.minimum(
+                        awr_max, np.exp(np.clip(awr_beta * good_adv, 0.0, 10.0))
+                    ).astype(np.float32)
+                    mean_adv = float(np.mean(adv_c[good_play_sl & (np.arange(sl) >= eff_burn_in)]))
+                else:
+                    mean_adv = 0.0
+                gated_valid = win_valid & ((~is_play_sl) | good_play_sl)
+
                 is_spell_play = np.zeros(sl, dtype=bool)
                 is_bldg_play = np.zeros(sl, dtype=bool)
                 is_wincon_play = np.zeros(sl, dtype=bool)
-                play_idx = np.flatnonzero(is_play_sl)
+                play_idx = np.flatnonzero(good_play_sl)
                 slots = np.clip(
                     (acts_sl[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
                 )
@@ -2082,17 +2339,33 @@ class RecurrentPPOLearner:
                         spell_cnt,
                         wb_cnt,
                         play_cnt,
+                        mean_adv,
                         float(self.rng.random()),
                         c,
-                        win_valid,
+                        gated_valid,
                         is_spell_play,
                         is_wb_play,
                         is_sb_play,
+                        awr_w,
                     )
                 )
-            cands.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+            cands.sort(
+                key=lambda item: (item[0], item[1], item[2], item[3], item[4]), reverse=True
+            )
             added = 0
-            for _, _, _, _, c, win_valid, is_spell_sl, is_wb_sl, is_sb_sl in cands[:max_add]:
+            for (
+                _,
+                _,
+                _,
+                _,
+                _,
+                c,
+                gated_valid,
+                is_spell_sl,
+                is_wb_sl,
+                is_sb_sl,
+                awr_w,
+            ) in cands[:max_add]:
                 chunk: dict[str, np.ndarray] = {}
                 for k in _ACTOR_OBS_KEYS:
                     arr = seq_data[k][c]
@@ -2100,10 +2373,11 @@ class RecurrentPPOLearner:
                     chunk[k] = np.array(arr, dtype=dt, copy=True)
                 chunk["actions"] = np.array(actions_all[c], dtype=np.int64, copy=True)
                 chunk["dones"] = np.array(dones_all[c], dtype=np.float32, copy=True)
-                chunk["valid"] = np.array(win_valid, dtype=bool, copy=True)
+                chunk["valid"] = np.array(gated_valid, dtype=bool, copy=True)
                 chunk["is_spell_play"] = np.array(is_spell_sl, dtype=bool, copy=True)
                 chunk["is_wincon_bldg_play"] = np.array(is_wb_sl, dtype=bool, copy=True)
                 chunk["is_sb_play"] = np.array(is_sb_sl, dtype=bool, copy=True)
+                chunk["awr_weight"] = np.array(awr_w, dtype=np.float32, copy=True)
                 pool_dq.append(chunk)
                 added += 1
             added_counts.append(added)
@@ -2180,6 +2454,7 @@ class RecurrentPPOLearner:
         sel_valid: list[np.ndarray] = []
         sel_spell: list[np.ndarray] = []
         sel_wb: list[np.ndarray] = []
+        sel_awr: list[np.ndarray] = []
         has_stratified = True
         for ch in chosen_chunks:
             obs_d = {
@@ -2201,6 +2476,10 @@ class RecurrentPPOLearner:
                 has_stratified = False
                 sel_spell.append(np.zeros_like(ch["valid"], dtype=bool))
                 sel_wb.append(ch["is_sb_play"])
+            if "awr_weight" in ch:
+                sel_awr.append(np.asarray(ch["awr_weight"], dtype=np.float32))
+            else:
+                sel_awr.append(np.ones_like(ch["valid"], dtype=np.float32))
 
         aux_obs: dict[str, torch.Tensor] = {}
         for k in _ACTOR_OBS_KEYS:
@@ -2237,6 +2516,11 @@ class RecurrentPPOLearner:
             .to(self.device)
             .reshape(-1)
         )
+        aux_awr = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_awr, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
 
         aux_hx = self.model.init_hidden(b_aux, self.device)
         with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
@@ -2270,14 +2554,14 @@ class RecurrentPPOLearner:
         else:
             type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
         slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
-        if bool(slot_multi.any()):
-            w_slot = slot_multi.float() * sb_w
-            slot_nll = (-lp_s * w_slot).sum() / w_slot.sum().clamp_min(1.0)
+        w_slot = slot_multi.float() * sb_w * aux_awr
+        if bool((w_slot > 0.0).any()):
+            slot_nll = (-lp_s * w_slot).sum() / w_slot.sum().clamp_min(1e-6)
         else:
             slot_nll = torch.zeros((), device=self.device, dtype=torch.float32)
-        if bool(is_play.any()):
-            w_tile = is_play.float() * sb_w
-            tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1.0)
+        w_tile = is_play.float() * sb_w * aux_awr
+        if bool((w_tile > 0.0).any()):
+            tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1e-6)
         else:
             tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
         return (
@@ -2555,6 +2839,7 @@ class RecurrentPPOLearner:
         freeze_slot: bool,
         freeze_tile: bool,
         frozen_bc_kl_coef: float | None = None,
+        mb_denoms: dict[str, float] | None = None,
     ) -> dict[str, float | bool]:
         """Run forward/loss/backward on one sequence microbatch to cap peak VRAM."""
         idx_t = torch.from_numpy(micro_idx).to(self.device)
@@ -2613,6 +2898,7 @@ class RecurrentPPOLearner:
             policy_mask,
             self.config.clip_coef,
             normalize_adv=False,
+            denom_override=None if mb_denoms is None else mb_denoms["policy"],
         )
         pg_slot, kl_slot_t, _ = _masked_clipped_pg(
             lp_s,
@@ -2621,6 +2907,7 @@ class RecurrentPPOLearner:
             slot_act_mask,
             self.config.clip_coef,
             normalize_adv=False,
+            denom_override=None if mb_denoms is None else mb_denoms["slot_act"],
         )
         pg_tile, kl_tile_t, clip_tile_t = _masked_clipped_pg(
             lp_tl,
@@ -2629,6 +2916,7 @@ class RecurrentPPOLearner:
             tile_act_mask,
             self.config.clip_coef,
             normalize_adv=False,
+            denom_override=None if mb_denoms is None else mb_denoms["tile_act"],
         )
         w_type = 0.0 if freeze_type else self.config.pg_type_weight
         w_slot = 0.0 if freeze_slot else self.config.pg_slot_weight
@@ -2835,20 +3123,46 @@ class RecurrentPPOLearner:
         else:
             slot_mean_l2_t = torch.zeros((), device=self.device, dtype=torch.float32)
 
-        loss = (
-            pg_loss
-            + self.config.vf_coef * vf_loss
-            + self.config.v_obs_coef * v_obs_loss
-            + float(self.config.p_win_coef) * p_win_loss
-            - ent_coef * ent_loss
-            + bc_kl_coef * bc_kl_t
-            + fbc_coef * frozen_bc_kl_t
-            + float(self.config.mirror_kl_coef) * mir_kl_t
-            + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
-            + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
-            + float(self.config.slot_logit_mean_l2_coef) * slot_mean_l2_t
-        )
-        scaled_loss = loss * float(loss_weight)
+        if mb_denoms is not None:
+            w_valid_mb = float(mb_valid.sum().item()) / max(1.0, float(mb_denoms["valid"]))
+            w_pw_mb = (
+                float(pw_mask.sum().item()) / max(1.0, float(mb_denoms["pw"]))
+                if (float(mb_denoms["pw"]) >= 1.0 and pw_active)
+                else 0.0
+            )
+            aux_reg_loss = (
+                -ent_coef * ent_loss
+                + bc_kl_coef * bc_kl_t
+                + fbc_coef * frozen_bc_kl_t
+                + float(self.config.mirror_kl_coef) * mir_kl_t
+                + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
+                + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
+                + float(self.config.slot_logit_mean_l2_coef) * slot_mean_l2_t
+            )
+            scaled_loss = (
+                pg_loss
+                + float(self.config.vf_coef) * w_valid_mb * vf_loss
+                + float(self.config.v_obs_coef) * w_valid_mb * v_obs_loss
+                + float(self.config.p_win_coef) * w_pw_mb * p_win_loss
+                + float(loss_weight) * aux_reg_loss
+            )
+        else:
+            w_valid_mb = float(loss_weight)
+            w_pw_mb = float(loss_weight) if pw_active else 0.0
+            loss = (
+                pg_loss
+                + self.config.vf_coef * vf_loss
+                + self.config.v_obs_coef * v_obs_loss
+                + float(self.config.p_win_coef) * p_win_loss
+                - ent_coef * ent_loss
+                + bc_kl_coef * bc_kl_t
+                + fbc_coef * frozen_bc_kl_t
+                + float(self.config.mirror_kl_coef) * mir_kl_t
+                + float(self.config.slot_uniform_kl_coef) * slot_unif_kl_t
+                + float(self.config.slot_logit_l2_coef) * slot_logit_l2_t
+                + float(self.config.slot_logit_mean_l2_coef) * slot_mean_l2_t
+            )
+            scaled_loss = loss * float(loss_weight)
         if self.use_amp:
             self.grad_scaler.scale(scaled_loss).backward()
         else:
@@ -2867,6 +3181,8 @@ class RecurrentPPOLearner:
             "pg_tile": float(pg_tile.item()),
             "vf_loss": float(vf_loss.item()),
             "v_obs_loss": float(v_obs_loss.item()),
+            "w_valid": float(w_valid_mb),
+            "w_pw": float(w_pw_mb),
             "pw_active": bool(pw_active),
             "p_win_loss": float(p_win_loss.item()),
             "p_win_brier": float(p_win_brier_t.item()),
@@ -3673,22 +3989,10 @@ class RecurrentPPOLearner:
                 self.config.gae_lambda,
                 self.config.decision_ticks,
             )
-            self._harvest_sil_chunks(seq_data)
             bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
                 self.config.bc_aux_coef_end is not None
                 and float(self.config.bc_aux_coef_end) > 0.0
             )
-            if bool(self.config.bc_aux_sil_enabled) and bc_aux_enabled:
-                has_aux_now = int(
-                    len(self._bc_aux_chunks) > 0
-                    or len(self._sil_everlight_chunks) > 0
-                    or len(self._sil_mirror_chunks) > 0
-                )
-                if self.is_distributed:
-                    aux_now_t = torch.tensor([has_aux_now], dtype=torch.int32, device=self.device)
-                    torch_dist.all_reduce(aux_now_t, op=torch_dist.ReduceOp.MAX)
-                    has_aux_now = int(aux_now_t.item())
-                self._has_bc_aux = has_aux_now > 0
             n_seq = seq_data["actions"].shape[0]
             n_mb = min(n_seq, max(1, int(self.config.num_minibatches)))
             if self.is_distributed:
@@ -3716,6 +4020,19 @@ class RecurrentPPOLearner:
                 min_tier_samples=int(self.config.adv_norm_min_tier_samples),
                 min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
             )
+            self._harvest_sil_chunks(seq_data, adv_base=adv_base.detach().cpu().numpy())
+            if bool(self.config.bc_aux_sil_enabled) and bc_aux_enabled:
+                has_aux_now = int(
+                    len(self._bc_aux_chunks) > 0
+                    or len(self._sil_everlight_chunks) > 0
+                    or len(self._sil_mirror_chunks) > 0
+                )
+                if self.is_distributed:
+                    aux_now_t = torch.tensor([has_aux_now], dtype=torch.int32, device=self.device)
+                    torch_dist.all_reduce(aux_now_t, op=torch_dist.ReduceOp.MAX)
+                    has_aux_now = int(aux_now_t.item())
+                self._has_bc_aux = has_aux_now > 0
+
             if bool(self.config.adv_stage_center):
                 is_play_r = (gpu_seq["actions"] >= ACTION_PLAY_CARD) & (
                     gpu_seq["actions"] < FIRST_ABILITY_ACTION
@@ -3725,20 +4042,38 @@ class RecurrentPPOLearner:
                 gpu_seq["advantages"] = center_stage_advantages(
                     adv_base,
                     policy_mask_r,
+                    opp_tier=gpu_seq["opp_tier"],
+                    outcome_target=gpu_seq["outcome_target"],
+                    outcome_mask=gpu_seq["outcome_mask"],
+                    win_ref_mask=valid_b,
                     is_distributed=self.is_distributed,
                     scale_std=False,
+                    min_tier_samples=int(self.config.adv_norm_min_tier_samples),
+                    min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
                 )
                 gpu_seq["advantages_slot"] = center_stage_advantages(
                     adv_base,
                     slot_act_mask_r,
+                    opp_tier=gpu_seq["opp_tier"],
+                    outcome_target=gpu_seq["outcome_target"],
+                    outcome_mask=gpu_seq["outcome_mask"],
+                    win_ref_mask=valid_b,
                     is_distributed=self.is_distributed,
                     scale_std=bool(self.config.adv_stage_scale_std),
+                    min_tier_samples=int(self.config.adv_stage_min_tier_samples),
+                    min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
                 )
                 gpu_seq["advantages_tile"] = center_stage_advantages(
                     adv_base,
                     tile_act_mask_r,
+                    opp_tier=gpu_seq["opp_tier"],
+                    outcome_target=gpu_seq["outcome_target"],
+                    outcome_mask=gpu_seq["outcome_mask"],
+                    win_ref_mask=valid_b,
                     is_distributed=self.is_distributed,
                     scale_std=bool(self.config.adv_stage_scale_std),
+                    min_tier_samples=int(self.config.adv_stage_min_tier_samples),
+                    min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
                 )
             else:
                 gpu_seq["advantages"] = adv_base
@@ -3749,6 +4084,15 @@ class RecurrentPPOLearner:
             pg_type_losses: list[float] = []
             pg_slot_losses: list[float] = []
             pg_tile_losses: list[float] = []
+            pg_type_num_sum = 0.0
+            pg_type_den_sum = 0.0
+            pg_slot_num_sum = 0.0
+            pg_slot_den_sum = 0.0
+            pg_tile_num_sum = 0.0
+            pg_tile_den_sum = 0.0
+            pg_w_type_num_sum = 0.0
+            pg_w_slot_num_sum = 0.0
+            pg_w_tile_num_sum = 0.0
             vf_losses: list[float] = []
             vo_losses: list[float] = []
             p_win_losses: list[float] = []
@@ -3798,6 +4142,28 @@ class RecurrentPPOLearner:
                     apply_mir_kl = epoch_mir_kl_enabled and (
                         mb_stride <= 1 or ((epoch_idx * n_mb + mb_idx) % mb_stride == 0)
                     )
+                    idx_mb_t = torch.from_numpy(idx).to(self.device)
+                    valid_mb_b = gpu_seq["valid"][idx_mb_t] > 0.5
+                    acts_mb = gpu_seq["actions"][idx_mb_t]
+                    tmask_mb = gpu_seq["type_mask"][idx_mb_t]
+                    smask_mb = gpu_seq["slot_mask"][idx_mb_t]
+                    is_play_mb = (acts_mb >= ACTION_PLAY_CARD) & (acts_mb < FIRST_ABILITY_ACTION)
+                    policy_mb_b = valid_mb_b & (tmask_mb.sum(dim=-1) > 1)
+                    slot_act_mb_b = valid_mb_b & is_play_mb & (smask_mb.sum(dim=-1) > 1)
+                    tile_act_mb_b = valid_mb_b & is_play_mb
+                    play_legal_mb_b = valid_mb_b & tmask_mb[..., ACTION_PLAY_CARD]
+                    slot_multi_mb_b = play_legal_mb_b & (smask_mb.sum(dim=-1) > 1)
+                    pw_mb_b = valid_mb_b & (gpu_seq["outcome_mask"][idx_mb_t] > 0.5)
+                    mb_denoms = {
+                        "valid": float(valid_mb_b.sum().item()),
+                        "policy": float(policy_mb_b.sum().item()),
+                        "slot_act": float(slot_act_mb_b.sum().item()),
+                        "tile_act": float(tile_act_mb_b.sum().item()),
+                        "play_legal": float(play_legal_mb_b.sum().item()),
+                        "slot_multi": float(slot_multi_mb_b.sum().item()),
+                        "pw": float(pw_mb_b.sum().item()),
+                    }
+
                     seq_len_actual = int(gpu_seq["actions"].shape[1])
                     cap_frames = int(self.config.max_frames_per_microbatch)
                     if cap_frames > 0 and len(idx) * seq_len_actual > cap_frames:
@@ -3849,20 +4215,41 @@ class RecurrentPPOLearner:
                             freeze_slot=freeze_slot,
                             freeze_tile=freeze_tile,
                             frozen_bc_kl_coef=frozen_bc_kl_coef_now,
+                            mb_denoms=mb_denoms,
                         )
-                        for k in mb_stats:
+                        mb_stats["kl_type"] += float(ms["kl_type"])
+                        mb_stats["pg_loss"] += float(ms["pg_loss"])
+                        mb_stats["pg_type"] += float(ms["pg_type"])
+                        mb_stats["pg_slot"] += float(ms["pg_slot"])
+                        mb_stats["pg_tile"] += float(ms["pg_tile"])
+                        mb_stats["clip_frac"] += float(ms["clip_frac"])
+                        w_val_m = float(ms["w_valid"])
+                        mb_stats["vf_loss"] += w_val_m * float(ms["vf_loss"])
+                        mb_stats["v_obs_loss"] += w_val_m * float(ms["v_obs_loss"])
+                        for k in (
+                            "bc_kl",
+                            "frozen_bc_kl",
+                            "mir_kl",
+                            "ent_loss",
+                            "p_play",
+                            "h_type",
+                            "h_slot",
+                            "h_slot_multi",
+                            "h_tile",
+                        ):
                             mb_stats[k] += micro_w * float(ms[k])
-                        if ms["pw_active"]:
-                            mb_pw_loss_sum += micro_w * float(ms["p_win_loss"])
-                            mb_pw_brier_sum += micro_w * float(ms["p_win_brier"])
-                            mb_pw_w += micro_w
-                        if ms["slot_active"]:
-                            mb_slot_sum += micro_w * float(ms["kl_slot"])
-                            mb_slot_w += micro_w
-                        if ms["tile_active"]:
-                            mb_tile_sum += micro_w * float(ms["kl_tile"])
-                            mb_clip_tile_sum += micro_w * float(ms["clip_tile"])
-                            mb_tile_w += micro_w
+                        if mb_denoms["pw"] >= 1.0 and ms["pw_active"]:
+                            w_pw_m = float(ms["w_pw"])
+                            mb_pw_loss_sum += w_pw_m * float(ms["p_win_loss"])
+                            mb_pw_brier_sum += w_pw_m * float(ms["p_win_brier"])
+                            mb_pw_w = 1.0
+                        if mb_denoms["slot_act"] >= 1.0:
+                            mb_slot_sum += float(ms["kl_slot"])
+                            mb_slot_w = 1.0
+                        if mb_denoms["tile_act"] >= 1.0:
+                            mb_tile_sum += float(ms["kl_tile"])
+                            mb_clip_tile_sum += float(ms["clip_tile"])
+                            mb_tile_w = 1.0
 
                     aux_fn = None
                     if (
@@ -3898,6 +4285,21 @@ class RecurrentPPOLearner:
                     pg_type_losses.append(mb_stats["pg_type"])
                     pg_slot_losses.append(mb_stats["pg_slot"])
                     pg_tile_losses.append(mb_stats["pg_tile"])
+                    w_t_eff = 0.0 if freeze_type else float(self.config.pg_type_weight)
+                    w_s_eff = 0.0 if freeze_slot else float(self.config.pg_slot_weight)
+                    w_tl_eff = 0.0 if freeze_tile else float(self.config.pg_tile_weight)
+                    d_pol = mb_denoms["policy"]
+                    d_sl = mb_denoms["slot_act"]
+                    d_tl = mb_denoms["tile_act"]
+                    pg_type_num_sum += mb_stats["pg_type"] * d_pol
+                    pg_type_den_sum += d_pol
+                    pg_slot_num_sum += mb_stats["pg_slot"] * d_sl
+                    pg_slot_den_sum += d_sl
+                    pg_tile_num_sum += mb_stats["pg_tile"] * d_tl
+                    pg_tile_den_sum += d_tl
+                    pg_w_type_num_sum += w_t_eff * mb_stats["pg_type"] * d_pol
+                    pg_w_slot_num_sum += w_s_eff * mb_stats["pg_slot"] * d_sl
+                    pg_w_tile_num_sum += w_tl_eff * mb_stats["pg_tile"] * d_tl
                     vf_losses.append(mb_stats["vf_loss"])
                     vo_losses.append(mb_stats["v_obs_loss"])
                     if mb_pw_w > 0.0:
@@ -4041,16 +4443,21 @@ class RecurrentPPOLearner:
                         float(sum(p_win_losses)),
                         float(len(p_win_losses)),
                         float(sum(p_win_briers)),
-                        float(np.mean(pg_type_losses)),
-                        float(np.mean(pg_slot_losses)),
-                        float(np.mean(pg_tile_losses)),
+                        float(pg_type_num_sum),
+                        float(pg_type_den_sum),
+                        float(pg_slot_num_sum),
+                        float(pg_slot_den_sum),
+                        float(pg_tile_num_sum),
+                        float(pg_tile_den_sum),
+                        float(pg_w_type_num_sum),
+                        float(pg_w_slot_num_sum),
+                        float(pg_w_tile_num_sum),
                     ],
                     dtype=acc_dtype,
                     device=self.device,
                 )
                 torch_dist.all_reduce(diag_t, op=torch_dist.ReduceOp.SUM)
                 inv_w = 1.0 / float(self.world_size)
-                pg_mean = float(diag_t[0].item()) * inv_w
                 vf_mean = float(diag_t[1].item()) * inv_w
                 vo_mean = float(diag_t[2].item()) * inv_w
                 bc_kl_mean = float(diag_t[3].item()) * inv_w
@@ -4084,14 +4491,26 @@ class RecurrentPPOLearner:
                 pw_cnt = float(diag_t[23].item())
                 p_win_loss_mean = float(diag_t[22].item()) / pw_cnt if pw_cnt > 0.0 else 0.0
                 p_win_brier_mean = float(diag_t[24].item()) / pw_cnt if pw_cnt > 0.0 else 0.0
-                pg_type_mean = float(diag_t[25].item()) * inv_w
-                pg_slot_mean = float(diag_t[26].item()) * inv_w
-                pg_tile_mean = float(diag_t[27].item()) * inv_w
+                d_pol_tot = float(diag_t[26].item())
+                d_sl_tot = float(diag_t[28].item())
+                d_tl_tot = float(diag_t[30].item())
+                pg_type_mean = float(diag_t[25].item()) / d_pol_tot if d_pol_tot > 0.0 else 0.0
+                pg_slot_mean = float(diag_t[27].item()) / d_sl_tot if d_sl_tot > 0.0 else 0.0
+                pg_tile_mean = float(diag_t[29].item()) / d_tl_tot if d_tl_tot > 0.0 else 0.0
+                pg_mean = (
+                    (float(diag_t[31].item()) / d_pol_tot if d_pol_tot > 0.0 else 0.0)
+                    + (float(diag_t[32].item()) / d_sl_tot if d_sl_tot > 0.0 else 0.0)
+                    + (float(diag_t[33].item()) / d_tl_tot if d_tl_tot > 0.0 else 0.0)
+                )
             else:
-                pg_mean = float(np.mean(pg_losses))
-                pg_type_mean = float(np.mean(pg_type_losses))
-                pg_slot_mean = float(np.mean(pg_slot_losses))
-                pg_tile_mean = float(np.mean(pg_tile_losses))
+                pg_type_mean = pg_type_num_sum / pg_type_den_sum if pg_type_den_sum > 0.0 else 0.0
+                pg_slot_mean = pg_slot_num_sum / pg_slot_den_sum if pg_slot_den_sum > 0.0 else 0.0
+                pg_tile_mean = pg_tile_num_sum / pg_tile_den_sum if pg_tile_den_sum > 0.0 else 0.0
+                pg_mean = (
+                    (pg_w_type_num_sum / pg_type_den_sum if pg_type_den_sum > 0.0 else 0.0)
+                    + (pg_w_slot_num_sum / pg_slot_den_sum if pg_slot_den_sum > 0.0 else 0.0)
+                    + (pg_w_tile_num_sum / pg_tile_den_sum if pg_tile_den_sum > 0.0 else 0.0)
+                )
                 vf_mean = float(np.mean(vf_losses))
                 vo_mean = float(np.mean(vo_losses))
                 bc_kl_mean = float(np.mean(bc_kls))

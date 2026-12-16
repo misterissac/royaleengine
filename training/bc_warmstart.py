@@ -135,6 +135,7 @@ class BCWarmstartConfig:
     )
     teacher_depth: int = 0
     teacher_d1_prob: float = 0.40
+    teacher_d1_horizon_ticks: int = 25
     use_meta_pool: bool = True
 
     # Environment defaults (overridden by PPOConfig when triggered inside PPO warm-start)
@@ -352,10 +353,18 @@ def collect_teacher_episodes(
         encoder = ObsEncoder(env.schema, env.vb.vocabulary, card_stats)
 
     reward_shaper = RewardShaper(env.schema, env.num_envs, reward_cfg or RewardConfig())
-    teacher = SearchTeacher(depth=cfg.teacher_depth, card_stats=encoder.card_stats).bind(env.vb)
+    teacher = SearchTeacher(
+        depth=cfg.teacher_depth,
+        horizon_ticks=int(cfg.teacher_d1_horizon_ticks) if cfg.teacher_depth == 1 else 25,
+        card_stats=encoder.card_stats,
+    ).bind(env.vb)
     use_d1_mix = cfg.teacher_depth == 0 and float(cfg.teacher_d1_prob) > 0.0
     teacher_d1 = (
-        SearchTeacher(depth=1, card_stats=encoder.card_stats).bind(env.vb)
+        SearchTeacher(
+            depth=1,
+            horizon_ticks=int(cfg.teacher_d1_horizon_ticks),
+            card_stats=encoder.card_stats,
+        ).bind(env.vb)
         if use_d1_mix
         else None
     )
@@ -1003,8 +1012,12 @@ def collect_targeted_d1_aux_chunks(
     max_fast_chain: int = 3,
     gamma: float = 0.998,
     reward_cfg: RewardConfig | None = None,
+    teacher_depth: int = 1,
+    horizon_ticks: int = 25,
+    spell_quota_frac: float = 0.65,
+    wincon_bldg_quota_frac: float = 0.35,
 ) -> list[dict[str, np.ndarray]]:
-    """Collect targeted `SearchTeacher(d=1)` replay chunks vs spell/building-heavy meta decks."""
+    """Collect targeted `SearchTeacher(d=0/1)` replay chunks vs spell/building-heavy meta decks."""
     if int(num_episodes) <= 0 or int(max_chunks) <= 0:
         return []
     targeted_decks = [
@@ -1032,8 +1045,9 @@ def collect_targeted_d1_aux_chunks(
         extra_delay_max_ticks=env.config.delay.max_ticks,
         use_meta_pool=True,
         gamma=float(gamma),
-        teacher_depth=1,
+        teacher_depth=int(teacher_depth),
         teacher_d1_prob=0.0,
+        teacher_d1_horizon_ticks=int(horizon_ticks),
         opponent_mix={"scripted": 0.5, "search_d0": 0.5},
         seed=int(seed),
     )
@@ -1050,10 +1064,150 @@ def collect_targeted_d1_aux_chunks(
         seq_len=int(seq_len),
         max_chunks=int(max_chunks),
         seed=int(seed),
-        spell_quota_frac=0.65,
-        wincon_bldg_quota_frac=0.35,
+        spell_quota_frac=float(spell_quota_frac),
+        wincon_bldg_quota_frac=float(wincon_bldg_quota_frac),
         burn_in=int(burn_in),
     )
+
+
+def collect_spell_micro_drill_aux_chunks(
+    encoder: ObsEncoder,
+    *,
+    seq_len: int = 32,
+    burn_in: int = 8,
+    drill_categories: Sequence[str] = ("B_barb_barrel", "F_hog_eq_offense"),
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+    seed: int = 2025,
+) -> list[dict[str, np.ndarray]]:
+    """Collect reference spell/offense micro-drill chunks aligned with GRU burn-in reset."""
+    from crforge_env import LadderConfig, VectorBattle
+
+    from eval.micro_tests import MicroTestSuite, _find_card_slot, _nearest_open_tile
+    from sim.crforge_snapshot import SnapshotManager
+    from sim.jvm_utils import default_jvm_args
+
+    suite = MicroTestSuite(install=install, tables=tables)
+    cat_set = set(drill_categories)
+    selected = [d for d in suite.drills if d.category in cat_set]
+    if not selected:
+        return []
+
+    sl = max(1, int(seq_len))
+    eff_burn_in = min(max(0, int(burn_in)), sl // 2)
+    i_bldg = STAT_NAMES.index("is_building")
+    i_spell = STAT_NAMES.index("is_spell")
+    i_wincon = STAT_NAMES.index("targets_buildings_only")
+    is_bldg_lut = np.asarray(encoder.card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
+    is_spell_lut = np.asarray(encoder.card_stats_matrix[:, i_spell], dtype=np.float32) > 0.5
+    is_wincon_lut = np.asarray(encoder.card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
+    n_vocab = max(1, len(is_spell_lut))
+
+    chunks: list[dict[str, np.ndarray]] = []
+    with VectorBattle(
+        1,
+        1,
+        install=suite.install_dir,
+        tables=suite.tables_dir,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000, arena=suite.arena),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        s = vb.schema
+        name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
+        for idx, spec in enumerate(selected):
+            replay_json, start_tick, _ = suite._prepare_scenario(vb, spec)
+            SnapshotManager.resync_from_replay(vb, 0, replay_json, start_tick)
+            ref_pol = suite.build_reference_policy(spec, vb)
+            rng = np.random.default_rng(int(seed) + idx)
+            followup_map = {
+                step_off: (card, tile) for step_off, card, tile in spec.opp_followup_plays
+            }
+
+            chunk: dict[str, np.ndarray] = {}
+            acts_arr = np.zeros(sl, dtype=np.int64)
+            dones_arr = np.ones(sl, dtype=np.float32)
+            valid_arr = np.zeros(sl, dtype=bool)
+            hand_ids_arr: np.ndarray | None = None
+            max_t = min(sl, eff_burn_in + int(spec.eval_steps))
+            last_t = -1
+
+            for t in range(eff_burn_in, max_t):
+                if vb.dones[0]:
+                    break
+                step_i = t - eff_burn_in
+                cur_obs = vb.observations[0, 0]
+                cur_mask = vb.masks[0, 0]
+                enc_step = encoder.encode_batch(
+                    vb.observations[0:1, 0],
+                    vb.masks[0:1, 0],
+                )
+                if not chunk:
+                    for k in _ACTOR_OBS_KEYS:
+                        src0 = getattr(enc_step, k)[0]
+                        dt = _COMPACT_DTYPES.get(k, src0.dtype)
+                        arr = np.zeros((sl, *src0.shape), dtype=dt)
+                        if k in ("type_mask", "slot_mask", "tile_mask"):
+                            arr[:, ..., 0] = True
+                        chunk[k] = arr
+                    hand_ids_arr = chunk["hand_ids"]
+
+                for k in _ACTOR_OBS_KEYS:
+                    src = getattr(enc_step, k)[0]
+                    dt = _COMPACT_DTYPES.get(k, src.dtype)
+                    chunk[k][t] = np.asarray(src, dtype=dt)
+
+                a0 = int(ref_pol(cur_obs, cur_mask, rng))
+                acts_arr[t] = a0
+                dones_arr[t] = 0.0
+                valid_arr[t] = True
+                last_t = t
+
+                a1 = ACTION_WAIT
+                if step_i in followup_map:
+                    f_card, f_tile = followup_map[step_i]
+                    f_sl = _find_card_slot(vb.observations[0, 1], s, name_to_id[f_card])
+                    if f_sl is not None:
+                        cand = _nearest_open_tile(vb.masks[0, 1], s, f_sl, f_tile[0], f_tile[1])
+                        if cand is not None:
+                            a1 = cand
+
+                vb.actions[0, 0] = a0
+                vb.actions[0, 1] = a1
+                vb.step()
+                if vb.dones[0]:
+                    dones_arr[t] = 1.0
+                    break
+
+            if not chunk or hand_ids_arr is None or last_t < eff_burn_in:
+                continue
+            dones_arr[last_t] = 1.0
+
+            is_play_sl = (
+                valid_arr & (acts_arr >= ACTION_PLAY_CARD) & (acts_arr < FIRST_ABILITY_ACTION)
+            )
+            if int(is_play_sl[eff_burn_in:].sum()) <= 0:
+                continue
+            is_spell_play = np.zeros(sl, dtype=bool)
+            is_bldg_play = np.zeros(sl, dtype=bool)
+            is_wincon_play = np.zeros(sl, dtype=bool)
+            play_idx = np.flatnonzero(is_play_sl)
+            slots = np.clip((acts_arr[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
+            cids = np.clip(hand_ids_arr[play_idx, slots], 0, n_vocab - 1)
+            is_spell_play[play_idx] = is_spell_lut[cids]
+            is_bldg_play[play_idx] = is_bldg_lut[cids]
+            is_wincon_play[play_idx] = is_wincon_lut[cids]
+            is_wb_play = is_wincon_play | is_bldg_play
+            is_sb_play = is_spell_play | is_wb_play
+
+            chunk["actions"] = acts_arr
+            chunk["dones"] = dones_arr
+            chunk["valid"] = valid_arr
+            chunk["is_spell_play"] = is_spell_play
+            chunk["is_wincon_bldg_play"] = is_wb_play
+            chunk["is_sb_play"] = is_sb_play
+            chunks.append(chunk)
+    return chunks
 
 
 def _dist_info() -> tuple[int, int]:
