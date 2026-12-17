@@ -835,9 +835,10 @@ def extract_bc_aux_chunks(
     sb_cap_frac: float = 0.65,
     spell_quota_frac: float = 0.40,
     wincon_bldg_quota_frac: float = 0.20,
+    ability_quota_frac: float = 0.0,
     burn_in: int = 0,
 ) -> list[dict[str, np.ndarray]]:
-    """Select compact BC chunks with stratified spell (>=40%) and wincon/bldg (>=20%) quotas."""
+    """Select compact BC chunks with stratified spell, wincon/bldg, and ability quotas."""
     if max_chunks <= 0 or not raw_episodes:
         return []
     sl = max(1, int(seq_len))
@@ -845,13 +846,28 @@ def extract_bc_aux_chunks(
     i_bldg = STAT_NAMES.index("is_building")
     i_spell = STAT_NAMES.index("is_spell")
     i_wincon = STAT_NAMES.index("targets_buildings_only")
+    i_ability = STAT_NAMES.index("has_ability")
     is_bldg_lut = np.asarray(card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
     is_spell_lut = np.asarray(card_stats_matrix[:, i_spell], dtype=np.float32) > 0.5
     is_wincon_lut = np.asarray(card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
+    is_ability_lut = np.asarray(card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
 
     candidates: list[
-        tuple[int, int, int, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]
+        tuple[
+            int,
+            int,
+            int,
+            int,
+            int,
+            int,
+            int,
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ]
     ] = []
     cand_id = 0
     for ep_idx, ep in enumerate(raw_episodes):
@@ -869,6 +885,7 @@ def extract_bc_aux_chunks(
             is_spell_play = np.zeros(len(acts_sl), dtype=bool)
             is_bldg_play = np.zeros(len(acts_sl), dtype=bool)
             is_wincon_play = np.zeros(len(acts_sl), dtype=bool)
+            is_ability_play = np.zeros(len(acts_sl), dtype=bool)
             if np.any(is_play_sl):
                 play_idx = np.flatnonzero(is_play_sl)
                 slots = np.clip(
@@ -878,10 +895,12 @@ def extract_bc_aux_chunks(
                 is_spell_play[play_idx] = is_spell_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
                 is_wincon_play[play_idx] = is_wincon_lut[cids]
+                is_ability_play[play_idx] = is_ability_lut[cids]
             is_wb_play = is_wincon_play | is_bldg_play
             is_sb_play = is_spell_play | is_wb_play
             spell_cnt = int(is_spell_play[eff_burn_in:].sum())
             wb_cnt = int(is_wb_play[eff_burn_in:].sum())
+            ab_cnt = int(is_ability_play[eff_burn_in:].sum())
             n_play = int(is_play_sl[eff_burn_in:].sum())
             candidates.append(
                 (
@@ -891,10 +910,12 @@ def extract_bc_aux_chunks(
                     t1,
                     spell_cnt,
                     wb_cnt,
+                    ab_cnt,
                     n_play,
                     is_spell_play,
                     is_wb_play,
                     is_sb_play,
+                    is_ability_play,
                 )
             )
             cand_id += 1
@@ -928,16 +949,28 @@ def extract_bc_aux_chunks(
     selected.extend(wb_cands[:wb_target])
     used = {c[0] for c in selected}
 
+    ab_cands = sorted(
+        (c for c in shuffled if c[0] not in used and c[6] > 0),
+        key=lambda c: c[6],
+        reverse=True,
+    )
+    ab_target = min(
+        max_chunks - len(selected),
+        math.ceil(float(np.clip(ability_quota_frac, 0.0, 1.0)) * max_chunks),
+    )
+    selected.extend(ab_cands[:ab_target])
+    used = {c[0] for c in selected}
+
     # Fill general troop chunks (up to remaining capacity)
     for c in shuffled:
         if len(selected) >= max_chunks:
             break
-        if c[0] not in used and c[4] == 0 and c[5] == 0 and c[6] > 0:
+        if c[0] not in used and c[4] == 0 and c[5] == 0 and c[7] > 0:
             selected.append(c)
             used.add(c[0])
 
-    # Backfill if fewer than max_chunks (prefer spell -> wincon/bldg -> any remaining)
-    for pool in (spell_cands, wb_cands, shuffled):
+    # Backfill if fewer than max_chunks (prefer spell -> wincon/bldg -> ability -> any remaining)
+    for pool in (spell_cands, wb_cands, ab_cands, shuffled):
         for c in pool:
             if len(selected) >= max_chunks:
                 break
@@ -946,7 +979,7 @@ def extract_bc_aux_chunks(
                 used.add(c[0])
 
     chunks: list[dict[str, np.ndarray]] = []
-    for _, ep_idx, t0, t1, _, _, _, is_spell_sl, is_wb_sl, is_sb_sl in selected:
+    for _, ep_idx, t0, t1, _, _, _, _, is_spell_sl, is_wb_sl, is_sb_sl, is_ab_sl in selected:
         ep = raw_episodes[ep_idx]
         cur_len = t1 - t0
         chunk: dict[str, np.ndarray] = {}
@@ -970,12 +1003,15 @@ def extract_bc_aux_chunks(
         wb_arr[:cur_len] = is_wb_sl
         sb_arr = np.zeros(sl, dtype=bool)
         sb_arr[:cur_len] = is_sb_sl
+        ab_arr = np.zeros(sl, dtype=bool)
+        ab_arr[:cur_len] = is_ab_sl
         chunk["actions"] = acts_arr
         chunk["dones"] = dones_arr
         chunk["valid"] = valid_arr
         chunk["is_spell_play"] = spell_arr
         chunk["is_wincon_bldg_play"] = wb_arr
         chunk["is_sb_play"] = sb_arr
+        chunk["is_ability_play"] = ab_arr
         chunks.append(chunk)
     return chunks
 
@@ -1016,6 +1052,7 @@ def collect_targeted_d1_aux_chunks(
     horizon_ticks: int = 25,
     spell_quota_frac: float = 0.65,
     wincon_bldg_quota_frac: float = 0.35,
+    ability_quota_frac: float = 0.0,
 ) -> list[dict[str, np.ndarray]]:
     """Collect targeted `SearchTeacher(d=0/1)` replay chunks vs spell/building-heavy meta decks."""
     if int(num_episodes) <= 0 or int(max_chunks) <= 0:
@@ -1066,6 +1103,7 @@ def collect_targeted_d1_aux_chunks(
         seed=int(seed),
         spell_quota_frac=float(spell_quota_frac),
         wincon_bldg_quota_frac=float(wincon_bldg_quota_frac),
+        ability_quota_frac=float(ability_quota_frac),
         burn_in=int(burn_in),
     )
 
@@ -1098,9 +1136,11 @@ def collect_spell_micro_drill_aux_chunks(
     i_bldg = STAT_NAMES.index("is_building")
     i_spell = STAT_NAMES.index("is_spell")
     i_wincon = STAT_NAMES.index("targets_buildings_only")
+    i_ability = STAT_NAMES.index("has_ability")
     is_bldg_lut = np.asarray(encoder.card_stats_matrix[:, i_bldg], dtype=np.float32) > 0.5
     is_spell_lut = np.asarray(encoder.card_stats_matrix[:, i_spell], dtype=np.float32) > 0.5
     is_wincon_lut = np.asarray(encoder.card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
+    is_ability_lut = np.asarray(encoder.card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
 
     chunks: list[dict[str, np.ndarray]] = []
@@ -1143,7 +1183,18 @@ def collect_spell_micro_drill_aux_chunks(
                     vb.masks[0:1, 0],
                 )
                 if not chunk:
-                    for k in _ACTOR_OBS_KEYS:
+                    drill_keys = list(_ACTOR_OBS_KEYS)
+                    if enc_step.tower_archetype_ids is not None:
+                        drill_keys.extend(
+                            [
+                                "tower_archetype_ids",
+                                "tower_spec_stats",
+                                "tower_princess_dyn",
+                                "tower_king_dyn",
+                                "tower_spatial",
+                            ]
+                        )
+                    for k in drill_keys:
                         src0 = getattr(enc_step, k)[0]
                         dt = _COMPACT_DTYPES.get(k, src0.dtype)
                         arr = np.zeros((sl, *src0.shape), dtype=dt)
@@ -1152,7 +1203,20 @@ def collect_spell_micro_drill_aux_chunks(
                         chunk[k] = arr
                     hand_ids_arr = chunk["hand_ids"]
 
-                for k in _ACTOR_OBS_KEYS:
+                for k in (
+                    list(_ACTOR_OBS_KEYS)
+                    + (
+                        [
+                            "tower_archetype_ids",
+                            "tower_spec_stats",
+                            "tower_princess_dyn",
+                            "tower_king_dyn",
+                            "tower_spatial",
+                        ]
+                        if enc_step.tower_archetype_ids is not None
+                        else []
+                    )
+                ):
                     src = getattr(enc_step, k)[0]
                     dt = _COMPACT_DTYPES.get(k, src.dtype)
                     chunk[k][t] = np.asarray(src, dtype=dt)
@@ -1191,12 +1255,14 @@ def collect_spell_micro_drill_aux_chunks(
             is_spell_play = np.zeros(sl, dtype=bool)
             is_bldg_play = np.zeros(sl, dtype=bool)
             is_wincon_play = np.zeros(sl, dtype=bool)
+            is_ability_play = np.zeros(sl, dtype=bool)
             play_idx = np.flatnonzero(is_play_sl)
             slots = np.clip((acts_arr[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
             cids = np.clip(hand_ids_arr[play_idx, slots], 0, n_vocab - 1)
             is_spell_play[play_idx] = is_spell_lut[cids]
             is_bldg_play[play_idx] = is_bldg_lut[cids]
             is_wincon_play[play_idx] = is_wincon_lut[cids]
+            is_ability_play[play_idx] = is_ability_lut[cids]
             is_wb_play = is_wincon_play | is_bldg_play
             is_sb_play = is_spell_play | is_wb_play
 
@@ -1206,6 +1272,7 @@ def collect_spell_micro_drill_aux_chunks(
             chunk["is_spell_play"] = is_spell_play
             chunk["is_wincon_bldg_play"] = is_wb_play
             chunk["is_sb_play"] = is_sb_play
+            chunk["is_ability_play"] = is_ability_play
             chunks.append(chunk)
     return chunks
 

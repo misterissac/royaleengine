@@ -145,6 +145,15 @@ def _mirror_priv_scalars(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _mirror_tower_princess_dyn(arr: np.ndarray) -> np.ndarray:
+    out = np.array(arr, copy=True, order="C")
+    return np.ascontiguousarray(out[..., [1, 0, 3, 2], :])
+
+
+def _mirror_tower_spatial(arr: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(arr[..., ::-1])
+
+
 _FIELD_MIRRORS = {
     "grid_base": _mirror_grid_base,
     "grid_friendly_ids": _mirror_id_grid,
@@ -152,6 +161,8 @@ _FIELD_MIRRORS = {
     "global_scalars": _mirror_global_scalars,
     "tile_mask": _mirror_tile_mask,
     "priv_scalars": _mirror_priv_scalars,
+    "tower_princess_dyn": _mirror_tower_princess_dyn,
+    "tower_spatial": _mirror_tower_spatial,
 }
 
 
@@ -204,6 +215,10 @@ def mirror_encoder_batch_np(
         }
         if batch.priv_scalars is not None:
             updates["priv_scalars"] = _mirror_priv_scalars(batch.priv_scalars)
+        if batch.tower_princess_dyn is not None:
+            updates["tower_princess_dyn"] = _mirror_tower_princess_dyn(batch.tower_princess_dyn)
+        if batch.tower_spatial is not None:
+            updates["tower_spatial"] = _mirror_tower_spatial(batch.tower_spatial)
         return replace(batch, **updates)
 
     mask_arr = np.asarray(mask, dtype=bool)
@@ -278,4 +293,10 @@ def mirror_dict_torch(obs_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tens
                 ps[..., a_i] > 0.5, 1.0 - ps[..., x_i], torch.zeros_like(ps[..., x_i])
             )
         out["priv_scalars"] = ps
+    if "tower_princess_dyn" in obs_dict:
+        out["tower_princess_dyn"] = obs_dict["tower_princess_dyn"].index_select(
+            -2, torch.tensor([1, 0, 3, 2], device=obs_dict["tower_princess_dyn"].device)
+        )
+    if "tower_spatial" in obs_dict:
+        out["tower_spatial"] = obs_dict["tower_spatial"].flip(-1)
     return out

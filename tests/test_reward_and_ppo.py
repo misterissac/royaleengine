@@ -1734,7 +1734,7 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v17 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v18 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
@@ -1744,6 +1744,7 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_warmstart.enabled is False
     assert cfg.lr == pytest.approx(1.0e-4)
     assert cfg.lr_end == pytest.approx(5.0e-5)
+    assert cfg.ema_decay == pytest.approx(0.985)
     assert cfg.total_updates == 350
     assert cfg.opponent_curriculum == []
     assert cfg.opponent_mix["everlight"] == pytest.approx(0.35)
@@ -1762,8 +1763,9 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.adv_stage_center is True
     assert cfg.adv_stage_scale_std is True
     assert cfg.adv_stage_min_tier_samples == 16
+    assert cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
     assert cfg.bc_aux_coef == pytest.approx(0.008)
-    assert cfg.bc_aux_coef_end == pytest.approx(0.002)
+    assert cfg.bc_aux_coef_end == pytest.approx(0.004)
     assert cfg.bc_aux_interval == 2
     assert cfg.bc_aux_all_epochs is False
     assert cfg.bc_aux_tile_weight == pytest.approx(0.10)
@@ -1772,26 +1774,30 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_sil_min_adv == pytest.approx(0.0)
     assert cfg.bc_aux_sil_min_slot_prob == pytest.approx(0.15)
     assert cfg.bc_aux_sil_min_tile_prob == pytest.approx(0.03)
-    assert cfg.bc_aux_sil_awr_beta == pytest.approx(1.0)
-    assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(5.0)
+    assert cfg.bc_aux_sil_awr_beta == pytest.approx(0.50)
+    assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.5)
+    assert cfg.bc_aux_sil_awr_unit_mean is True
     assert cfg.bc_aux_chunks_path == ""
     assert cfg.bc_aux_targeted_d0_episodes == 24
     assert cfg.bc_aux_targeted_d0_chunks == 24
     assert cfg.bc_aux_targeted_d1_episodes == 24
-    assert cfg.bc_aux_targeted_d1_chunks == 16
+    assert cfg.bc_aux_targeted_d1_chunks == 24
     assert cfg.bc_aux_targeted_d1_horizon_ticks == 40
     assert cfg.bc_aux_include_spell_micro_drills is True
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v17.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v17"
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v18.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v18"
     assert cfg.reward.beta_hp == pytest.approx(0.25)
     assert cfg.det_eval_seed == 20_000
     assert cfg.det_eval_everlight_episodes == 24
     assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
     assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
+    assert cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert cfg.det_eval_log_raw_everlight is True
+    assert cfg.det_eval_on_wall_stop is True
     assert cfg.det_eval_keep_top_k == 3
     assert cfg.best_det_min_micro_rate == pytest.approx(0.0)
     assert cfg.best_el_min_update == 50
-    assert cfg.max_wall_minutes == pytest.approx(570.0)
+    assert cfg.max_wall_minutes == pytest.approx(300.0)
 
     meta_deck = META_OPPONENT_DECKS[0]
     assert set(meta_deck.cards) != set(HOG_26_EQ.cards)
@@ -2624,7 +2630,7 @@ def test_v17_per_tier_stage_centering_play_weighted_mb_and_spell_aux(tmp_path: P
     slot_mask[4:8, :6] = 1.0  # 24 play frames (>= 16)
     adv[4:8] = rng.normal(loc=0.3, scale=0.25, size=(4, seq_t)).astype(np.float32)
 
-    # Tier 3 (seq 8..11): all losses (0 win frames < 32), neg adv (-0.9) -> global fallback
+    # Tier 3 (seq 8..11): 0 win frames < 32, neg adv (-0.9) -> zero-centered & 0.35x scaled
     opp_tier[8:] = 3
     out_target[8:] = 0.0
     slot_mask[8:, :6] = 1.0  # 24 play frames
@@ -2641,6 +2647,7 @@ def test_v17_per_tier_stage_centering_play_weighted_mb_and_spell_aux(tmp_path: P
         scale_std=True,
         min_tier_samples=16,
         min_tier_win_frames=32,
+        loss_only_pg_scale=0.35,
     )
     sm_b = torch.from_numpy(slot_mask > 0.5)
     t_b = torch.from_numpy(opp_tier)
@@ -2648,7 +2655,11 @@ def test_v17_per_tier_stage_centering_play_weighted_mb_and_spell_aux(tmp_path: P
         m_t = sm_b & (t_b == tid)
         assert float(centered[m_t].mean().item()) == pytest.approx(0.0, abs=1e-5)
         assert float(centered[m_t].std(unbiased=False).item()) == pytest.approx(1.0, abs=1e-4)
-    assert float(centered[sm_b & (t_b == 3)].mean().item()) < -0.5
+    assert float(centered[sm_b & (t_b == 3)].mean().item()) == pytest.approx(0.0, abs=1e-5)
+    assert float(centered[sm_b & (t_b == 3)].std(unbiased=False).item()) == pytest.approx(
+        0.35, abs=1e-4
+    )
+    assert float(centered[sm_b].mean().item()) == pytest.approx(0.0, abs=1e-5)
 
     # 2-rank DDP parity for per-tier center_stage_advantages
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -2889,5 +2900,349 @@ def test_v17_per_tier_stage_centering_play_weighted_mb_and_spell_aux(tmp_path: P
     assert float(total_spells) / float(max(1, total_plays)) >= 0.35
     assert len(played_names) >= 2
     _ = vocab
+
+
+def test_v18_win_ok_false_zero_mean_and_lr0_pg_zero(tmp_path: Path) -> None:
+    """Verify win_ok=False Everlight tiers zero-center cleanly and give pg_r1 == 0.0 at lr=0."""
+    from sim.action_space import ACTION_PLAY_CARD
+    from training.ppo_learner import center_stage_advantages
+
+    rng = np.random.default_rng(7)
+    n_seq, seq_t = 12, 16
+    opp_tier = np.zeros((n_seq, seq_t), dtype=np.int64)
+    out_target = np.zeros((n_seq, seq_t), dtype=np.float32)
+    out_mask = np.ones((n_seq, seq_t), dtype=np.float32)
+    valid = np.ones((n_seq, seq_t), dtype=np.float32)
+    adv = np.zeros((n_seq, seq_t), dtype=np.float32)
+
+    opp_tier[:4] = 1
+    out_target[:3] = 1.0
+    adv[:4] = rng.normal(loc=0.7, scale=0.3, size=(4, seq_t)).astype(np.float32)
+
+    opp_tier[4:8] = 4
+    out_target[4:7] = 1.0
+    adv[4:8] = rng.normal(loc=0.7, scale=0.3, size=(4, seq_t)).astype(np.float32)
+
+    # Everlight tier (3): 0 winning frames, 64 losing frames, negative adv
+    opp_tier[8:] = 3
+    out_target[8:] = 0.0
+    adv[8:] = rng.normal(loc=-1.2, scale=0.3, size=(4, seq_t)).astype(np.float32)
+
+    actions = np.zeros((n_seq, seq_t), dtype=np.int64)
+    actions[:, :6] = ACTION_PLAY_CARD + 15
+    policy_mask = np.ones((n_seq, seq_t), dtype=np.float32)
+    slot_mask = (actions >= ACTION_PLAY_CARD).astype(np.float32)
+    tile_mask = (actions >= ACTION_PLAY_CARD).astype(np.float32)
+
+    adv_t = torch.from_numpy(adv)
+    tier_t = torch.from_numpy(opp_tier)
+    ot_t = torch.from_numpy(out_target)
+    om_t = torch.from_numpy(out_mask)
+    val_t = torch.from_numpy(valid)
+
+    c_pol = center_stage_advantages(
+        adv_t,
+        torch.from_numpy(policy_mask),
+        opp_tier=tier_t,
+        outcome_target=ot_t,
+        outcome_mask=om_t,
+        win_ref_mask=val_t,
+        scale_std=False,
+        min_tier_samples=32,
+        min_tier_win_frames=32,
+        loss_only_pg_scale=0.35,
+    )
+    c_slot = center_stage_advantages(
+        adv_t,
+        torch.from_numpy(slot_mask),
+        opp_tier=tier_t,
+        outcome_target=ot_t,
+        outcome_mask=om_t,
+        win_ref_mask=val_t,
+        scale_std=True,
+        min_tier_samples=16,
+        min_tier_win_frames=32,
+        loss_only_pg_scale=0.35,
+    )
+    c_tile = center_stage_advantages(
+        adv_t,
+        torch.from_numpy(tile_mask),
+        opp_tier=tier_t,
+        outcome_target=ot_t,
+        outcome_mask=om_t,
+        win_ref_mask=val_t,
+        scale_std=True,
+        min_tier_samples=16,
+        min_tier_win_frames=32,
+        loss_only_pg_scale=0.35,
+    )
+
+    for c_res, m_np, is_scaled in (
+        (c_pol, policy_mask, False),
+        (c_slot, slot_mask, True),
+        (c_tile, tile_mask, True),
+    ):
+        m_b = torch.from_numpy(m_np > 0.5)
+        assert abs(float(c_res[m_b].mean().item())) < 1e-5
+        for tid in (1, 3, 4):
+            mt = m_b & (tier_t == tid)
+            assert abs(float(c_res[mt].mean().item())) < 1e-5
+        if is_scaled:
+            assert float(c_res[m_b & (tier_t == 3)].std(unbiased=False).item()) == pytest.approx(
+                0.35, abs=1e-4
+            )
+
+    # Exact lr=0.0 / ratio=1.0 backward check with Everlight win_ok=False
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v18_lr0"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=seq_t,
+        total_updates=1,
+        num_minibatches=1,
+        update_epochs=1,
+        lr=0.0,
+        lr_end=0.0,
+        bc_kl_coef_start=0.0,
+        bc_kl_coef_end=0.0,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        gpu_mb: dict[str, torch.Tensor] = {
+            "grid_base": torch.randn((n_seq, seq_t, 24, 32, 18), dtype=torch.float32),
+            "grid_friendly_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "grid_enemy_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "global_scalars": torch.randn((n_seq, seq_t, 110), dtype=torch.float32),
+            "hand_meta": torch.zeros((n_seq, seq_t, 4, 6), dtype=torch.float32),
+            "hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "ability_champ_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "enemy_seen_ids": torch.zeros((n_seq, seq_t, 8), dtype=torch.int64),
+            "enemy_seen_meta": torch.zeros((n_seq, seq_t, 8, 10), dtype=torch.float32),
+            "priv_scalars": torch.zeros((n_seq, seq_t, 81), dtype=torch.float32),
+            "priv_hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "priv_queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_deck_ids": torch.ones((n_seq, seq_t, 8), dtype=torch.int64),
+            "priv_ability_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "type_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "slot_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "tile_mask": torch.ones((n_seq, seq_t, 4, 576), dtype=torch.bool),
+            "actions": torch.from_numpy(actions),
+            "old_values_full": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages": c_pol,
+            "advantages_slot": c_slot,
+            "advantages_tile": c_tile,
+            "returns": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "valid": val_t,
+            "outcome_target": ot_t,
+            "outcome_mask": om_t,
+            "dones_gru": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "hx0": torch.zeros((n_seq, mcfg.gru_dim), dtype=torch.float32),
+        }
+        learner.model.eval()
+        with torch.no_grad():
+            mb_in = {
+                k: gpu_mb[k].transpose(0, 1).contiguous()
+                for k in (
+                    "grid_base",
+                    "grid_friendly_ids",
+                    "grid_enemy_ids",
+                    "global_scalars",
+                    "hand_meta",
+                    "hand_ids",
+                    "next_id",
+                    "queue_ids",
+                    "ability_champ_ids",
+                    "enemy_seen_ids",
+                    "enemy_seen_meta",
+                    "type_mask",
+                    "slot_mask",
+                    "tile_mask",
+                )
+            }
+            dist_cur, _, _, _ = learner.model.forward_sequence(
+                mb_in,
+                gpu_mb["hx0"].unsqueeze(0),
+                gpu_mb["dones_gru"].transpose(0, 1),
+                include_critic_full=False,
+            )
+            _, lpt, lps, lptl, _, _, _ = learner.model.action_head.evaluate_actions_parts(
+                dist_cur, gpu_mb["actions"].transpose(0, 1).reshape(-1)
+            )
+        gpu_mb["old_lp_type"] = lpt.reshape(seq_t, n_seq).transpose(0, 1).contiguous()
+        gpu_mb["old_lp_slot"] = lps.reshape(seq_t, n_seq).transpose(0, 1).contiguous()
+        gpu_mb["old_lp_tile"] = lptl.reshape(seq_t, n_seq).transpose(0, 1).contiguous()
+        learner.optimizer.zero_grad(set_to_none=True)
+        ms = learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.arange(n_seq),
+            loss_weight=1.0,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+        )
+    assert abs(float(ms["pg_type"])) < 1e-5
+    assert abs(float(ms["pg_slot"])) < 1e-5
+    assert abs(float(ms["pg_tile"])) < 1e-5
+    assert abs(float(ms["pg_loss"])) < 1e-5
+
+
+def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None:
+    """Verify unit-mean SIL AWR, MightyMiner micro-drills/ability quota, & wait10 DET_EVAL."""
+    from eval.gauntlet import run_fast_det_eval
+    from features.card_stats import STAT_NAMES
+    from sim.action_space import ACTION_PLAY_CARD, FIRST_ABILITY_ACTION
+    from training.bc_warmstart import collect_spell_micro_drill_aux_chunks, extract_bc_aux_chunks
+
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 0.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v18_aux"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=8,
+        total_updates=1,
+        num_minibatches=1,
+        update_epochs=1,
+        bc_aux_coef=0.008,
+        bc_aux_coef_end=0.004,
+        bc_aux_burn_in=2,
+        bc_aux_batch_chunks=2,
+        bc_aux_sil_enabled=True,
+        bc_aux_sil_sample_frac=0.50,
+        bc_aux_sil_awr_unit_mean=True,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        drill_chunks = collect_spell_micro_drill_aux_chunks(
+            learner.encoder,
+            seq_len=32,
+            burn_in=8,
+            drill_categories=(
+                "A_anti_eq_cannon",
+                "B_barb_barrel",
+                "D_evo_king_discipline",
+                "F_hog_eq_offense",
+                "G_mighty_miner_post2025",
+            ),
+            seed=2025,
+        )
+        assert len(drill_chunks) >= 15
+        ab_idx = STAT_NAMES.index("has_ability")
+        ab_lut = learner.encoder.card_stats_matrix[:, ab_idx] > 0.5
+        vocab = learner.env.vocab_names
+        played_cards: set[str] = set()
+        for ch in drill_chunks:
+            v_p = ch["valid"][8:]
+            a_p = ch["actions"][8:]
+            p_m = v_p & (a_p >= ACTION_PLAY_CARD) & (a_p < FIRST_ABILITY_ACTION)
+            if np.any(p_m):
+                sl_i = np.clip((a_p[p_m] - ACTION_PLAY_CARD) // 576, 0, 3)
+                cids = ch["hand_ids"][8:][p_m, sl_i]
+                for cid in cids:
+                    if 0 < int(cid) <= len(vocab):
+                        played_cards.add(vocab[int(cid) - 1])
+        assert {"Cannon", "Firecracker", "BarbLog", "Earthquake", "MightyMiner"}.issubset(
+            played_cards
+        )
+
+        # Ability quota check in extract_bc_aux_chunks
+        ab_cid = int(np.flatnonzero(ab_lut)[0])
+        ep_troop = dict(drill_chunks[0])
+        ep_troop["actions"] = np.full(8, ACTION_PLAY_CARD, dtype=np.int64)
+        ep_troop["valid"] = np.ones(8, dtype=bool)
+        ep_troop["dones"] = np.array([0, 0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+        ep_troop["hand_ids"] = np.ones((8, 4), dtype=np.int64)
+        for k in list(ep_troop):
+            if k not in ("actions", "valid", "dones", "hand_ids"):
+                ep_troop[k] = ep_troop[k][:8]
+        ep_ab = {k: np.array(v, copy=True) for k, v in ep_troop.items()}
+        ep_ab["hand_ids"] = np.full((8, 4), ab_cid, dtype=np.int64)
+        sel_ab = extract_bc_aux_chunks(
+            [ep_troop, ep_ab],
+            learner.encoder.card_stats_matrix,
+            seq_len=8,
+            max_chunks=2,
+            seed=3,
+            spell_quota_frac=0.0,
+            wincon_bldg_quota_frac=0.0,
+            ability_quota_frac=0.50,
+            burn_in=2,
+        )
+        assert any(bool(ch["is_ability_play"].any()) for ch in sel_ab)
+
+        # Unit-mean AWR check: SIL chunk with awr=2.5 normalizes active SIL weights to mean 1.0
+        static_ch = dict(drill_chunks[0])
+        sil_ch = {k: np.array(v, copy=True) for k, v in drill_chunks[1].items()}
+        sil_ch["awr_weight"] = np.full(32, 2.5, dtype=np.float32)
+        learner._bc_aux_chunks = [static_ch]
+        learner._sil_everlight_chunks.clear()
+        learner._sil_everlight_chunks.append(sil_ch)
+        learner._has_bc_aux = True
+        learner.config.mirror_augment = False
+        loss_unit = learner._compute_bc_aux_loss()
+        assert torch.isfinite(loss_unit) and float(loss_unit.item()) > 0.0
+        # Compare against explicitly pre-normalized awr_weight=1.0: must match exactly!
+        sil_ch_normed = {k: np.array(v, copy=True) for k, v in sil_ch.items()}
+        sil_ch_normed["awr_weight"] = np.ones(32, dtype=np.float32)
+        learner._sil_everlight_chunks.clear()
+        learner._sil_everlight_chunks.append(sil_ch_normed)
+        learner.rng = np.random.default_rng(123)
+        loss_unit_a = learner._compute_bc_aux_loss()
+        learner._sil_everlight_chunks.clear()
+        learner._sil_everlight_chunks.append(sil_ch)
+        learner.rng = np.random.default_rng(123)
+        loss_unit_b = learner._compute_bc_aux_loss()
+        assert float(loss_unit_a.item()) == pytest.approx(float(loss_unit_b.item()), abs=1e-5)
+
+        # wait10 gate check in run_fast_det_eval
+        det_res = run_fast_det_eval(
+            learner.model,
+            learner.encoder,
+            learner.card_stats,
+            learner.device,
+            episodes_per_opponent=2,
+            seed=20_000,
+            threads=1,
+            mirror_average=False,
+            eval_micro_tests=False,
+            wait10_penalty_threshold=0.02,
+            wait10_penalty=0.15,
+        )
+        assert "det_wait10_rate" in det_res
+        assert "det_wr_everlight_raw" in det_res
+        assert 0.0 <= det_res["det_wait10_rate"] <= 1.0
+
+    # Verify v18 YAML config values
+    v18_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
+    assert v18_cfg.ema_decay == pytest.approx(0.985)
+    assert v18_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
+    assert v18_cfg.bc_aux_coef_end == pytest.approx(0.004)
+    assert v18_cfg.bc_aux_sil_awr_beta == pytest.approx(0.50)
+    assert v18_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.5)
+    assert v18_cfg.bc_aux_sil_awr_unit_mean is True
+    assert v18_cfg.bc_aux_max_chunks == 64
+    assert v18_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert v18_cfg.det_eval_log_raw_everlight is True
+    assert v18_cfg.det_eval_on_wall_stop is True
+    assert v18_cfg.max_wall_minutes == pytest.approx(300.0)
+    assert v18_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v18"
+    assert v18_cfg.bc_cache_aux_name == "bc_aux_chunks_v18.pt"
 
 

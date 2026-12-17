@@ -1,4 +1,4 @@
-# Phase 2B Continuation Backbone A (2.51M params, v17) configuration for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.51M params, v18) configuration for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
@@ -46,11 +46,11 @@ anchor_refresh_ema: 0.90
 anchor_refresh_min_wr: 0.60
 anchor_refresh_pin_slot: false
 bc_aux_coef: 0.008
-bc_aux_coef_end: 0.002
+bc_aux_coef_end: 0.004
 bc_aux_anneal_updates: 350
 bc_aux_interval: 2
 bc_aux_all_epochs: false
-bc_aux_max_chunks: 48
+bc_aux_max_chunks: 64
 bc_aux_batch_chunks: 8
 bc_aux_sb_weight: 1.75
 bc_aux_sb_cap: 0.65
@@ -65,9 +65,21 @@ bc_aux_chunks_path: ""
 bc_aux_targeted_d0_episodes: 24
 bc_aux_targeted_d0_chunks: 24
 bc_aux_targeted_d1_episodes: 24
-bc_aux_targeted_d1_chunks: 16
+bc_aux_targeted_d1_chunks: 24
 bc_aux_targeted_d1_horizon_ticks: 40
 bc_aux_include_spell_micro_drills: true
+bc_aux_micro_drill_categories:
+  - "A_anti_eq_cannon"
+  - "B_barb_barrel"
+  - "D_evo_king_discipline"
+  - "F_hog_eq_offense"
+  - "G_mighty_miner_post2025"
+bc_aux_d0_spell_quota: 0.55
+bc_aux_d0_wb_quota: 0.25
+bc_aux_d0_ability_quota: 0.20
+bc_aux_d1_spell_quota: 0.50
+bc_aux_d1_wb_quota: 0.25
+bc_aux_d1_ability_quota: 0.25
 bc_aux_sil_enabled: true
 bc_aux_sil_sample_frac: 0.35
 bc_aux_sil_everlight_max_chunks: 80
@@ -78,8 +90,9 @@ bc_aux_sil_max_add_mirror: 4
 bc_aux_sil_min_adv: 0.0
 bc_aux_sil_min_slot_prob: 0.15
 bc_aux_sil_min_tile_prob: 0.03
-bc_aux_sil_awr_beta: 1.0
-bc_aux_sil_awr_max_weight: 5.0
+bc_aux_sil_awr_beta: 0.50
+bc_aux_sil_awr_max_weight: 2.5
+bc_aux_sil_awr_unit_mean: true
 mask_critic_opp_tier: false
 
 env:
@@ -158,7 +171,7 @@ ppo:
   lr: 1.0e-4
   lr_end: 5.0e-5
   lr_schedule: "cosine"
-  ema_decay: 0.990
+  ema_decay: 0.985
   tile_prior_lr_scale: 0.50
   clip_coef: 0.2
   value_clip_coef: 0.0
@@ -178,6 +191,7 @@ ppo:
   adv_stage_center: true
   adv_stage_scale_std: true
   adv_stage_min_tier_samples: 16
+  adv_stage_loss_only_scale: 0.35
   pg_type_weight: 1.0
   pg_slot_weight: 1.0
   pg_tile_weight: 0.60
@@ -196,7 +210,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v17"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v18"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -210,11 +224,15 @@ checkpoint_sync:
   det_eval_micro_tests: true
   det_eval_micro_penalty_threshold: 0.75
   det_eval_micro_penalty: 0.10
+  det_eval_wait10_penalty_threshold: 0.02
+  det_eval_wait10_penalty: 0.15
+  det_eval_log_raw_everlight: true
+  det_eval_on_wall_stop: true
   det_eval_keep_top_k: 3
   best_det_min_update: 50
   best_det_min_micro_rate: 0.0
   best_el_min_update: 50
-  max_wall_minutes: 570.0
+  max_wall_minutes: 300.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v17.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v18.pt"
   milestone_updates: [100, 200, 300, 350]

@@ -24,11 +24,13 @@ from sim.delay_wrapper import EXTRA_PENDING_DIM
 from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker
 
 from .card_stats import CardStatsTable, hero_or_evo_base_name
+from .tower_troop import TowerResourceTracker, TowerTroopRegistry
 
 if TYPE_CHECKING:
     from crforge_env.schema import Schema
 
 ENCODER_VERSION = "v3.0"
+ENCODER_VERSION_V31 = "v3.1"
 GRID_BASE_CHANNELS = 24
 HAND_META_DIM = 6
 CORE_GLOBAL_CTX_DIM = 19
@@ -118,6 +120,13 @@ class EncoderBatch:
     priv_deck_ids: np.ndarray | None = None  # (B, 8) int64
     priv_ability_ids: np.ndarray | None = None  # (B, 2) int64
 
+    # Simulator-agnostic v3.1 Tower-Troop inputs (None when enable_tower_troop_obs=False)
+    tower_archetype_ids: np.ndarray | None = None  # (B, 2) int64
+    tower_spec_stats: np.ndarray | None = None  # (B, 2, 11) float32
+    tower_princess_dyn: np.ndarray | None = None  # (B, 4, 12) float32
+    tower_king_dyn: np.ndarray | None = None  # (B, 2, 9) float32
+    tower_spatial: np.ndarray | None = None  # (B, 4, 32, 18) float32
+
     def to_torch(self, device) -> dict[str, object]:
         """Convert arrays into PyTorch tensors on `device`."""
         import torch
@@ -145,6 +154,12 @@ class EncoderBatch:
             out["priv_queue_ids"] = torch.from_numpy(self.priv_queue_ids).to(device)
             out["priv_deck_ids"] = torch.from_numpy(self.priv_deck_ids).to(device)
             out["priv_ability_ids"] = torch.from_numpy(self.priv_ability_ids).to(device)
+        if self.tower_archetype_ids is not None:
+            out["tower_archetype_ids"] = torch.from_numpy(self.tower_archetype_ids).to(device)
+            out["tower_spec_stats"] = torch.from_numpy(self.tower_spec_stats).to(device)
+            out["tower_princess_dyn"] = torch.from_numpy(self.tower_princess_dyn).to(device)
+            out["tower_king_dyn"] = torch.from_numpy(self.tower_king_dyn).to(device)
+            out["tower_spatial"] = torch.from_numpy(self.tower_spatial).to(device)
         return out
 
 
@@ -156,11 +171,31 @@ class ObsEncoder:
         schema: Schema,
         vocab_names: Sequence[str],
         card_stats: CardStatsTable,
+        *,
+        enable_tower_troop_obs: bool = False,
+        exact_gauge_dropout_p: float = 0.0,
+        gauge_mask_dropout_p: float = 0.0,
+        seed: int = 42,
     ) -> None:
         self.schema = schema
         self.vocab_names = tuple(vocab_names)
         self.vocab_size = len(self.vocab_names)
         self.card_stats = card_stats
+        self.enable_tower_troop_obs = bool(enable_tower_troop_obs)
+        self.encoder_version = (
+            ENCODER_VERSION_V31 if self.enable_tower_troop_obs else ENCODER_VERSION
+        )
+        self.exact_gauge_dropout_p = float(exact_gauge_dropout_p)
+        self.gauge_mask_dropout_p = float(gauge_mask_dropout_p)
+        self._tower_rng = np.random.default_rng(int(seed))
+        self.tower_registry = (
+            TowerTroopRegistry(card_stats.tables_dir) if self.enable_tower_troop_obs else None
+        )
+        self.tower_tracker = (
+            TowerResourceTracker(schema, self.vocab_names, self.tower_registry)
+            if self.enable_tower_troop_obs and self.tower_registry is not None
+            else None
+        )
         self.card_stats_matrix = card_stats.build_vocab_matrix(self.vocab_names)
         self.evo_need_by_id = card_stats.evo_cycle_need_for_vocab(self.vocab_names)
         self.action_space = FactorizedActionSpace.from_schema(schema)
@@ -713,6 +748,16 @@ class ObsEncoder:
         if opp_obs is not None:
             priv_tuple = self._encode_privileged(opp_obs, opp_tier=opp_tier)
 
+        tower_tuple: tuple[np.ndarray | None, ...] = (None,) * 5
+        if self.enable_tower_troop_obs and self.tower_tracker is not None:
+            tower_tuple = self.tower_tracker.extract_and_step(
+                obs,
+                self._tower_tiles,
+                exact_gauge_dropout_p=self.exact_gauge_dropout_p,
+                gauge_mask_dropout_p=self.gauge_mask_dropout_p,
+                rng=self._tower_rng,
+            )
+
         return EncoderBatch(
             grid_base=grid_base,
             grid_friendly_ids=grid_friendly_ids,
@@ -734,4 +779,9 @@ class ObsEncoder:
             priv_queue_ids=priv_tuple[3],
             priv_deck_ids=priv_tuple[4],
             priv_ability_ids=priv_tuple[5],
+            tower_archetype_ids=tower_tuple[0],
+            tower_spec_stats=tower_tuple[1],
+            tower_princess_dyn=tower_tuple[2],
+            tower_king_dyn=tower_tuple[3],
+            tower_spatial=tower_tuple[4],
         )

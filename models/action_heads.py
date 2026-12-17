@@ -86,6 +86,7 @@ class FactorizedActionHead(nn.Module):
         tile_prior_rank: int = 4,
         spatial_grad_scale: float = 0.40,
         wait_bias: float = 1.0,
+        z2_equivariant: bool = False,
     ) -> None:
         super().__init__()
         self.gru_dim = gru_dim
@@ -94,6 +95,7 @@ class FactorizedActionHead(nn.Module):
         self.hand_meta_dim = hand_meta_dim
         self.tile_hidden = tile_hidden
         self.spatial_grad_scale = float(spatial_grad_scale)
+        self.z2_equivariant = bool(z2_equivariant)
 
         cond_dim = gru_dim + card_feat_dim + hand_meta_dim
         hand_summary_dim = 2 * hand_meta_dim + 2
@@ -249,7 +251,27 @@ class FactorizedActionHead(nn.Module):
             dtype=modulated.dtype
         )
         tile_in = torch.cat([self.tile_pre(modulated), slot_tmask], dim=1)
-        conv_logits = self.tile_conv(tile_in).reshape(bsz, HAND_SLOTS, NUM_TILES)
+        if self.z2_equivariant:
+            h_t = tile_in
+            for layer in self.tile_conv:
+                if isinstance(layer, nn.Conv2d):
+                    w = layer.weight
+                    if w.shape[-1] > 1:
+                        w = 0.5 * (w + w.flip(-1))
+                    h_t = nn_f.conv2d(
+                        h_t,
+                        w,
+                        bias=layer.bias,
+                        stride=layer.stride,
+                        padding=layer.padding,
+                        dilation=layer.dilation,
+                        groups=layer.groups,
+                    )
+                else:
+                    h_t = layer(h_t)
+            conv_logits = h_t.reshape(bsz, HAND_SLOTS, NUM_TILES)
+        else:
+            conv_logits = self.tile_conv(tile_in).reshape(bsz, HAND_SLOTS, NUM_TILES)
         if self.tile_prior_proj is not None and self.tile_prior_basis is not None:
             full_basis = torch.cat(
                 [self.tile_prior_basis, self.tile_prior_basis[:, :, self._prior_mirror_cols]],

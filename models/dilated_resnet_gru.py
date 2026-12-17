@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, fields
 
 import numpy as np
@@ -18,6 +19,14 @@ from features.encoder import (
     GRID_BASE_CHANNELS,
     HAND_META_DIM,
     PRIV_SCALAR_DIM,
+)
+from features.mirror import mirror_dict_torch
+from features.tower_troop import (
+    NUM_TOWER_ARCHETYPES,
+    TOWER_KING_DYN_DIM,
+    TOWER_PRINCESS_DYN_DIM,
+    TOWER_SPATIAL_CHANNELS,
+    TOWER_SPEC_STAT_DIM,
 )
 
 from .action_heads import ActionDist, FactorizedActionHead
@@ -108,6 +117,8 @@ class DilatedResNetGRUConfig:
     pool_channels: int = 32
     hand_embed_dim: int = 64
     detach_v_obs: bool = True
+    use_tower_troop_obs: bool = False
+    z2_equivariant: bool = False
 
     @classmethod
     def smoke(cls) -> DilatedResNetGRUConfig:
@@ -128,6 +139,29 @@ class DilatedResNetGRUConfig:
             pool_channels=24,
             hand_embed_dim=48,
             detach_v_obs=True,
+        )
+
+    @classmethod
+    def scaled_tpu_v31(cls) -> DilatedResNetGRUConfig:
+        """Scaled ~6.3M Z2-equivariant v3.1 preset for TPU v5e-8 ExIt training."""
+        return cls(
+            channels=144,
+            num_blocks=8,
+            dilations=(1, 2, 4, 1, 2, 4, 1, 2),
+            global_dim=256,
+            gru_dim=384,
+            id_emb_dim=16,
+            id_dropout_p=0.0,
+            tile_hidden=48,
+            tile_prior_rank=8,
+            spatial_grad_scale=0.40,
+            critic_hidden=192,
+            wait_bias=0.0,
+            pool_channels=48,
+            hand_embed_dim=96,
+            detach_v_obs=True,
+            use_tower_troop_obs=True,
+            z2_equivariant=True,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -218,6 +252,32 @@ class DilatedResNetGRU(nn.Module):
             nn.SiLU(),
         )
 
+        # Optional v3.1 zero-init Tower-Troop Context + Spatial Gauge Overlay
+        if c.use_tower_troop_obs:
+            t_emb_dim = 16
+            self.tower_arch_emb = nn.Embedding(NUM_TOWER_ARCHETYPES, t_emb_dim)
+            nn.init.normal_(self.tower_arch_emb.weight, mean=0.0, std=0.05)
+            tower_in_dim = (
+                2 * (t_emb_dim + TOWER_SPEC_STAT_DIM)
+                + 2 * (3 * TOWER_PRINCESS_DYN_DIM)
+                + 2 * TOWER_KING_DYN_DIM
+            )
+            self.tower_ctx_enc = nn.Sequential(
+                nn.LayerNorm(tower_in_dim),
+                nn.Linear(tower_in_dim, 64),
+                nn.SiLU(),
+                nn.Linear(64, c.global_dim),
+            )
+            nn.init.zeros_(self.tower_ctx_enc[-1].weight)
+            nn.init.zeros_(self.tower_ctx_enc[-1].bias)
+            self.spatial_tower_proj = nn.Conv2d(TOWER_SPATIAL_CHANNELS, c.channels, kernel_size=1)
+            nn.init.zeros_(self.spatial_tower_proj.weight)
+            nn.init.zeros_(self.spatial_tower_proj.bias)
+        else:
+            self.tower_arch_emb = None
+            self.tower_ctx_enc = None
+            self.spatial_tower_proj = None
+
         # Permutation-invariant DeepSets hand encoder (mean + max pool over 4 hand slots)
         self.hand_slot_enc = nn.Sequential(
             nn.Linear(d_card + HAND_META_DIM, c.hand_embed_dim),
@@ -269,6 +329,7 @@ class DilatedResNetGRU(nn.Module):
             tile_prior_rank=c.tile_prior_rank,
             spatial_grad_scale=c.spatial_grad_scale,
             wait_bias=c.wait_bias,
+            z2_equivariant=c.z2_equivariant,
         )
         self.critic_head = DualCriticHead(
             c.gru_dim,
@@ -303,14 +364,18 @@ class DilatedResNetGRU(nn.Module):
         feats = self.card_encoder(ids)
         return (feats * present).sum(dim=-2) / present.sum(dim=-2).clamp(min=1.0)
 
-    def _encode_trunk(
+    def _encode_trunk_raw(
         self, batch: dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode Actor observations `(N, ...)` into `(gru_in, spatial_map, hand_card_feats)`."""
+        """Run spatial stem, global/tower encoders, and FiLM ResNet blocks on `batch`."""
         friendly_grid = self.card_encoder(batch["grid_friendly_ids"]).permute(0, 3, 1, 2)
         enemy_grid = self.card_encoder(batch["grid_enemy_ids"]).permute(0, 3, 1, 2)
         spatial_in = torch.cat([batch["grid_base"], friendly_grid, enemy_grid], dim=1)
         spatial = self.spatial_stem(spatial_in)
+        if self.spatial_tower_proj is not None and "tower_spatial" in batch:
+            spatial = spatial + self.spatial_tower_proj(
+                batch["tower_spatial"].to(dtype=spatial.dtype)
+            )
 
         hand_feats = self.card_encoder(batch["hand_ids"])  # (N, 4, 40)
         hand_enc = self.hand_slot_enc(
@@ -346,10 +411,80 @@ class DilatedResNetGRU(nn.Module):
             dim=-1,
         )
         g = self.global_encoder(global_in)
+        if (
+            self.tower_arch_emb is not None
+            and self.tower_ctx_enc is not None
+            and "tower_archetype_ids" in batch
+        ):
+            t_arch = self.tower_arch_emb(
+                batch["tower_archetype_ids"].long().clamp(0, NUM_TOWER_ARCHETYPES - 1)
+            )
+            t_spec = batch["tower_spec_stats"].to(dtype=t_arch.dtype)
+            t_side = torch.cat([t_arch, t_spec], dim=-1).flatten(1)
+            pdyn = batch["tower_princess_dyn"].to(dtype=t_arch.dtype)
+            own_l, own_r, en_l, en_r = pdyn[:, 0], pdyn[:, 1], pdyn[:, 2], pdyn[:, 3]
+            own_pool = torch.cat(
+                [0.5 * (own_l + own_r), torch.maximum(own_l, own_r), (own_l - own_r).abs()],
+                dim=-1,
+            )
+            en_pool = torch.cat(
+                [0.5 * (en_l + en_r), torch.maximum(en_l, en_r), (en_l - en_r).abs()],
+                dim=-1,
+            )
+            kdyn = batch["tower_king_dyn"].to(dtype=t_arch.dtype).flatten(1)
+            tower_in = torch.cat([t_side, own_pool, en_pool, kdyn], dim=-1)
+            g = g + self.tower_ctx_enc(tower_in).to(dtype=g.dtype)
 
         for block in self.blocks:
             spatial = block(spatial, g)
+        return spatial, g, hand_feats
 
+    def _encode_trunk(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode Actor observations `(N, ...)` into `(gru_in, spatial_map, hand_card_feats)`."""
+        if self.config.z2_equivariant:
+            bsz = int(batch["global_scalars"].shape[0])
+            mir = mirror_dict_torch(batch)
+            actor_keys = (
+                "grid_base",
+                "grid_friendly_ids",
+                "grid_enemy_ids",
+                "global_scalars",
+                "hand_meta",
+                "hand_ids",
+                "next_id",
+                "queue_ids",
+                "ability_champ_ids",
+                "enemy_seen_ids",
+                "enemy_seen_meta",
+                "tower_archetype_ids",
+                "tower_spec_stats",
+                "tower_princess_dyn",
+                "tower_king_dyn",
+                "tower_spatial",
+            )
+            cat_batch = {
+                k: torch.cat([batch[k], mir[k]], dim=0) for k in actor_keys if k in batch
+            }
+            sp_cat, g_cat, hf_cat = self._encode_trunk_raw(cat_batch)
+            spatial = 0.5 * (sp_cat[:bsz] + sp_cat[bsz:].flip(-1))
+            g = 0.5 * (g_cat[:bsz] + g_cat[bsz:])
+            hand_feats = hf_cat[:bsz]
+            sp_mean = spatial.mean(dim=(2, 3))
+            sp_max = spatial.amax(dim=(2, 3))
+            raw_macro = self.macro_pool(self.pool_proj(spatial))  # (N, pool_c, 4, 2)
+            sym_macro = torch.stack(
+                [
+                    0.5 * (raw_macro[..., 0] + raw_macro[..., 1]),
+                    (raw_macro[..., 0] - raw_macro[..., 1]).abs(),
+                ],
+                dim=-1,
+            ).flatten(1)
+            gru_in = torch.cat([sp_mean, sp_max, sym_macro, g], dim=-1)
+            return gru_in, spatial, hand_feats
+
+        spatial, g, hand_feats = self._encode_trunk_raw(batch)
         sp_mean = spatial.mean(dim=(2, 3))
         sp_max = spatial.amax(dim=(2, 3))
         sp_macro = self.macro_pool(self.pool_proj(spatial)).flatten(1)
@@ -381,6 +516,13 @@ class DilatedResNetGRU(nn.Module):
             dim=-1,
         )
 
+    def _type_global_ctx_sym(self, global_scalars: torch.Tensor) -> torch.Tensor:
+        ctx = self._type_global_ctx(global_scalars)
+        if not self.config.z2_equivariant:
+            return ctx
+        mir_gs = mirror_dict_torch({"global_scalars": global_scalars})["global_scalars"]
+        return 0.5 * (ctx + self._type_global_ctx(mir_gs))
+
     def forward_step(
         self,
         batch: dict[str, torch.Tensor],
@@ -401,7 +543,7 @@ class DilatedResNetGRU(nn.Module):
             batch["type_mask"],
             batch["slot_mask"],
             batch["tile_mask"],
-            global_ctx=self._type_global_ctx(batch["global_scalars"]),
+            global_ctx=self._type_global_ctx_sym(batch["global_scalars"]),
         )
         obs_in = gru_out.detach() if self.config.detach_v_obs else gru_out
         self._last_p_win_logit = self.critic_head.forward_p_win_logit(obs_in)
@@ -439,12 +581,12 @@ class DilatedResNetGRU(nn.Module):
         gru_in_flat, spatial_flat, hand_feats_flat = self._encode_trunk(flat_batch)
         gru_in_seq = gru_in_flat.reshape(t_len, bsz, -1)
 
-        # Fused cuDNN GRU fast-path for clean sequences; step-wise reset only on done chunks
-        has_done = dones_seq.bool().any(dim=0)  # (B,)
-        if not bool(has_done.any()):
-            gru_out_seq, hx = self.gru(gru_in_seq, hx0.to(gru_in_seq.dtype))
-            gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
-        elif bool(has_done.all()):
+        # Static unroll on XLA (avoids dynamic torch.nonzero shapes); fast-path on CUDA/CPU
+        force_static = (
+            gru_in_seq.device.type == "xla"
+            or os.environ.get("ROYALE_STATIC_GRU_UNROLL", "0") == "1"
+        )
+        if force_static:
             hx = hx0.to(gru_in_seq.dtype)
             gru_outs = []
             done_f = dones_seq.to(gru_in_seq.dtype)
@@ -453,37 +595,53 @@ class DilatedResNetGRU(nn.Module):
                 gru_outs.append(out_t.squeeze(0))
                 reset_mask = (1.0 - done_f[t]).view(1, bsz, 1)
                 hx = (hx * reset_mask).to(gru_in_seq.dtype)
-            gru_out_flat = torch.cat(gru_outs, dim=0)  # (T*B, gru_dim)
+            gru_out_flat = torch.cat(gru_outs, dim=0)
         else:
-            clean_idx = torch.nonzero(~has_done, as_tuple=False).squeeze(-1)
-            dirty_idx = torch.nonzero(has_done, as_tuple=False).squeeze(-1)
-            out_clean, hx_clean = self.gru(
-                gru_in_seq[:, clean_idx], hx0[:, clean_idx].to(gru_in_seq.dtype)
-            )
-            gru_out_seq = torch.empty(
-                (t_len, bsz, self.config.gru_dim),
-                dtype=out_clean.dtype,
-                device=out_clean.device,
-            )
-            hx = torch.empty(
-                (1, bsz, self.config.gru_dim),
-                dtype=hx_clean.dtype,
-                device=hx_clean.device,
-            )
-            gru_out_seq[:, clean_idx] = out_clean
-            hx[:, clean_idx] = hx_clean
+            # Fused cuDNN GRU fast-path for clean sequences; step-wise reset only on done chunks
+            has_done = dones_seq.bool().any(dim=0)  # (B,)
+            if not bool(has_done.any()):
+                gru_out_seq, hx = self.gru(gru_in_seq, hx0.to(gru_in_seq.dtype))
+                gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
+            elif bool(has_done.all()):
+                hx = hx0.to(gru_in_seq.dtype)
+                gru_outs = []
+                done_f = dones_seq.to(gru_in_seq.dtype)
+                for t in range(t_len):
+                    out_t, hx = self.gru(gru_in_seq[t : t + 1], hx)
+                    gru_outs.append(out_t.squeeze(0))
+                    reset_mask = (1.0 - done_f[t]).view(1, bsz, 1)
+                    hx = (hx * reset_mask).to(gru_in_seq.dtype)
+                gru_out_flat = torch.cat(gru_outs, dim=0)  # (T*B, gru_dim)
+            else:
+                clean_idx = torch.nonzero(~has_done, as_tuple=False).squeeze(-1)
+                dirty_idx = torch.nonzero(has_done, as_tuple=False).squeeze(-1)
+                out_clean, hx_clean = self.gru(
+                    gru_in_seq[:, clean_idx], hx0[:, clean_idx].to(gru_in_seq.dtype)
+                )
+                gru_out_seq = torch.empty(
+                    (t_len, bsz, self.config.gru_dim),
+                    dtype=out_clean.dtype,
+                    device=out_clean.device,
+                )
+                hx = torch.empty(
+                    (1, bsz, self.config.gru_dim),
+                    dtype=hx_clean.dtype,
+                    device=hx_clean.device,
+                )
+                gru_out_seq[:, clean_idx] = out_clean
+                hx[:, clean_idx] = hx_clean
 
-            hx_d = hx0[:, dirty_idx].to(out_clean.dtype)
-            g_d = gru_in_seq[:, dirty_idx]
-            done_d = dones_seq[:, dirty_idx].to(out_clean.dtype)
-            n_dirty = int(dirty_idx.numel())
-            for t in range(t_len):
-                out_t, hx_d = self.gru(g_d[t : t + 1], hx_d)
-                gru_out_seq[t, dirty_idx] = out_t.squeeze(0).to(gru_out_seq.dtype)
-                reset_mask = (1.0 - done_d[t]).view(1, n_dirty, 1)
-                hx_d = (hx_d * reset_mask).to(hx.dtype)
-            hx[:, dirty_idx] = hx_d.to(hx.dtype)
-            gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
+                hx_d = hx0[:, dirty_idx].to(out_clean.dtype)
+                g_d = gru_in_seq[:, dirty_idx]
+                done_d = dones_seq[:, dirty_idx].to(out_clean.dtype)
+                n_dirty = int(dirty_idx.numel())
+                for t in range(t_len):
+                    out_t, hx_d = self.gru(g_d[t : t + 1], hx_d)
+                    gru_out_seq[t, dirty_idx] = out_t.squeeze(0).to(gru_out_seq.dtype)
+                    reset_mask = (1.0 - done_d[t]).view(1, n_dirty, 1)
+                    hx_d = (hx_d * reset_mask).to(hx.dtype)
+                hx[:, dirty_idx] = hx_d.to(hx.dtype)
+                gru_out_flat = gru_out_seq.reshape(t_len * bsz, -1)
         dist = self.action_head(
             gru_out_flat,
             spatial_flat,
@@ -492,7 +650,7 @@ class DilatedResNetGRU(nn.Module):
             flat_batch["type_mask"],
             flat_batch["slot_mask"],
             flat_batch["tile_mask"],
-            global_ctx=self._type_global_ctx(flat_batch["global_scalars"]),
+            global_ctx=self._type_global_ctx_sym(flat_batch["global_scalars"]),
         )
         obs_in_flat = gru_out_flat.detach() if self.config.detach_v_obs else gru_out_flat
         self._last_p_win_logit = self.critic_head.forward_p_win_logit(obs_in_flat)

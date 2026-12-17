@@ -218,18 +218,34 @@ class PolicyWrapper:
 
         _, tbl = resolve_crforge_paths(tables=self.tables_dir)
         stats = CardStatsTable(tbl)
-        self._encoder = ObsEncoder(vb.schema, vb.vocabulary, stats)
-
+        ckpt: dict[str, Any] | None = None
+        use_tower_obs = False
         if self.backend == "torch":
             if self._model is None:
                 if self._ckpt_path is None:
                     raise ValueError("torch PolicyWrapper requires either `model` or `ckpt_path`")
-                ckpt = torch.load(self._ckpt_path, map_location=self.device)
+                ckpt = torch.load(self._ckpt_path, map_location=self.device, weights_only=False)
+                mcfg = DilatedResNetGRUConfig.from_dict(ckpt["model_config"])
+                use_tower_obs = bool(mcfg.use_tower_troop_obs)
+            else:
+                use_tower_obs = bool(getattr(self._model.config, "use_tower_troop_obs", False))
+        self._encoder = ObsEncoder(
+            vb.schema, vb.vocabulary, stats, enable_tower_troop_obs=use_tower_obs
+        )
+
+        if self.backend == "torch":
+            if self._model is None:
+                assert ckpt is not None
                 mcfg = DilatedResNetGRUConfig.from_dict(ckpt["model_config"])
                 self._model = DilatedResNetGRU(
                     self._encoder.card_stats_matrix, mcfg
                 ).to(self.device)
-                self._model.load_state_dict(ckpt["model_state"])
+                state = (
+                    ckpt["ema_model_state"]
+                    if isinstance(ckpt.get("ema_model_state"), dict)
+                    else ckpt["model_state"]
+                )
+                self._model.load_state_dict(state)
             self._model.eval()
         self.reset_state()
         return self
@@ -707,6 +723,9 @@ def run_fast_det_eval(
     eval_micro_tests: bool = False,
     micro_penalty_threshold: float = 0.75,
     micro_penalty: float = 0.0,
+    wait10_penalty_threshold: float = 0.02,
+    wait10_penalty: float = 0.0,
+    raw_everlight_model: DilatedResNetGRU | None = None,
     install: str | Path | None = None,
     tables: str | Path | None = None,
 ) -> dict[str, float]:
@@ -757,6 +776,9 @@ def run_fast_det_eval(
 
     wr_by_opp: dict[str, float] = {}
     hog_card_counts: dict[str, int] = {c: 0 for c in HOG_26_EQ.cards}
+    wait10_count = 0
+    wait10_total = 0
+    wr_el_raw = 0.0
 
     try:
         with VectorBattle(
@@ -777,20 +799,31 @@ def run_fast_det_eval(
             ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
             ab_slots = min(s.ability_slots, len(ab_cmd_idx))
             hand_card_idx = np.asarray(s.header["hand_card"], dtype=np.int64)
+            elixir_idx = s.header["elixir"][0]
+            elixir_scale = float(s.scales.get("elixir_scale", 10_000))
             vocab = vb.vocabulary
             winner_idx = s.info["winner"]
 
-            for opp_idx, (opp_name, opp_pol, opp_eps) in enumerate(opponents):
-                opp_bind = getattr(opp_pol, "bind", None)
+            def _eval_loop(
+                eval_m: DilatedResNetGRU,
+                opp_idx_v: int,
+                opp_name_v: str,
+                opp_pol_v: Any,
+                opp_eps_v: int,
+                *,
+                mir_avg_v: bool,
+                track_w10: bool,
+                track_c: bool,
+            ) -> float:
+                nonlocal wait10_count, wait10_total
+                opp_bind = getattr(opp_pol_v, "bind", None)
                 if callable(opp_bind):
                     opp_bind(vb)
-                wins = 0
-                is_batched_d1 = opp_name == "search_d1"
-                is_everlight = opp_name == "everlight"
-                track_cards = opp_name in ("scripted", "search_d0")
-
-                for start_ep in range(0, opp_eps, batch_envs):
-                    n_chunk = min(batch_envs, opp_eps - start_ep)
+                wins_v = 0
+                is_d1 = opp_name_v == "search_d1"
+                is_el = opp_name_v == "everlight"
+                for start_ep in range(0, opp_eps_v, batch_envs):
+                    n_chunk = min(batch_envs, opp_eps_v - start_ep)
                     seeds_list: list[int] = []
                     d0_list: list[list[str]] = []
                     d1_list: list[list[str]] = []
@@ -800,7 +833,7 @@ def run_fast_det_eval(
                     st1_list: list[SideSetup] = []
                     cand_seats = np.zeros(batch_envs, dtype=np.int32)
                     opp_rngs = [
-                        np.random.default_rng(seed + opp_idx * 1000 + start_ep + i)
+                        np.random.default_rng(seed + opp_idx_v * 1000 + start_ep + i)
                         for i in range(batch_envs)
                     ]
 
@@ -809,7 +842,7 @@ def run_fast_det_eval(
                         c_seat = ep % 2
                         cand_seats[i] = c_seat
                         opp_deck = META_OPPONENT_DECKS[ep % len(META_OPPONENT_DECKS)]
-                        seeds_list.append(seed + opp_idx * 1000 + ep)
+                        seeds_list.append(seed + opp_idx_v * 1000 + ep)
                         if c_seat == 0:
                             d0_list.append(list(HOG_26_EQ.cards))
                             sl0_list.append(list(HOG_26_EQ.slots))
@@ -834,8 +867,8 @@ def run_fast_det_eval(
                         setup0=st0_list,
                         setup1=st1_list,
                     )
-                    hx = model.init_hidden(batch_envs, device)
-                    hx_mir = model.init_hidden(batch_envs, device) if mirror_average else None
+                    hx = eval_m.init_hidden(batch_envs, device)
+                    hx_mir = eval_m.init_hidden(batch_envs, device) if mir_avg_v else None
                     done_ep = np.zeros(batch_envs, dtype=bool)
                     done_ep[n_chunk:] = True
                     tick_in_window = 0
@@ -843,7 +876,7 @@ def run_fast_det_eval(
                     cand_last_nw = np.zeros(batch_envs, dtype=bool)
 
                     fl_adapters: dict[int, Any] = {}
-                    if is_everlight:
+                    if is_el:
                         from teachers.fl_royale_adapter import CrforgeToFirstLightAdapter
 
                         assert fl_catalog is not None
@@ -866,10 +899,10 @@ def run_fast_det_eval(
                                     st1_list[i].towers if o_seat == 0 else st0_list[i].towers
                                 ),
                                 episode_id=f"det_eval_{seed}_{start_ep + i}",
-                                seed=int(seed + opp_idx * 1000 + start_ep + i),
+                                seed=int(seed + opp_idx_v * 1000 + start_ep + i),
                             )
                             fl_adapters[i] = adapter
-                            opp_pol.start_session(
+                            opp_pol_v.start_session(
                                 sid,
                                 adapter,
                                 vb.observations[i, o_seat],
@@ -883,16 +916,16 @@ def run_fast_det_eval(
                             if tick_in_window == 0:
                                 cand_chain_cnt[active] = 0
                                 cand_last_nw[active] = False
-                                if is_batched_d1:
+                                if is_d1:
                                     opp_seats_act = 1 - cand_seats[active]
-                                    opp_acts = opp_pol.act_batch(
+                                    opp_acts = opp_pol_v.act_batch(
                                         vb, active, opp_seats_act, opp_rngs[0]
                                     )
                                     for k_idx, i in enumerate(active):
                                         full_actions[i, int(opp_seats_act[k_idx])] = int(
                                             opp_acts[k_idx]
                                         )
-                                elif is_everlight:
+                                elif is_el:
                                     fl_items = [
                                         (
                                             f"det_eval_{int(i)}",
@@ -902,7 +935,7 @@ def run_fast_det_eval(
                                         )
                                         for i in active
                                     ]
-                                    fl_acts = opp_pol.step_batch(fl_items, sample=False)
+                                    fl_acts = opp_pol_v.step_batch(fl_items, sample=False)
                                     for i, act_v in zip(active, fl_acts, strict=True):
                                         full_actions[int(i), 1 - int(cand_seats[int(i)])] = int(
                                             act_v
@@ -911,7 +944,7 @@ def run_fast_det_eval(
                                     for i in active:
                                         o_seat = 1 - int(cand_seats[i])
                                         full_actions[i, o_seat] = int(
-                                            opp_pol(
+                                            opp_pol_v(
                                                 vb.observations[i, o_seat],
                                                 vb.masks[i, o_seat],
                                                 opp_rngs[i],
@@ -922,13 +955,13 @@ def run_fast_det_eval(
                                     vb.masks[active, cand_seats[active]],
                                 )
                                 acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
-                                    model,
+                                    eval_m,
                                     enc,
                                     hx[:, active],
                                     hx_mir[:, active] if hx_mir is not None else None,
                                     device,
                                     amp_enabled,
-                                    mirror_average,
+                                    mir_avg_v,
                                 )
                                 hx[:, active] = next_hx
                                 if hx_mir is not None and next_hx_mir is not None:
@@ -937,7 +970,18 @@ def run_fast_det_eval(
                                     act_i = int(acts[k_idx])
                                     c_seat = int(cand_seats[i])
                                     full_actions[i, c_seat] = act_i
-                                    if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
+                                    if track_w10:
+                                        elx_v = (
+                                            float(vb.observations[i, c_seat, elixir_idx])
+                                            / elixir_scale
+                                        )
+                                        if elx_v >= 9.95 and bool(
+                                            vb.masks[i, c_seat, 1:FIRST_ABILITY_ACTION].any()
+                                        ):
+                                            wait10_total += 1
+                                            if act_i == ACTION_WAIT:
+                                                wait10_count += 1
+                                    if track_c and 1 <= act_i < FIRST_ABILITY_ACTION:
                                         sl = (act_i - 1) // NUM_TILES
                                         cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
                                         if 0 <= cid < len(vocab):
@@ -973,13 +1017,13 @@ def run_fast_det_eval(
                                     )
                                     acts_ch, next_hx_ch, next_hx_mir_ch = (
                                         _greedy_actions_with_mirror_avg(
-                                            model,
+                                            eval_m,
                                             enc_ch,
                                             hx[:, ch_arr],
                                             hx_mir[:, ch_arr] if hx_mir is not None else None,
                                             device,
                                             amp_enabled,
-                                            mirror_average,
+                                            mir_avg_v,
                                         )
                                     )
                                     hx[:, ch_arr] = next_hx_ch
@@ -989,7 +1033,7 @@ def run_fast_det_eval(
                                         act_i = int(acts_ch[k_idx])
                                         c_seat = int(cand_seats[i])
                                         full_actions[i, c_seat] = act_i
-                                        if track_cards and 1 <= act_i < FIRST_ABILITY_ACTION:
+                                        if track_c and 1 <= act_i < FIRST_ABILITY_ACTION:
                                             sl = (act_i - 1) // NUM_TILES
                                             cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
                                             if 0 <= cid < len(vocab):
@@ -1007,15 +1051,46 @@ def run_fast_det_eval(
                                 if bool(vb.dones[i]):
                                     done_ep[i] = True
                                     if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
-                                        wins += 1
-                                    if is_everlight:
-                                        opp_pol.end_session(f"det_eval_{int(i)}")
+                                        wins_v += 1
+                                    if is_el:
+                                        opp_pol_v.end_session(f"det_eval_{int(i)}")
                     finally:
-                        if is_everlight:
+                        if is_el:
                             for i in range(n_chunk):
-                                opp_pol.end_session(f"det_eval_{int(i)}")
+                                opp_pol_v.end_session(f"det_eval_{int(i)}")
+                return float(wins_v) / float(opp_eps_v)
 
-                wr_by_opp[opp_name] = float(wins) / float(opp_eps)
+            for opp_idx, (opp_name, opp_pol, opp_eps) in enumerate(opponents):
+                wr_by_opp[opp_name] = _eval_loop(
+                    model,
+                    opp_idx,
+                    opp_name,
+                    opp_pol,
+                    opp_eps,
+                    mir_avg_v=mirror_average,
+                    track_w10=True,
+                    track_c=opp_name in ("scripted", "search_d0"),
+                )
+
+            if raw_everlight_model is not None and el_eps > 0 and everlight_opponent is not None:
+                raw_was_training = raw_everlight_model.training
+                raw_everlight_model.eval()
+                try:
+                    el_opp_idx = next(
+                        idx for idx, (nm, _, _) in enumerate(opponents) if nm == "everlight"
+                    )
+                    wr_el_raw = _eval_loop(
+                        raw_everlight_model,
+                        el_opp_idx,
+                        "everlight",
+                        everlight_opponent,
+                        el_eps,
+                        mir_avg_v=False,
+                        track_w10=False,
+                        track_c=False,
+                    )
+                finally:
+                    raw_everlight_model.train(raw_was_training)
     finally:
         teacher_d0.close()
         if teacher_d1 is not None:
@@ -1064,12 +1139,23 @@ def run_fast_det_eval(
         and micro_pass_rate < float(micro_penalty_threshold)
     ):
         composite_score -= float(micro_penalty)
+    wait10_rate = float(wait10_count) / float(max(1, wait10_total))
+    if (
+        float(wait10_penalty) > 0.0
+        and wait10_total > 0
+        and wait10_rate > float(wait10_penalty_threshold)
+    ):
+        composite_score -= float(wait10_penalty)
 
     return {
         "det_wr_scripted": wr_s,
         "det_wr_search_d0": wr_t,
         "det_wr_search_d1": wr_d1,
         "det_wr_everlight": wr_el,
+        "det_wr_everlight_raw": float(wr_el_raw),
+        "det_wait10_rate": wait10_rate,
+        "det_wait10_count": float(wait10_count),
+        "det_wait10_total": float(wait10_total),
         "det_min_wr": min(wr_s, wr_t),
         "det_mean_wr": 0.5 * (wr_s + wr_t),
         "det_micro_pass_rate": micro_pass_rate,

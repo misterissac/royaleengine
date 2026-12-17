@@ -1,0 +1,20 @@
+{
+  "id": "izyghk/royaleengine-tpu-v31-exit",
+  "title": "RoyaleEngine TPU v3.1 ExIt",
+  "code_file": "royaleengine_tpu_v31_exit.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "izyghk/crforge-prebuilt-17456-261210",
+    "izyghk/firstlight-everlight-v15",
+    "izyghk/royaleengine-secrets"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "machine_shape": "TpuV5E8"
+}

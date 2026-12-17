@@ -184,6 +184,15 @@ class PPOConfig:
     bc_aux_targeted_d1_chunks: int = 0
     bc_aux_targeted_d1_horizon_ticks: int = 25
     bc_aux_include_spell_micro_drills: bool = False
+    bc_aux_micro_drill_categories: list[str] = field(
+        default_factory=lambda: ["B_barb_barrel", "F_hog_eq_offense"]
+    )
+    bc_aux_d0_spell_quota: float = 0.50
+    bc_aux_d0_wb_quota: float = 0.25
+    bc_aux_d0_ability_quota: float = 0.25
+    bc_aux_d1_spell_quota: float = 0.45
+    bc_aux_d1_wb_quota: float = 0.30
+    bc_aux_d1_ability_quota: float = 0.25
     bc_aux_sil_enabled: bool = False
     bc_aux_sil_sample_frac: float = 0.65
     bc_aux_sil_everlight_max_chunks: int = 80
@@ -196,6 +205,7 @@ class PPOConfig:
     bc_aux_sil_min_tile_prob: float = 0.03
     bc_aux_sil_awr_beta: float = 1.0
     bc_aux_sil_awr_max_weight: float = 5.0
+    bc_aux_sil_awr_unit_mean: bool = True
     mask_critic_opp_tier: bool = False
 
     # Reward
@@ -230,6 +240,7 @@ class PPOConfig:
     adv_stage_center: bool = True
     adv_stage_scale_std: bool = True
     adv_stage_min_tier_samples: int = 16
+    adv_stage_loss_only_scale: float = 0.35
     pg_type_weight: float = 1.0
     pg_slot_weight: float = 1.2
     pg_tile_weight: float = 0.60
@@ -262,6 +273,10 @@ class PPOConfig:
     det_eval_micro_tests: bool = False
     det_eval_micro_penalty_threshold: float = 0.75
     det_eval_micro_penalty: float = 0.0
+    det_eval_wait10_penalty_threshold: float = 0.02
+    det_eval_wait10_penalty: float = 0.0
+    det_eval_log_raw_everlight: bool = False
+    det_eval_on_wall_stop: bool = True
     det_eval_keep_top_k: int = 0
     best_det_min_update: int = 0
     best_det_min_micro_rate: float = 0.0
@@ -594,6 +609,7 @@ def center_stage_advantages(
     scale_std: bool = False,
     min_tier_samples: int = 16,
     min_tier_win_frames: int = 32,
+    loss_only_pg_scale: float = 0.35,
 ) -> torch.Tensor:
     """Center (and optionally std-normalize) advantages within one stage (per `opp_tier`)."""
     dev = adv.device
@@ -610,7 +626,7 @@ def center_stage_advantages(
 
         count = stats1[0]
         if float(count.item()) < 2.0:
-            return (a * m).to(dtype=adv.dtype)
+            return torch.zeros_like(adv)
 
         mean = stats1[1] / count.clamp(min=1.0)
         centered = (a - mean) * m
@@ -673,25 +689,27 @@ def center_stage_advantages(
         if float(g_count.item()) >= 2.0 and float(g_std.item()) > 1e-8:
             out = ((a - g_mean) / (g_std + 1e-8)) * m
         else:
-            out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else (a * m)
+            out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else torch.zeros_like(a)
     else:
         stats2 = None
-        out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else (a * m)
+        g_std = torch.zeros((), dtype=acc_dtype, device=dev)
+        out = ((a - g_mean) * m) if float(g_count.item()) >= 2.0 else torch.zeros_like(a)
 
     m_bool = mask > 0.5
-    low_sample_non_guard_tids: list[int] = []
+    low_sample_tids: list[int] = []
+    low_sample_win_ok: list[bool] = []
     for tid in range(OPP_TIER_DIM):
         t_cnt_f = float(t_counts[tid].item())
+        if t_cnt_f <= 0.0:
+            continue
         win_ok = (
             (not has_out)
             or (float(t_out_frames[tid].item()) < 0.5)
             or (float(t_win_frames[tid].item()) >= float(min_tier_win_frames))
         )
-        if not win_ok:
-            continue
         if t_cnt_f < max(2.0, float(min_tier_samples)):
-            if t_cnt_f > 0.0:
-                low_sample_non_guard_tids.append(tid)
+            low_sample_tids.append(tid)
+            low_sample_win_ok.append(win_ok)
             continue
         tm_bool = m_bool & (t_ids == tid)
         t_centered = a - t_means[tid]
@@ -699,23 +717,54 @@ def center_stage_advantages(
             assert stats2 is not None
             t_std = (stats2[1 + tid] / t_counts[tid].clamp(min=1.0)).sqrt()
             if float(t_std.item()) <= 1e-8:
-                low_sample_non_guard_tids.append(tid)
+                low_sample_tids.append(tid)
+                low_sample_win_ok.append(win_ok)
                 continue
             t_centered = t_centered / (t_std + 1e-8)
+        if not win_ok:
+            t_centered = t_centered * float(loss_only_pg_scale)
         out = torch.where(tm_bool, t_centered, out)
 
-    if low_sample_non_guard_tids:
-        rem_count = sum(t_counts[tid] for tid in low_sample_non_guard_tids)
-        rem_sum = sum(stats1[2 + 4 * tid + 1] for tid in low_sample_non_guard_tids)
+    if low_sample_tids:
+        rem_count = sum(t_counts[tid] for tid in low_sample_tids)
+        rem_sum = sum(stats1[2 + 4 * tid + 1] for tid in low_sample_tids)
+        rem_mask = torch.zeros_like(m_bool)
+        for tid in low_sample_tids:
+            rem_mask = rem_mask | (m_bool & (t_ids == tid))
         if float(rem_count.item()) >= 2.0:
             rem_mean = rem_sum / rem_count.clamp(min=1.0)
-            rem_mask = torch.zeros_like(m_bool)
-            for tid in low_sample_non_guard_tids:
-                rem_mask = rem_mask | (m_bool & (t_ids == tid))
             rem_centered = a - rem_mean
             if scale_std and float(g_count.item()) >= 2.0 and float(g_std.item()) > 1e-8:
                 rem_centered = rem_centered / (g_std + 1e-8)
+            if not any(low_sample_win_ok):
+                rem_centered = rem_centered * float(loss_only_pg_scale)
             out = torch.where(rem_mask, rem_centered, out)
+        else:
+            out = torch.where(rem_mask, torch.zeros_like(out), out)
+
+    out = out * m
+    stats_final = torch.zeros(2, dtype=acc_dtype, device=dev)
+    stats_final[0] = m.sum()
+    stats_final[1] = (out * m).sum()
+    if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+        torch_dist.all_reduce(stats_final, op=torch_dist.ReduceOp.SUM)
+    if float(stats_final[0].item()) >= 2.0:
+        final_mean = stats_final[1] / stats_final[0].clamp(min=1.0)
+        if abs(float(final_mean.item())) > 1e-6:
+            out = (out - final_mean) * m
+            stats_post = torch.zeros(2, dtype=acc_dtype, device=dev)
+            stats_post[0] = m.sum()
+            stats_post[1] = (out * m).sum()
+            if is_distributed and torch_dist.is_available() and torch_dist.is_initialized():
+                torch_dist.all_reduce(stats_post, op=torch_dist.ReduceOp.SUM)
+            post_mean = float((stats_post[1] / stats_post[0].clamp(min=1.0)).item())
+        else:
+            post_mean = float(final_mean.item())
+        if abs(post_mean) >= 1e-5:
+            raise RuntimeError(
+                "center_stage_advantages failed global zero-mean invariant: "
+                f"|mean|={abs(post_mean):.3e}"
+            )
 
     return out.to(dtype=adv.dtype)
 
@@ -1296,6 +1345,8 @@ class RecurrentPPOLearner:
         self._last_det_wr_search_d0: float = 0.0
         self._last_det_wr_search_d1: float = 0.0
         self._last_det_wr_everlight: float = 0.0
+        self._last_det_wr_everlight_raw: float = 0.0
+        self._last_det_wait10_rate: float = 0.0
         self._last_det_min_wr: float = 0.0
         self._last_det_mean_wr: float = 0.0
         self._last_det_micro_pass_rate: float = 0.0
@@ -1325,6 +1376,13 @@ class RecurrentPPOLearner:
         self._sil_is_wincon_lut = (
             np.asarray(
                 self.encoder.card_stats_matrix[:, STAT_NAMES.index("targets_buildings_only")],
+                dtype=np.float32,
+            )
+            > 0.5
+        )
+        self._sil_is_ability_lut = (
+            np.asarray(
+                self.encoder.card_stats_matrix[:, STAT_NAMES.index("has_ability")],
                 dtype=np.float32,
             )
             > 0.5
@@ -1540,6 +1598,9 @@ class RecurrentPPOLearner:
                                         self.encoder,
                                         seq_len=int(self.config.seq_len),
                                         burn_in=int(self.config.bc_aux_burn_in),
+                                        drill_categories=tuple(
+                                            self.config.bc_aux_micro_drill_categories
+                                        ),
                                         install=self.env.install_dir,
                                         tables=self.env.tables_dir,
                                         seed=self.rank_seed + 9101,
@@ -1561,8 +1622,13 @@ class RecurrentPPOLearner:
                                         gamma=float(self.config.gamma),
                                         reward_cfg=self.config.reward,
                                         teacher_depth=0,
-                                        spell_quota_frac=0.80,
-                                        wincon_bldg_quota_frac=0.20,
+                                        spell_quota_frac=float(self.config.bc_aux_d0_spell_quota),
+                                        wincon_bldg_quota_frac=float(
+                                            self.config.bc_aux_d0_wb_quota
+                                        ),
+                                        ability_quota_frac=float(
+                                            self.config.bc_aux_d0_ability_quota
+                                        ),
                                     )
                                 )
                             if d1_ep_n > 0 and d1_ch_n > 0:
@@ -1584,8 +1650,13 @@ class RecurrentPPOLearner:
                                         horizon_ticks=int(
                                             self.config.bc_aux_targeted_d1_horizon_ticks
                                         ),
-                                        spell_quota_frac=0.65,
-                                        wincon_bldg_quota_frac=0.35,
+                                        spell_quota_frac=float(self.config.bc_aux_d1_spell_quota),
+                                        wincon_bldg_quota_frac=float(
+                                            self.config.bc_aux_d1_wb_quota
+                                        ),
+                                        ability_quota_frac=float(
+                                            self.config.bc_aux_d1_ability_quota
+                                        ),
                                     )
                                 )
                             max_ch_cap = int(self.config.bc_aux_max_chunks)
@@ -1603,6 +1674,9 @@ class RecurrentPPOLearner:
                                 )
                                 play_n = 0
                                 spell_n = 0
+                                ab_n = 0
+                                ab_lut = self._sil_is_ability_lut
+                                n_v = max(1, len(ab_lut))
                                 for ch in merged_chunks:
                                     v_sl = ch["valid"][eff_b:]
                                     a_sl = ch["actions"][eff_b:]
@@ -1614,10 +1688,24 @@ class RecurrentPPOLearner:
                                     play_n += int(p_sl.sum())
                                     if "is_spell_play" in ch:
                                         spell_n += int((ch["is_spell_play"][eff_b:] & p_sl).sum())
+                                    if "is_ability_play" in ch:
+                                        ab_n += int((ch["is_ability_play"][eff_b:] & p_sl).sum())
+                                    elif bool(p_sl.any()):
+                                        p_idx = np.flatnonzero(p_sl)
+                                        sl_i = np.clip(
+                                            (a_sl[p_idx] - ACTION_PLAY_CARD) // NUM_TILES,
+                                            0,
+                                            HAND_SLOTS - 1,
+                                        )
+                                        c_i = np.clip(
+                                            ch["hand_ids"][eff_b:][p_idx, sl_i], 0, n_v - 1
+                                        )
+                                        ab_n += int(ab_lut[c_i].sum())
                                 sp_pct = 100.0 * float(spell_n) / float(max(1, play_n))
                                 print(
                                     f"[PPO] built {aux_cache_name}: chunks={len(merged_chunks)} "
-                                    f"play_frames={play_n} spell_frames={spell_n} ({sp_pct:.1f}%)",
+                                    f"play_frames={play_n} spell_frames={spell_n} ({sp_pct:.1f}%) "
+                                    f"ab_frames={ab_n}",
                                     flush=True,
                                 )
                                 torch.save(merged_chunks, aux_cache_path)
@@ -2322,6 +2410,7 @@ class RecurrentPPOLearner:
                 is_spell_play = np.zeros(sl, dtype=bool)
                 is_bldg_play = np.zeros(sl, dtype=bool)
                 is_wincon_play = np.zeros(sl, dtype=bool)
+                is_ability_play = np.zeros(sl, dtype=bool)
                 play_idx = np.flatnonzero(good_play_sl)
                 slots = np.clip(
                     (acts_sl[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
@@ -2330,6 +2419,7 @@ class RecurrentPPOLearner:
                 is_spell_play[play_idx] = self._sil_is_spell_lut[cids]
                 is_bldg_play[play_idx] = self._sil_is_bldg_lut[cids]
                 is_wincon_play[play_idx] = self._sil_is_wincon_lut[cids]
+                is_ability_play[play_idx] = self._sil_is_ability_lut[cids]
                 is_wb_play = is_wincon_play | is_bldg_play
                 is_sb_play = is_spell_play | is_wb_play
                 spell_cnt = int(is_spell_play[eff_burn_in:].sum())
@@ -2346,6 +2436,7 @@ class RecurrentPPOLearner:
                         is_spell_play,
                         is_wb_play,
                         is_sb_play,
+                        is_ability_play,
                         awr_w,
                     )
                 )
@@ -2364,6 +2455,7 @@ class RecurrentPPOLearner:
                 is_spell_sl,
                 is_wb_sl,
                 is_sb_sl,
+                is_ab_sl,
                 awr_w,
             ) in cands[:max_add]:
                 chunk: dict[str, np.ndarray] = {}
@@ -2377,6 +2469,7 @@ class RecurrentPPOLearner:
                 chunk["is_spell_play"] = np.array(is_spell_sl, dtype=bool, copy=True)
                 chunk["is_wincon_bldg_play"] = np.array(is_wb_sl, dtype=bool, copy=True)
                 chunk["is_sb_play"] = np.array(is_sb_sl, dtype=bool, copy=True)
+                chunk["is_ability_play"] = np.array(is_ab_sl, dtype=bool, copy=True)
                 chunk["awr_weight"] = np.array(awr_w, dtype=np.float32, copy=True)
                 pool_dq.append(chunk)
                 added += 1
@@ -2455,6 +2548,7 @@ class RecurrentPPOLearner:
         sel_spell: list[np.ndarray] = []
         sel_wb: list[np.ndarray] = []
         sel_awr: list[np.ndarray] = []
+        sel_is_sil: list[np.ndarray] = []
         has_stratified = True
         for ch in chosen_chunks:
             obs_d = {
@@ -2478,8 +2572,10 @@ class RecurrentPPOLearner:
                 sel_wb.append(ch["is_sb_play"])
             if "awr_weight" in ch:
                 sel_awr.append(np.asarray(ch["awr_weight"], dtype=np.float32))
+                sel_is_sil.append(np.ones_like(ch["valid"], dtype=bool))
             else:
                 sel_awr.append(np.ones_like(ch["valid"], dtype=np.float32))
+                sel_is_sil.append(np.zeros_like(ch["valid"], dtype=bool))
 
         aux_obs: dict[str, torch.Tensor] = {}
         for k in _ACTOR_OBS_KEYS:
@@ -2521,6 +2617,11 @@ class RecurrentPPOLearner:
             .to(self.device)
             .reshape(-1)
         )
+        aux_is_sil = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_is_sil, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
 
         aux_hx = self.model.init_hidden(b_aux, self.device)
         with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
@@ -2546,6 +2647,11 @@ class RecurrentPPOLearner:
                 torch.ones_like(lp_t),
             )
         is_play = aux_valid & (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
+        if bool(self.config.bc_aux_sil_awr_unit_mean):
+            sil_play = is_play & aux_is_sil & (aux_awr > 0.0)
+            if bool(sil_play.any()):
+                sil_mean = aux_awr[sil_play].mean().clamp_min(1e-6)
+                aux_awr = torch.where(sil_play, aux_awr / sil_mean, aux_awr)
         policy_valid = aux_valid & (dist_f.type_mask.sum(dim=-1) > 1)
         type_w = float(self.config.bc_aux_type_weight)
         if type_w > 0.0 and bool(policy_valid.any()):
@@ -3291,6 +3397,13 @@ class RecurrentPPOLearner:
                     torch_dist.broadcast_object_list(stop_payload, src=0)
                     stop_now = bool(stop_payload[0])
                 if stop_now:
+                    det_eval_int_w = int(self.config.det_eval_interval)
+                    if (
+                        bool(self.config.det_eval_on_wall_stop)
+                        and det_eval_int_w > 0
+                        and (self.update_step % det_eval_int_w) != 0
+                    ):
+                        self._run_det_eval()
                     if self.is_main_process:
                         last_m = history[-1] if history else {}
                         ckpt_path = self.save_checkpoint(
@@ -4050,6 +4163,7 @@ class RecurrentPPOLearner:
                     scale_std=False,
                     min_tier_samples=int(self.config.adv_norm_min_tier_samples),
                     min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
+                    loss_only_pg_scale=float(self.config.adv_stage_loss_only_scale),
                 )
                 gpu_seq["advantages_slot"] = center_stage_advantages(
                     adv_base,
@@ -4062,6 +4176,7 @@ class RecurrentPPOLearner:
                     scale_std=bool(self.config.adv_stage_scale_std),
                     min_tier_samples=int(self.config.adv_stage_min_tier_samples),
                     min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
+                    loss_only_pg_scale=float(self.config.adv_stage_loss_only_scale),
                 )
                 gpu_seq["advantages_tile"] = center_stage_advantages(
                     adv_base,
@@ -4074,6 +4189,7 @@ class RecurrentPPOLearner:
                     scale_std=bool(self.config.adv_stage_scale_std),
                     min_tier_samples=int(self.config.adv_stage_min_tier_samples),
                     min_tier_win_frames=int(self.config.adv_norm_min_tier_win_frames),
+                    loss_only_pg_scale=float(self.config.adv_stage_loss_only_scale),
                 )
             else:
                 gpu_seq["advantages"] = adv_base
@@ -4593,181 +4709,7 @@ class RecurrentPPOLearner:
             if det_eval_int > 0 and (
                 (self.update_step % det_eval_int) == 0 or self.update_step == target_updates
             ):
-                el_eval_eps = int(self.config.det_eval_everlight_episodes)
-                el_eval_opp = (
-                    (self._prestarted_everlight or self._opp_callables.get("everlight"))
-                    if el_eval_eps > 0
-                    else None
-                )
-                det_payload: list[Any] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False]
-                if self.is_main_process:
-                    from eval.gauntlet import run_fast_det_eval
-
-                    eval_model = self.ema_model if self.ema_model is not None else self.model
-                    det_res = run_fast_det_eval(
-                        eval_model,
-                        self.encoder,
-                        self.card_stats,
-                        self.device,
-                        episodes_per_opponent=int(self.config.det_eval_episodes),
-                        decision_ticks=int(self.config.decision_ticks),
-                        fast_chain_ticks=int(self.config.fast_chain_ticks),
-                        max_fast_chain=int(self.config.max_fast_chain),
-                        level=int(self.config.level),
-                        tower_level=int(self.config.tower_level),
-                        seed=int(self.config.det_eval_seed),
-                        use_amp=self.use_amp,
-                        threads=max(1, min(4, int(self.config.threads))),
-                        mirror_average=bool(self.config.det_eval_mirror_average),
-                        d1_episodes=int(self.config.det_eval_d1_episodes),
-                        d1_max_candidates=int(self.config.search_d1_max_candidates),
-                        d1_horizon_ticks=int(self.config.search_d1_horizon_ticks),
-                        everlight_episodes=el_eval_eps,
-                        everlight_opponent=el_eval_opp,
-                        everlight_catalog=self._fl_catalog,
-                        eval_micro_tests=bool(self.config.det_eval_micro_tests),
-                        micro_penalty_threshold=float(
-                            self.config.det_eval_micro_penalty_threshold
-                        ),
-                        micro_penalty=float(self.config.det_eval_micro_penalty),
-                    )
-                    cur_key = (
-                        float(det_res["det_composite_score"]),
-                        float(det_res["det_min_wr"]),
-                    )
-                    micro_ok = (not bool(self.config.det_eval_micro_tests)) or (
-                        float(det_res["det_micro_pass_rate"])
-                        >= float(self.config.best_det_min_micro_rate)
-                    )
-                    eligible_best = (
-                        self.update_step >= int(self.config.best_det_min_update)
-                    ) and micro_ok
-                    det_ckpt_metrics = {
-                        "update": float(self.update_step),
-                        "env_steps": float(self.env_steps),
-                        **det_res,
-                    }
-                    improved = eligible_best and (cur_key > self._best_det_key)
-                    if improved:
-                        self._best_det_key = cur_key
-                        best_det_path = self.save_checkpoint(
-                            self.out_dir / "best_det.pt",
-                            metrics=det_ckpt_metrics,
-                            model_override=eval_model,
-                        )
-                        if self.syncer is not None:
-                            self.syncer.sync_auxiliary_file(best_det_path, "best_det.pt")
-                    el_min_upd = (
-                        int(self.config.best_el_min_update)
-                        if int(self.config.best_el_min_update) >= 0
-                        else int(self.config.best_det_min_update)
-                    )
-                    if (
-                        el_eval_eps > 0
-                        and el_eval_opp is not None
-                        and self.update_step >= el_min_upd
-                    ):
-                        el_key = (
-                            float(det_res.get("det_wr_everlight", 0.0)),
-                            float(det_res["det_composite_score"]),
-                        )
-                        if el_key > self._best_el_key:
-                            self._best_el_key = el_key
-                            best_el_path = self.save_checkpoint(
-                                self.out_dir / "best_el.pt",
-                                metrics=det_ckpt_metrics,
-                                model_override=eval_model,
-                            )
-                            if self.syncer is not None:
-                                self.syncer.sync_auxiliary_file(best_el_path, "best_el.pt")
-                    top_k = max(0, int(self.config.det_eval_keep_top_k))
-                    if eligible_best and top_k > 0:
-                        qualifies = len(self._top_det_ckpts) < top_k or (
-                            cur_key > (self._top_det_ckpts[-1][0], self._top_det_ckpts[-1][1])
-                        )
-                        if qualifies:
-                            top_name = f"top_det_u{self.update_step}.pt"
-                            top_path = self.save_checkpoint(
-                                self.out_dir / top_name,
-                                metrics=det_ckpt_metrics,
-                                model_override=eval_model,
-                            )
-                            if self.syncer is not None:
-                                self.syncer.sync_auxiliary_file(top_path, top_name)
-                            filtered = [
-                                item
-                                for item in self._top_det_ckpts
-                                if item[2] != int(self.update_step) and item[3] != top_name
-                            ]
-                            filtered.append(
-                                (cur_key[0], cur_key[1], int(self.update_step), top_name)
-                            )
-                            filtered.sort(
-                                key=lambda item: (item[0], item[1], item[2]), reverse=True
-                            )
-                            self._top_det_ckpts = filtered[:top_k]
-                            for _, _, _, ev_name in filtered[top_k:]:
-                                ev_p = self.out_dir / ev_name
-                                if ev_p.is_file():
-                                    ev_p.unlink()
-                                if self.syncer is not None:
-                                    self.syncer.backend.delete_file(ev_name)
-                    det_payload = [
-                        float(det_res["det_wr_scripted"]),
-                        float(det_res["det_wr_search_d0"]),
-                        float(det_res["det_wr_search_d1"]),
-                        float(det_res["det_micro_pass_rate"]),
-                        float(det_res["det_active_cards"]),
-                        float(det_res["det_composite_score"]),
-                        float(det_res.get("det_wr_everlight", 0.0)),
-                        bool(improved),
-                    ]
-                if self.is_distributed:
-                    torch_dist.broadcast_object_list(det_payload, src=0)
-                self._last_det_wr_scripted = float(det_payload[0])
-                self._last_det_wr_search_d0 = float(det_payload[1])
-                self._last_det_wr_search_d1 = float(det_payload[2])
-                self._last_det_micro_pass_rate = float(det_payload[3])
-                self._last_det_active_cards = float(det_payload[4])
-                self._last_det_composite_score = float(det_payload[5])
-                self._last_det_wr_everlight = float(det_payload[6])
-                self._last_det_min_wr = min(
-                    self._last_det_wr_scripted, self._last_det_wr_search_d0
-                )
-                self._last_det_mean_wr = 0.5 * (
-                    self._last_det_wr_scripted + self._last_det_wr_search_d0
-                )
-                if self.is_main_process:
-                    d1_str = (
-                        f" detD1={self._last_det_wr_search_d1:.2f}"
-                        if int(self.config.det_eval_d1_episodes) > 0
-                        else ""
-                    )
-                    el_str = (
-                        f" detEL={self._last_det_wr_everlight:.2f}"
-                        if el_eval_eps > 0 and el_eval_opp is not None
-                        else ""
-                    )
-                    mic_str = (
-                        f" micro={self._last_det_micro_pass_rate:.2f}"
-                        if bool(self.config.det_eval_micro_tests)
-                        else ""
-                    )
-                    best_el_str = (
-                        f" bestEL={max(0.0, self._best_el_key[0]):.2f}"
-                        if el_eval_eps > 0 and el_eval_opp is not None
-                        else ""
-                    )
-                    print(
-                        f"[DET_EVAL] upd={self.update_step} "
-                        f"detS={self._last_det_wr_scripted:.2f} "
-                        f"detT={self._last_det_wr_search_d0:.2f}"
-                        f"{d1_str}{el_str}{mic_str} "
-                        f"cards={int(self._last_det_active_cards)}/8 "
-                        f"comp={self._last_det_composite_score:.3f} "
-                        f"bestComp={self._best_det_key[0]:.3f}{best_el_str}",
-                        flush=True,
-                    )
+                self._run_det_eval()
 
             self._maybe_refresh_anchor(wr100_scripted)
             row = {
@@ -4794,6 +4736,8 @@ class RecurrentPPOLearner:
                 "det_wr_search_d0": round(self._last_det_wr_search_d0, 4),
                 "det_wr_search_d1": round(self._last_det_wr_search_d1, 4),
                 "det_wr_everlight": round(self._last_det_wr_everlight, 4),
+                "det_wr_everlight_raw": round(self._last_det_wr_everlight_raw, 4),
+                "det_wait10_rate": round(self._last_det_wait10_rate, 4),
                 "det_min_wr": round(self._last_det_min_wr, 4),
                 "det_micro_pass_rate": round(self._last_det_micro_pass_rate, 4),
                 "det_active_cards": float(self._last_det_active_cards),
@@ -4898,6 +4842,204 @@ class RecurrentPPOLearner:
                 )
 
         return history
+
+    def _run_det_eval(self) -> None:
+        """Run deterministic mini-gauntlet + micro-tests + @10 freeze gate & sync best ckpts."""
+        el_eval_eps = int(self.config.det_eval_everlight_episodes)
+        el_eval_opp = (
+            (self._prestarted_everlight or self._opp_callables.get("everlight"))
+            if el_eval_eps > 0
+            else None
+        )
+        det_payload: list[Any] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False]
+        if self.is_main_process:
+            from eval.gauntlet import run_fast_det_eval
+
+            eval_model = self.ema_model if self.ema_model is not None else self.model
+            raw_el_m = (
+                self.model
+                if (bool(self.config.det_eval_log_raw_everlight) and self.ema_model is not None)
+                else None
+            )
+            det_res = run_fast_det_eval(
+                eval_model,
+                self.encoder,
+                self.card_stats,
+                self.device,
+                episodes_per_opponent=int(self.config.det_eval_episodes),
+                decision_ticks=int(self.config.decision_ticks),
+                fast_chain_ticks=int(self.config.fast_chain_ticks),
+                max_fast_chain=int(self.config.max_fast_chain),
+                level=int(self.config.level),
+                tower_level=int(self.config.tower_level),
+                seed=int(self.config.det_eval_seed),
+                use_amp=self.use_amp,
+                threads=max(1, min(4, int(self.config.threads))),
+                mirror_average=bool(self.config.det_eval_mirror_average),
+                d1_episodes=int(self.config.det_eval_d1_episodes),
+                d1_max_candidates=int(self.config.search_d1_max_candidates),
+                d1_horizon_ticks=int(self.config.search_d1_horizon_ticks),
+                everlight_episodes=el_eval_eps,
+                everlight_opponent=el_eval_opp,
+                everlight_catalog=self._fl_catalog,
+                eval_micro_tests=bool(self.config.det_eval_micro_tests),
+                micro_penalty_threshold=float(self.config.det_eval_micro_penalty_threshold),
+                micro_penalty=float(self.config.det_eval_micro_penalty),
+                wait10_penalty_threshold=float(self.config.det_eval_wait10_penalty_threshold),
+                wait10_penalty=float(self.config.det_eval_wait10_penalty),
+                raw_everlight_model=raw_el_m,
+            )
+            cur_key = (
+                float(det_res["det_composite_score"]),
+                float(det_res["det_min_wr"]),
+            )
+            micro_ok = (not bool(self.config.det_eval_micro_tests)) or (
+                float(det_res["det_micro_pass_rate"])
+                >= float(self.config.best_det_min_micro_rate)
+            )
+            wait10_ok = (float(self.config.det_eval_wait10_penalty) <= 0.0) or (
+                float(det_res.get("det_wait10_rate", 0.0))
+                <= float(self.config.det_eval_wait10_penalty_threshold)
+            )
+            eligible_best = (
+                (self.update_step >= int(self.config.best_det_min_update))
+                and micro_ok
+                and wait10_ok
+            )
+            det_ckpt_metrics = {
+                "update": float(self.update_step),
+                "env_steps": float(self.env_steps),
+                **det_res,
+            }
+            improved = eligible_best and (cur_key > self._best_det_key)
+            if improved:
+                self._best_det_key = cur_key
+                best_det_path = self.save_checkpoint(
+                    self.out_dir / "best_det.pt",
+                    metrics=det_ckpt_metrics,
+                    model_override=eval_model,
+                )
+                if self.syncer is not None:
+                    self.syncer.sync_auxiliary_file(best_det_path, "best_det.pt")
+            el_min_upd = (
+                int(self.config.best_el_min_update)
+                if int(self.config.best_el_min_update) >= 0
+                else int(self.config.best_det_min_update)
+            )
+            if (
+                el_eval_eps > 0
+                and el_eval_opp is not None
+                and self.update_step >= el_min_upd
+                and wait10_ok
+            ):
+                el_key = (
+                    float(det_res.get("det_wr_everlight", 0.0)),
+                    float(det_res["det_composite_score"]),
+                )
+                if el_key > self._best_el_key:
+                    self._best_el_key = el_key
+                    best_el_path = self.save_checkpoint(
+                        self.out_dir / "best_el.pt",
+                        metrics=det_ckpt_metrics,
+                        model_override=eval_model,
+                    )
+                    if self.syncer is not None:
+                        self.syncer.sync_auxiliary_file(best_el_path, "best_el.pt")
+            top_k = max(0, int(self.config.det_eval_keep_top_k))
+            if eligible_best and top_k > 0:
+                qualifies = len(self._top_det_ckpts) < top_k or (
+                    cur_key > (self._top_det_ckpts[-1][0], self._top_det_ckpts[-1][1])
+                )
+                if qualifies:
+                    top_name = f"top_det_u{self.update_step}.pt"
+                    top_path = self.save_checkpoint(
+                        self.out_dir / top_name,
+                        metrics=det_ckpt_metrics,
+                        model_override=eval_model,
+                    )
+                    if self.syncer is not None:
+                        self.syncer.sync_auxiliary_file(top_path, top_name)
+                    filtered = [
+                        item
+                        for item in self._top_det_ckpts
+                        if item[2] != int(self.update_step) and item[3] != top_name
+                    ]
+                    filtered.append((cur_key[0], cur_key[1], int(self.update_step), top_name))
+                    filtered.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+                    self._top_det_ckpts = filtered[:top_k]
+                    for _, _, _, ev_name in filtered[top_k:]:
+                        ev_p = self.out_dir / ev_name
+                        if ev_p.is_file():
+                            ev_p.unlink()
+                        if self.syncer is not None:
+                            self.syncer.backend.delete_file(ev_name)
+            det_payload = [
+                float(det_res["det_wr_scripted"]),
+                float(det_res["det_wr_search_d0"]),
+                float(det_res["det_wr_search_d1"]),
+                float(det_res["det_micro_pass_rate"]),
+                float(det_res["det_active_cards"]),
+                float(det_res["det_composite_score"]),
+                float(det_res.get("det_wr_everlight", 0.0)),
+                float(det_res.get("det_wr_everlight_raw", 0.0)),
+                float(det_res.get("det_wait10_rate", 0.0)),
+                bool(improved),
+            ]
+        if self.is_distributed:
+            torch_dist.broadcast_object_list(det_payload, src=0)
+        self._last_det_wr_scripted = float(det_payload[0])
+        self._last_det_wr_search_d0 = float(det_payload[1])
+        self._last_det_wr_search_d1 = float(det_payload[2])
+        self._last_det_micro_pass_rate = float(det_payload[3])
+        self._last_det_active_cards = float(det_payload[4])
+        self._last_det_composite_score = float(det_payload[5])
+        self._last_det_wr_everlight = float(det_payload[6])
+        self._last_det_wr_everlight_raw = float(det_payload[7])
+        self._last_det_wait10_rate = float(det_payload[8])
+        self._last_det_min_wr = min(self._last_det_wr_scripted, self._last_det_wr_search_d0)
+        self._last_det_mean_wr = 0.5 * (
+            self._last_det_wr_scripted + self._last_det_wr_search_d0
+        )
+        if self.is_main_process:
+            d1_str = (
+                f" detD1={self._last_det_wr_search_d1:.2f}"
+                if int(self.config.det_eval_d1_episodes) > 0
+                else ""
+            )
+            el_str = (
+                f" detEL={self._last_det_wr_everlight:.2f}"
+                if el_eval_eps > 0 and el_eval_opp is not None
+                else ""
+            )
+            el_raw_str = (
+                f" detEL_raw={self._last_det_wr_everlight_raw:.2f}"
+                if el_eval_eps > 0
+                and el_eval_opp is not None
+                and bool(self.config.det_eval_log_raw_everlight)
+                and self.ema_model is not None
+                else ""
+            )
+            mic_str = (
+                f" micro={self._last_det_micro_pass_rate:.2f}"
+                if bool(self.config.det_eval_micro_tests)
+                else ""
+            )
+            best_el_str = (
+                f" bestEL={max(0.0, self._best_el_key[0]):.2f}"
+                if el_eval_eps > 0 and el_eval_opp is not None
+                else ""
+            )
+            print(
+                f"[DET_EVAL] upd={self.update_step} "
+                f"detS={self._last_det_wr_scripted:.2f} "
+                f"detT={self._last_det_wr_search_d0:.2f}"
+                f"{d1_str}{el_str}{el_raw_str}{mic_str} "
+                f"w10={self._last_det_wait10_rate:.3f} "
+                f"cards={int(self._last_det_active_cards)}/8 "
+                f"comp={self._last_det_composite_score:.3f} "
+                f"bestComp={self._best_det_key[0]:.3f}{best_el_str}",
+                flush=True,
+            )
 
     def close(self) -> None:
         closed_ids: set[int] = set()

@@ -1,0 +1,115 @@
+# RoyaleEngine Parallel Strategic Track: Scaled Z_2-Equivariant Model (~6.3M) + ObsEncoder v3.1
+# + Multi-Deck & Multi-Tower-Troop BC + SearchTeacher(d=1) ExIt on Kaggle TPU v5e-8 (17.456.261210)
+
+env:
+  num_envs: 16
+  threads: 4
+  decision_ticks: 10
+  fast_chain_ticks: 1
+  max_fast_chain: 3
+  level: 11
+  tower_level: 11
+  jvm_heap: "4g"
+  seed: 42
+
+enable_tower_troop_obs: true
+exact_gauge_dropout_p: 0.25
+gauge_mask_dropout_p: 0.10
+
+model:
+  channels: 144
+  num_blocks: 8
+  dilations: [1, 2, 4, 1, 2, 4, 1, 2]
+  global_dim: 256
+  gru_dim: 384
+  id_emb_dim: 16
+  id_dropout_p: 0.0
+  tile_hidden: 48
+  tile_prior_rank: 8
+  spatial_grad_scale: 0.40
+  critic_hidden: 192
+  wait_bias: 0.0
+  pool_channels: 48
+  hand_embed_dim: 96
+  detach_v_obs: true
+  use_tower_troop_obs: true
+  z2_equivariant: true
+
+bc:
+  bc_episodes: 96
+  bc_search_depth: 0
+  bc_d1_prob: 0.25
+  bc_horizon_ticks: 25
+  bc_epochs: 8
+  bc_micro_drill_categories:
+    - A_anti_eq_cannon
+    - B_barb_barrel
+    - D_evo_king_discipline
+    - F_hog_eq_offense
+    - G_mighty_miner_post2025
+  bc_anchor_frac: 0.25
+
+exit:
+  total_rounds: 24
+  exit_episodes_per_round: 48
+  exit_epochs: 4
+  seq_len: 64
+  burn_in: 8
+  max_buffer_chunks: 2048
+  relabel_max_per_episode: 8
+  relabel_horizon_ticks: 40
+  relabel_max_candidates: 8
+  win_sample_weight: 1.5
+  relabel_sample_weight: 2.0
+  anchor_sample_weight: 1.0
+  max_wall_minutes: 510.0
+
+use_everlight: true
+exit_opp_mix:
+  everlight: 0.65
+  search_d1: 0.20
+  self_snapshot: 0.15
+hog26_prob: 0.30
+tower_troop_probs:
+  King_PrincessTowers: 0.60
+  King_CannonTowers: 0.15
+  King_KnifeTowers: 0.15
+  King_ChefTowers: 0.10
+
+worker:
+  use_tpu: true
+  batch_seqs: 16
+  lr: 4.0e-4
+  lr_end: 5.0e-5
+  weight_decay: 1.0e-4
+  ema_decay: 0.75
+  type_loss_weight: 2.0
+  slot_loss_weight: 1.5
+  tile_loss_weight: 0.35
+  value_coef: 0.5
+  v_obs_coef: 0.5
+  p_win_coef: 0.5
+  type_play_pos_weight: 1.5
+  slot_label_smoothing: 0.05
+  spell_weight: 2.0
+  wb_weight: 1.5
+  ability_weight: 1.5
+  max_grad_norm: 2.0
+  mirror_augment: true
+  gamma: 0.998
+
+eval:
+  eval_interval: 1
+  eval_episodes_per_opponent: 8
+  eval_d1_episodes: 4
+  eval_everlight_episodes: 8
+  eval_micro_tests: true
+  det_eval_wait10_threshold: 0.02
+  det_eval_wait10_penalty: 0.15
+
+checkpoint_sync:
+  sync_backend: hf
+  sync_prefix: "royaleengine/phase3_tpu_v31_exit_v1"
+  sync_interval_minutes: 10.0
+  keep_top_k: 3
+  milestone_interval: 5
