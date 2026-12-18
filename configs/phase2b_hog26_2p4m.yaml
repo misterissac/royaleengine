@@ -232,7 +232,7 @@ checkpoint_sync:
   best_det_min_update: 50
   best_det_min_micro_rate: 0.0
   best_el_min_update: 50
-  max_wall_minutes: 300.0
+  max_wall_minutes: 690.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
   bc_cache_aux_name: "bc_aux_chunks_v18.pt"
   milestone_updates: [100, 200, 300, 350]
