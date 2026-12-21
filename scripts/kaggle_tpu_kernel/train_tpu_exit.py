@@ -134,10 +134,14 @@ def _locate_firstlight_everlight() -> Path | None:
 
 
 def _ensure_java_21() -> None:
-    proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
-    if 'version "21.' not in proc.stderr + proc.stdout:
-        _run(["sudo", "apt-get", "update", "-qq"])
-        _run(["sudo", "apt-get", "install", "-y", "-qq", "openjdk-21-jdk-headless"])
+    has_java21 = False
+    if shutil.which("java"):
+        proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
+        has_java21 = 'version "21.' in proc.stderr + proc.stdout
+    if not has_java21:
+        apt_prefix = ["sudo"] if (os.geteuid() != 0 and shutil.which("sudo")) else []
+        _run([*apt_prefix, "apt-get", "update", "-qq"])
+        _run([*apt_prefix, "apt-get", "install", "-y", "-qq", "openjdk-21-jdk-headless"])
     if not os.environ.get("JAVA_HOME"):
         java_bin = shutil.which("java")
         if java_bin:

@@ -778,6 +778,8 @@ def run_fast_det_eval(
     hog_card_counts: dict[str, int] = {c: 0 for c in HOG_26_EQ.cards}
     wait10_count = 0
     wait10_total = 0
+    wait10_clean_count = 0
+    wait10_clean_total = 0
     wr_el_raw = 0.0
 
     try:
@@ -801,6 +803,7 @@ def run_fast_det_eval(
             hand_card_idx = np.asarray(s.header["hand_card"], dtype=np.int64)
             elixir_idx = s.header["elixir"][0]
             elixir_scale = float(s.scales.get("elixir_scale", 10_000))
+            pending_count_idx = s.header["pending_count"][0]
             vocab = vb.vocabulary
             winner_idx = s.info["winner"]
 
@@ -815,7 +818,7 @@ def run_fast_det_eval(
                 track_w10: bool,
                 track_c: bool,
             ) -> float:
-                nonlocal wait10_count, wait10_total
+                nonlocal wait10_count, wait10_total, wait10_clean_count, wait10_clean_total
                 opp_bind = getattr(opp_pol_v, "bind", None)
                 if callable(opp_bind):
                     opp_bind(vb)
@@ -981,6 +984,10 @@ def run_fast_det_eval(
                                             wait10_total += 1
                                             if act_i == ACTION_WAIT:
                                                 wait10_count += 1
+                                            if int(vb.observations[i, c_seat, pending_count_idx]) == 0:
+                                                wait10_clean_total += 1
+                                                if act_i == ACTION_WAIT:
+                                                    wait10_clean_count += 1
                                     if track_c and 1 <= act_i < FIRST_ABILITY_ACTION:
                                         sl = (act_i - 1) // NUM_TILES
                                         cid = int(vb.observations[i, c_seat, hand_card_idx[sl]])
@@ -1140,10 +1147,15 @@ def run_fast_det_eval(
     ):
         composite_score -= float(micro_penalty)
     wait10_rate = float(wait10_count) / float(max(1, wait10_total))
+    wait10_clean_rate = (
+        float(wait10_clean_count) / float(wait10_clean_total)
+        if wait10_clean_total > 0
+        else 0.0
+    )
     if (
         float(wait10_penalty) > 0.0
-        and wait10_total > 0
-        and wait10_rate > float(wait10_penalty_threshold)
+        and wait10_clean_total > 0
+        and wait10_clean_rate > float(wait10_penalty_threshold)
     ):
         composite_score -= float(wait10_penalty)
 
@@ -1156,6 +1168,9 @@ def run_fast_det_eval(
         "det_wait10_rate": wait10_rate,
         "det_wait10_count": float(wait10_count),
         "det_wait10_total": float(wait10_total),
+        "det_wait10_clean_rate": wait10_clean_rate,
+        "det_wait10_clean_count": float(wait10_clean_count),
+        "det_wait10_clean_total": float(wait10_clean_total),
         "det_min_wr": min(wr_s, wr_t),
         "det_mean_wr": 0.5 * (wr_s + wr_t),
         "det_micro_pass_rate": micro_pass_rate,

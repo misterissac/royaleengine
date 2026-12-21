@@ -1734,21 +1734,22 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v18 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v19 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
     cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
-    assert cfg.everlight_sample is False
+    assert cfg.everlight_sample is True
+    assert cfg.everlight_sample_prob == pytest.approx(0.50)
     assert cfg.init_use_ema is True
     assert cfg.bc_warmstart.enabled is False
     assert cfg.lr == pytest.approx(1.0e-4)
-    assert cfg.lr_end == pytest.approx(5.0e-5)
+    assert cfg.lr_end == pytest.approx(3.0e-5)
     assert cfg.ema_decay == pytest.approx(0.985)
     assert cfg.total_updates == 350
     assert cfg.opponent_curriculum == []
-    assert cfg.opponent_mix["everlight"] == pytest.approx(0.35)
-    assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.25)
+    assert cfg.opponent_mix["everlight"] == pytest.approx(0.48)
+    assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.32)
     assert cfg.bc_kl_coef_start == pytest.approx(0.015)
     assert cfg.bc_kl_coef_end == pytest.approx(0.003)
     assert cfg.anchor_refresh_interval == 50
@@ -1764,19 +1765,23 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.adv_stage_scale_std is True
     assert cfg.adv_stage_min_tier_samples == 16
     assert cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
-    assert cfg.bc_aux_coef == pytest.approx(0.008)
-    assert cfg.bc_aux_coef_end == pytest.approx(0.004)
+    assert cfg.bc_aux_coef == pytest.approx(0.005)
+    assert cfg.bc_aux_coef_end == pytest.approx(0.002)
     assert cfg.bc_aux_interval == 2
     assert cfg.bc_aux_all_epochs is False
+    assert cfg.bc_aux_type_weight == pytest.approx(0.08)
+    assert cfg.bc_aux_type_high_elixir_only is True
+    assert cfg.bc_aux_type_min_elixir == pytest.approx(0.90)
     assert cfg.bc_aux_tile_weight == pytest.approx(0.10)
     assert cfg.bc_aux_sil_enabled is True
     assert cfg.bc_aux_sil_sample_frac == pytest.approx(0.35)
     assert cfg.bc_aux_sil_min_adv == pytest.approx(0.0)
     assert cfg.bc_aux_sil_min_slot_prob == pytest.approx(0.15)
     assert cfg.bc_aux_sil_min_tile_prob == pytest.approx(0.03)
-    assert cfg.bc_aux_sil_awr_beta == pytest.approx(0.50)
-    assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.5)
+    assert cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
+    assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
     assert cfg.bc_aux_sil_awr_unit_mean is True
+    assert cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.40)
     assert cfg.bc_aux_chunks_path == ""
     assert cfg.bc_aux_targeted_d0_episodes == 24
     assert cfg.bc_aux_targeted_d0_chunks == 24
@@ -1784,20 +1789,27 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_targeted_d1_chunks == 24
     assert cfg.bc_aux_targeted_d1_horizon_ticks == 40
     assert cfg.bc_aux_include_spell_micro_drills is True
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v18.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v18"
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v19.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v19"
+    assert cfg.force_opening_play is False
+    assert cfg.force_opening_play_until_update == 0
     assert cfg.reward.beta_hp == pytest.approx(0.25)
+    assert cfg.reward.lambda_high_elixir_wait == pytest.approx(0.030)
+    assert cfg.high_elixir_play_margin_coef == pytest.approx(0.10)
+    assert cfg.high_elixir_play_min_elixir == pytest.approx(0.97)
+    assert cfg.high_elixir_play_margin == pytest.approx(1.0)
     assert cfg.det_eval_seed == 20_000
     assert cfg.det_eval_everlight_episodes == 24
     assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
     assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
     assert cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert cfg.det_eval_wait10_hard_gate is False
     assert cfg.det_eval_log_raw_everlight is True
     assert cfg.det_eval_on_wall_stop is True
     assert cfg.det_eval_keep_top_k == 3
     assert cfg.best_det_min_micro_rate == pytest.approx(0.0)
     assert cfg.best_el_min_update == 50
-    assert cfg.max_wall_minutes == pytest.approx(300.0)
+    assert cfg.max_wall_minutes == pytest.approx(690.0)
 
     meta_deck = META_OPPONENT_DECKS[0]
     assert set(meta_deck.cards) != set(HOG_26_EQ.cards)
@@ -3229,20 +3241,251 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
         assert "det_wr_everlight_raw" in det_res
         assert 0.0 <= det_res["det_wait10_rate"] <= 1.0
 
-    # Verify v18 YAML config values
-    v18_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
-    assert v18_cfg.ema_decay == pytest.approx(0.985)
-    assert v18_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
-    assert v18_cfg.bc_aux_coef_end == pytest.approx(0.004)
-    assert v18_cfg.bc_aux_sil_awr_beta == pytest.approx(0.50)
-    assert v18_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.5)
-    assert v18_cfg.bc_aux_sil_awr_unit_mean is True
-    assert v18_cfg.bc_aux_max_chunks == 64
-    assert v18_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
-    assert v18_cfg.det_eval_log_raw_everlight is True
-    assert v18_cfg.det_eval_on_wall_stop is True
-    assert v18_cfg.max_wall_minutes == pytest.approx(300.0)
-    assert v18_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v18"
-    assert v18_cfg.bc_cache_aux_name == "bc_aux_chunks_v18.pt"
+    # Verify v19 YAML config values
+    v19_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
+    assert v19_cfg.ema_decay == pytest.approx(0.985)
+    assert v19_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
+    assert v19_cfg.bc_aux_coef_end == pytest.approx(0.002)
+    assert v19_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
+    assert v19_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
+    assert v19_cfg.bc_aux_sil_awr_unit_mean is True
+    assert v19_cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.40)
+    assert v19_cfg.bc_aux_max_chunks == 64
+    assert v19_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert v19_cfg.det_eval_wait10_hard_gate is False
+    assert v19_cfg.det_eval_log_raw_everlight is True
+    assert v19_cfg.det_eval_on_wall_stop is True
+    assert v19_cfg.max_wall_minutes == pytest.approx(690.0)
+    assert v19_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v19"
+    assert v19_cfg.bc_cache_aux_name == "bc_aux_chunks_v19.pt"
+
+
+def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: Path) -> None:
+    """Verify v19 clean @10 tracking, HEW >=1 non-pending, SIL quota, margin loss, & TPU Java guard."""
+    import shutil
+    from collections import deque
+    from unittest.mock import patch
+
+    from eval.gauntlet import run_fast_det_eval
+    from scripts.kaggle_tpu_kernel.train_tpu_exit import _ensure_java_21 as _tpu_ensure_java_21
+    from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT
+    from sim.crforge_env import CrforgeVecEnv, EnvConfig
+    from sim.deck_pool import HOG_26_EQ
+
+    # 1. CrforgeVecEnv: set_force_opening_play(False) & high_elixir_wait on >=1 non-pending play
+    env = CrforgeVecEnv(
+        EnvConfig(
+            num_envs=1,
+            threads=1,
+            decision_ticks=10,
+            fast_chain_ticks=1,
+            max_fast_chain=3,
+            force_opening_play=True,
+        )
+    )
+    try:
+        env.reset_from_pool(seed=101, own_deck=HOG_26_EQ, mirror_prob=1.0)
+        assert not bool(env.opening_done[0])
+        env.set_force_opening_play(False)
+        assert bool(env.opening_done[0])
+        assert not bool(env._using_effective_masks)
+
+        # Wait until >=9.7 elixir with no pending plays -> HEW should trigger (>0)
+        saw_hew = False
+        elx_idx = env.schema.header["elixir"][0]
+        pend_idx = env.schema.header["pending_count"][0]
+        elx_scale = float(env.schema.scales.get("elixir_scale", 10_000))
+        for _ in range(350):
+            obs_b = env.observations[0, 0]
+            elx_v = float(obs_b[elx_idx]) / elx_scale
+            pend_v = int(obs_b[pend_idx])
+            res = env.step(np.zeros((1, 2), dtype=np.int32))
+            if elx_v >= 9.7 and pend_v == 0 and res.high_elixir_wait is not None:
+                if float(res.high_elixir_wait[0, 0]) > 0.0:
+                    saw_hew = True
+                    break
+        assert saw_hew
+    finally:
+        env.close()
+
+    # 2. det_wait10_clean_rate & unlocked best_det.pt saving even when det_wait10_hard_gate=False
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 5.0  # force WAIT at @10 so det_wait10_clean_rate > 0.02 & gap0 < 0.85
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v19_gate"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=32,
+        seq_len=8,
+        total_updates=2,
+        num_minibatches=1,
+        update_epochs=1,
+        force_opening_play=True,
+        force_opening_play_until_update=1,
+        det_eval_interval=1,
+        det_eval_episodes=2,
+        det_eval_mirror_average=False,
+        det_eval_micro_tests=False,
+        det_eval_wait10_penalty_threshold=0.02,
+        det_eval_wait10_penalty=0.15,
+        det_eval_wait10_hard_gate=False,
+        det_eval_keep_top_k=2,
+        best_det_min_update=1,
+        bc_aux_coef=0.005,
+        bc_aux_type_weight=0.08,
+        bc_aux_type_high_elixir_only=True,
+        bc_aux_type_min_elixir=0.90,
+        bc_aux_sil_enabled=True,
+        bc_aux_sil_spell_wb_quota=0.40,
+        high_elixir_play_margin_coef=0.05,
+        high_elixir_play_min_elixir=0.985,
+        high_elixir_play_margin=0.85,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        det_res = run_fast_det_eval(
+            learner.model,
+            learner.encoder,
+            learner.card_stats,
+            learner.device,
+            episodes_per_opponent=2,
+            seed=20_000,
+            threads=1,
+            mirror_average=False,
+            eval_micro_tests=False,
+            wait10_penalty_threshold=0.02,
+            wait10_penalty=0.15,
+        )
+        assert "det_wait10_clean_rate" in det_res
+        assert det_res["det_wait10_clean_total"] >= 0.0
+
+        hist = learner.train(updates=2)
+        assert len(hist) == 2
+        assert "det_wait10_clean_rate" in hist[-1]
+        assert bool(learner.env.opening_done.all())
+        assert (tmp_path / "v19_gate" / "best_det.pt").is_file()
+        assert (tmp_path / "v19_gate" / "top_det_u1.pt").is_file() or (
+            tmp_path / "v19_gate" / "top_det_u2.pt"
+        ).is_file()
+
+        # 3. Stratified SIL eviction protection & sampling quota
+        dq: deque[dict[str, np.ndarray]] = deque(maxlen=4)
+        base_ch = {
+            "actions": np.zeros(16, dtype=np.int64),
+            "is_spell_play": np.zeros(16, dtype=bool),
+            "is_wincon_bldg_play": np.zeros(16, dtype=bool),
+        }
+        sp_ch = {k: np.array(v, copy=True) for k, v in base_ch.items()}
+        sp_ch["is_spell_play"][10] = True
+        learner._append_sil_chunk_stratified(dq, sp_ch, eff_burn_in=4)
+        for _ in range(5):
+            learner._append_sil_chunk_stratified(
+                dq, {k: np.array(v, copy=True) for k, v in base_ch.items()}, eff_burn_in=4
+            )
+        assert any(bool(ch["is_spell_play"].any()) for ch in dq)
+
+        # Sampling quota puts spell chunk into sampled batch
+        full_sp = {k: np.zeros((16,), dtype=v.dtype) for k, v in base_ch.items()}
+        full_sp["is_spell_play"][10] = True
+        full_other = {k: np.zeros((16,), dtype=v.dtype) for k, v in base_ch.items()}
+        learner._bc_aux_chunks = []
+        learner._sil_everlight_chunks.clear()
+        learner._sil_mirror_chunks.clear()
+        learner._sil_everlight_chunks.append(full_sp)
+        for _ in range(9):
+            learner._sil_everlight_chunks.append(dict(full_other))
+        sampled = learner._sample_bc_aux_chunks(4)
+        assert sum(1 for ch in sampled if bool(ch["is_spell_play"].any())) >= 1
+
+        # 4. high_elixir_play_margin_coef lifts PLAY - WAIT logit gap on clean >=0.985 frames
+        n_seq, seq_t = 4, 8
+        g_clean = torch.zeros((n_seq, seq_t, 110), dtype=torch.float32)
+        g_clean[:, :, 7] = 0.995
+        gpu_mb: dict[str, torch.Tensor] = {
+            "grid_base": torch.randn((n_seq, seq_t, 24, 32, 18), dtype=torch.float32),
+            "grid_friendly_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "grid_enemy_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "global_scalars": g_clean,
+            "hand_meta": torch.zeros((n_seq, seq_t, 4, 6), dtype=torch.float32),
+            "hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "ability_champ_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "enemy_seen_ids": torch.zeros((n_seq, seq_t, 8), dtype=torch.int64),
+            "enemy_seen_meta": torch.zeros((n_seq, seq_t, 8, 10), dtype=torch.float32),
+            "priv_scalars": torch.zeros((n_seq, seq_t, 81), dtype=torch.float32),
+            "priv_hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "priv_queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_deck_ids": torch.ones((n_seq, seq_t, 8), dtype=torch.int64),
+            "priv_ability_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "type_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "slot_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "tile_mask": torch.ones((n_seq, seq_t, 4, 576), dtype=torch.bool),
+            "actions": torch.zeros((n_seq, seq_t), dtype=torch.int64),
+            "old_values_full": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages_slot": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages_tile": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "returns": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "valid": torch.ones((n_seq, seq_t), dtype=torch.float32),
+            "outcome_target": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "outcome_mask": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "dones_gru": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "hx0": torch.zeros((n_seq, mcfg.gru_dim), dtype=torch.float32),
+            "old_lp_type": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "old_lp_slot": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "old_lp_tile": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+        }
+        mb_in = {k: gpu_mb[k].transpose(0, 1).contiguous() for k in _ACTOR_OBS_KEYS}
+        with torch.no_grad():
+            d0, _, _, _ = learner.model.forward_sequence(
+                mb_in,
+                gpu_mb["hx0"].unsqueeze(0),
+                gpu_mb["dones_gru"].transpose(0, 1),
+                include_critic_full=False,
+            )
+            gap0 = float(
+                (d0.type_logits[:, ACTION_PLAY_CARD] - d0.type_logits[:, ACTION_WAIT]).mean()
+            )
+        learner.model.train()
+        for _ in range(3):
+            learner.optimizer.zero_grad(set_to_none=True)
+            learner._ppo_microbatch_backward(
+                gpu_mb,
+                np.arange(n_seq),
+                loss_weight=1.0,
+                bc_kl_coef=0.0,
+                ent_coef=0.0,
+                apply_mir_kl=False,
+                freeze_type=False,
+                freeze_slot=False,
+                freeze_tile=False,
+                frozen_bc_kl_coef=0.0,
+            )
+            learner.optimizer.step()
+        with torch.no_grad():
+            d1, _, _, _ = learner.model.forward_sequence(
+                mb_in,
+                gpu_mb["hx0"].unsqueeze(0),
+                gpu_mb["dones_gru"].transpose(0, 1),
+                include_critic_full=False,
+            )
+            gap1 = float(
+                (d1.type_logits[:, ACTION_PLAY_CARD] - d1.type_logits[:, ACTION_WAIT]).mean()
+            )
+        assert gap1 > gap0
+
+    # 5. TPU _ensure_java_21 handles missing `java` without FileNotFoundError
+    with (
+        patch.object(shutil, "which", return_value=None),
+        patch("scripts.kaggle_tpu_kernel.train_tpu_exit._run") as mock_run,
+    ):
+        _tpu_ensure_java_21()
+        assert mock_run.call_count == 2
+
 
 

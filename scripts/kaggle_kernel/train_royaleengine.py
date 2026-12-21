@@ -249,10 +249,14 @@ def _locate_firstlight_everlight() -> Path | None:
 
 
 def _ensure_java_21() -> None:
-    proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
-    if 'version "21.' not in proc.stderr + proc.stdout:
-        _run(["sudo", "apt-get", "update", "-qq"])
-        _run(["sudo", "apt-get", "install", "-y", "-qq", "openjdk-21-jdk-headless"])
+    has_java21 = False
+    if shutil.which("java"):
+        proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
+        has_java21 = 'version "21.' in proc.stderr + proc.stdout
+    if not has_java21:
+        apt_prefix = ["sudo"] if (os.geteuid() != 0 and shutil.which("sudo")) else []
+        _run([*apt_prefix, "apt-get", "update", "-qq"])
+        _run([*apt_prefix, "apt-get", "install", "-y", "-qq", "openjdk-21-jdk-headless"])
     if not os.environ.get("JAVA_HOME"):
         java_bin = shutil.which("java")
         if java_bin:
@@ -313,8 +317,11 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v18")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v18")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v19")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v19")
+    v18_source_prefix = os.environ.get(
+        "ROYALE_V18_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v18"
+    )
     v17_source_prefix = os.environ.get(
         "ROYALE_V17_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v17"
     )
@@ -385,7 +392,17 @@ def main() -> int:
         and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
         and not str(cfg.get("init_checkpoint", "")).strip()
     ):
-        seeds_dir = Path("/kaggle/working/v18_seeds")
+        seeds_dir = Path("/kaggle/working/v19_seeds")
+        v18_u350_pt = _download_hf_latest_checkpoint(
+            hf_repo_id,
+            hf_token,
+            v18_source_prefix,
+            seeds_dir / "v18",
+            "ckpt_u350.pt",
+        )
+        v18_u300_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v18_source_prefix, "ckpt_u300.pt", seeds_dir / "v18"
+        )
         v17_u272_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
             hf_token,
@@ -393,15 +410,6 @@ def main() -> int:
             seeds_dir / "v17",
             "latest.pt",
         )
-        v17_u200_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, v17_source_prefix, "ckpt_u200.pt", seeds_dir / "v17"
-        )
-        try:
-            v17_u250_pt: Path | None = _download_hf_artifact(
-                hf_repo_id, hf_token, v17_source_prefix, "top_det_u250.pt", seeds_dir / "v17"
-            )
-        except Exception:
-            v17_u250_pt = None
         v15_u293_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
             hf_token,
@@ -414,25 +422,25 @@ def main() -> int:
         )
         init_pt = (
             _build_checkpoint_soup(
-                v17_u272_pt, v17_u200_pt, soup_alpha, seeds_dir / "v18_soup_init.pt"
+                v18_u350_pt, v17_u272_pt, soup_alpha, seeds_dir / "v19_soup_init.pt"
             )
             if soup_alpha > 0.0
-            else v17_u272_pt
+            else v18_u350_pt
         )
         snap_paths = [
             v15_u293_pt,
             v16_u100_pt,
-            v17_u200_pt,
-            *([v17_u250_pt] if v17_u250_pt is not None else []),
             v17_u272_pt,
+            v18_u300_pt,
+            v18_u350_pt,
         ]
         cfg["init_checkpoint"] = str(init_pt)
         cfg["frozen_bc_checkpoint"] = str(v15_u293_pt)
         cfg["snapshot_seed_checkpoints"] = [str(p) for p in snap_paths]
         print(
-            f"Hydrated v17->v18 seeds from {v17_source_prefix}, {v16_source_prefix} & "
-            f"{source_prefix}: init={init_pt.name} (soup_alpha={soup_alpha:.2f}), "
-            f"frozen_bc={v15_u293_pt.name}, "
+            f"Hydrated v18->v19 seeds from {v18_source_prefix}, {v17_source_prefix}, "
+            f"{v16_source_prefix} & {source_prefix}: init={init_pt.name} "
+            f"(soup_alpha={soup_alpha:.2f}), frozen_bc={v15_u293_pt.name}, "
             f"snaps={[p.name for p in snap_paths]}",
             flush=True,
         )

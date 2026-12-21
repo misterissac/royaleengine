@@ -1328,21 +1328,14 @@ def run_tpu_exit_training(
                     install=inst,
                     tables=tbl,
                 )
-                wait10_ok = float(eval_stats.get("det_wait10_rate", 0.0)) <= float(
-                    cfg.det_eval_wait10_threshold
-                )
-                if (
-                    wait10_ok
-                    and float(eval_stats.get("det_composite_score", -1e9)) > best_det_score
-                ):
+                if float(eval_stats.get("det_composite_score", -1e9)) > best_det_score:
                     best_det_score = float(eval_stats["det_composite_score"])
                     ck = torch.load(latest_pt, map_location="cpu", weights_only=False)
                     ck["best_det_score"] = best_det_score
                     torch.save(ck, out_path / "best_det.pt")
                     torch.save(ck, latest_pt)
                 if (
-                    wait10_ok
-                    and fl_opp is not None
+                    fl_opp is not None
                     and float(eval_stats.get("det_wr_everlight", -1.0)) > best_el_wr
                 ):
                     best_el_wr = float(eval_stats["det_wr_everlight"])
@@ -1369,7 +1362,8 @@ def run_tpu_exit_training(
                 f"S={eval_stats.get('det_wr_scripted', 0.0):.3f} "
                 f"D0={eval_stats.get('det_wr_search_d0', 0.0):.3f} "
                 f"EL={eval_stats.get('det_wr_everlight', 0.0):.3f} "
-                f"w10={eval_stats.get('det_wait10_rate', 0.0):.3f} "
+                f"w10={eval_stats.get('det_wait10_rate', 0.0):.3f}"
+                f"(cln={eval_stats.get('det_wait10_clean_rate', 0.0):.3f}) "
                 f"mic={eval_stats.get('det_micro_pass_rate', 0.0):.3f} ({row['round_s']:.1f}s)",
                 flush=True,
             )

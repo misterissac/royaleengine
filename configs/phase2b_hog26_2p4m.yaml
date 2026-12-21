@@ -1,15 +1,15 @@
-# Phase 2B Continuation Backbone A (2.51M params, v18) configuration for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.51M params, v19) configuration for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
 opponent: "mixed"
 opponent_mix:
-  random: 0.05
-  scripted: 0.10
-  search_d0: 0.10
-  search_d1: 0.15
-  everlight: 0.35
-  self_snapshot: 0.25
+  random: 0.02
+  scripted: 0.08
+  search_d0: 0.05
+  search_d1: 0.05
+  everlight: 0.48
+  self_snapshot: 0.32
 opponent_curriculum: []
 random_cap_wr_threshold: 0.95
 random_cap_prob: 0.10
@@ -27,7 +27,8 @@ use_meta_pool: true
 search_d1_max_candidates: 4
 search_d1_horizon_ticks: 10
 everlight_device: "auto"
-everlight_sample: false
+everlight_sample: true
+everlight_sample_prob: 0.50
 everlight_checkpoint: ""
 everlight_dir: ""
 init_checkpoint: ""
@@ -45,8 +46,8 @@ anchor_refresh_interval: 50
 anchor_refresh_ema: 0.90
 anchor_refresh_min_wr: 0.60
 anchor_refresh_pin_slot: false
-bc_aux_coef: 0.008
-bc_aux_coef_end: 0.004
+bc_aux_coef: 0.005
+bc_aux_coef_end: 0.002
 bc_aux_anneal_updates: 350
 bc_aux_interval: 2
 bc_aux_all_epochs: false
@@ -58,7 +59,9 @@ bc_aux_spell_quota: 0.40
 bc_aux_wb_quota: 0.20
 bc_aux_spell_weight: 3.0
 bc_aux_wb_weight: 1.5
-bc_aux_type_weight: 0.0
+bc_aux_type_weight: 0.08
+bc_aux_type_high_elixir_only: true
+bc_aux_type_min_elixir: 0.90
 bc_aux_tile_weight: 0.10
 bc_aux_burn_in: 8
 bc_aux_chunks_path: ""
@@ -90,9 +93,10 @@ bc_aux_sil_max_add_mirror: 4
 bc_aux_sil_min_adv: 0.0
 bc_aux_sil_min_slot_prob: 0.15
 bc_aux_sil_min_tile_prob: 0.03
-bc_aux_sil_awr_beta: 0.50
-bc_aux_sil_awr_max_weight: 2.5
+bc_aux_sil_awr_beta: 0.25
+bc_aux_sil_awr_max_weight: 2.0
 bc_aux_sil_awr_unit_mean: true
+bc_aux_sil_spell_wb_quota: 0.40
 mask_critic_opp_tier: false
 
 env:
@@ -106,7 +110,8 @@ env:
   max_ticks: null
   inactivity_limit_seconds: 15.0
   inactivity_mode: "none"
-  force_opening_play: true
+  force_opening_play: false
+  force_opening_play_until_update: 0
   opening_trigger_elixir: 9.5
   opening_cycle_max_cost: 3
   extra_delay_enabled: false
@@ -158,7 +163,7 @@ reward:
   lambda_leak: 0.10
   lambda_king: 0.15
   lambda_stall: 0.0
-  lambda_high_elixir_wait: 0.005
+  lambda_high_elixir_wait: 0.030
   draw_tiebreak_coef: 0.05
   alpha_stage: 1.0
 
@@ -169,7 +174,7 @@ ppo:
   gamma: 0.998
   gae_lambda: 0.97
   lr: 1.0e-4
-  lr_end: 5.0e-5
+  lr_end: 3.0e-5
   lr_schedule: "cosine"
   ema_decay: 0.985
   tile_prior_lr_scale: 0.50
@@ -195,6 +200,9 @@ ppo:
   pg_type_weight: 1.0
   pg_slot_weight: 1.0
   pg_tile_weight: 0.60
+  high_elixir_play_margin_coef: 0.10
+  high_elixir_play_min_elixir: 0.97
+  high_elixir_play_margin: 1.0
   target_kl: 0.02
   weight_decay: 0.0
   max_grad_norm: 1.0
@@ -210,7 +218,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v18"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v19"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -226,6 +234,7 @@ checkpoint_sync:
   det_eval_micro_penalty: 0.10
   det_eval_wait10_penalty_threshold: 0.02
   det_eval_wait10_penalty: 0.15
+  det_eval_wait10_hard_gate: false
   det_eval_log_raw_everlight: true
   det_eval_on_wall_stop: true
   det_eval_keep_top_k: 3
@@ -234,5 +243,5 @@ checkpoint_sync:
   best_el_min_update: 50
   max_wall_minutes: 690.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v18.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v19.pt"
   milestone_updates: [100, 200, 300, 350]

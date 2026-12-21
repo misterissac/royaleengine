@@ -182,6 +182,7 @@ class CrforgeVecEnv:
 
         self._episode_counter = np.zeros(self.num_envs, dtype=np.int64)
         self._opening_starter = np.zeros(self.num_envs, dtype=np.int32)
+        self._force_opening_play = bool(self.config.force_opening_play)
         self._opening_done = np.ones(self.num_envs, dtype=bool)
         self._using_effective_masks = False
         self._effective_masks = np.zeros(
@@ -282,15 +283,22 @@ class CrforgeVecEnv:
                 )
                 self._opening_threat_vocab[cid] = is_threat
 
+    def set_force_opening_play(self, enabled: bool) -> None:
+        """Dynamically enable or disable forced opening play masks."""
+        self._force_opening_play = bool(enabled)
+        if not self._force_opening_play:
+            self._opening_done[:] = True
+            self._using_effective_masks = False
+
     def _init_opening_envs(self, env_mask: np.ndarray | None = None) -> None:
         indices = range(self.num_envs) if env_mask is None else np.flatnonzero(env_mask)
         for i in indices:
             self._opening_starter[i] = int(((i // 2) + int(self._episode_counter[i])) % 2)
             self._episode_counter[i] += 1
-            self._opening_done[i] = not self.config.force_opening_play
+            self._opening_done[i] = not self._force_opening_play
 
     def _refresh_effective_masks(self) -> None:
-        if not self.config.force_opening_play or not bool(
+        if not self._force_opening_play or not bool(
             np.any((~self._opening_done) & (~self._resetting))
         ):
             self._using_effective_masks = False
@@ -675,7 +683,7 @@ class CrforgeVecEnv:
         inactivity_stall = np.zeros((self.num_envs, 2), dtype=bool)
         forced_action = np.zeros((self.num_envs, 2), dtype=bool)
 
-        if self.config.force_opening_play:
+        if self._force_opening_play:
             force_elix_thr = min(9.90, float(self.config.opening_trigger_elixir) + 0.30)
             for i in np.flatnonzero(valid_mask & (~self._opening_done)):
                 for seat in (0, 1):
@@ -723,7 +731,6 @@ class CrforgeVecEnv:
 
         high_elixir_wait = np.zeros((self.num_envs, 2), dtype=np.float32)
         hew_weight = float(self.vb_decision_ticks) / 10.0
-        n_vocab = len(self._is_spell_vocab)
         for i in np.flatnonzero(valid_mask & self._opening_done):
             for seat in (0, 1):
                 if (
@@ -732,18 +739,17 @@ class CrforgeVecEnv:
                     and int(obs_before[i, seat, self._pending_count_idx]) == 0
                     and int(obs_before[i, seat, self._play_open_idx]) == 0
                 ):
-                    legal_non_spell = 0
+                    has_legal_non_pending = False
                     for sl in range(HAND_SLOTS):
                         if int(obs_before[i, seat, self._hand_pending_idx + sl]) != 0:
                             continue
-                        cid = int(obs_before[i, seat, self._hand_card_idx + sl])
-                        if 0 <= cid < n_vocab and not bool(self._is_spell_vocab[cid]):
-                            slot_start = 1 + sl * NUM_TILES
-                            if np.any(
-                                eff_masks_before[i, seat, slot_start : slot_start + NUM_TILES]
-                            ):
-                                legal_non_spell += 1
-                    if legal_non_spell >= 2:
+                        slot_start = 1 + sl * NUM_TILES
+                        if np.any(
+                            eff_masks_before[i, seat, slot_start : slot_start + NUM_TILES]
+                        ):
+                            has_legal_non_pending = True
+                            break
+                    if has_legal_non_pending:
                         high_elixir_wait[i, seat] = hew_weight
 
         # 2. Optional extra reaction jitter (disabled in Phase 1-2)
@@ -752,7 +758,7 @@ class CrforgeVecEnv:
             env_actions[~valid_mask] = ACTION_WAIT
 
         # Mark opening completed once starter emits a qualifying threat card
-        if self.config.force_opening_play:
+        if self._force_opening_play:
             n_vocab = len(self._opening_threat_vocab)
             for i in np.flatnonzero(valid_mask & (~self._opening_done)):
                 s = int(self._opening_starter[i])
