@@ -45,6 +45,8 @@ class EnvConfig:
     force_opening_play: bool = False
     opening_trigger_elixir: float = 9.5
     opening_cycle_max_cost: int = 3
+    high_elixir_wait_min_elixir: float = 9.7
+    high_elixir_wait_empty_board_min_elixir: float = 9.7
     delay: DelayWrapperConfig = field(default_factory=DelayWrapperConfig)
     jvm_heap: str = "2g"
     seed: int = 42
@@ -140,6 +142,14 @@ class CrforgeVecEnv:
         self._hand_card_idx = self.schema.header["hand_card"][0]
         self._hand_cost_idx = self.schema.header["hand_cost"][0]
         self._hand_pending_idx = self.schema.header["hand_pending"][0]
+        self._ent_count_idx = self.schema.header["entity_count"][0]
+        self._ent_start = self.schema.header_ints
+        self._ent_ints = self.schema.entity_ints
+        self._max_ent = self.schema.max_entities
+        self._ent_kind_off = self.schema.entity["kind"]
+        self._ent_flags_off = self.schema.entity["flags"]
+        self._kind_tower = self.schema.kinds["tower"]
+        self._flag_alive = self.schema.flags["alive"]
         self._tower_hp_pairs = tuple(
             (self.schema.header[hp_k][0], self.schema.header[max_k][0])
             for hp_k, max_k in (
@@ -428,6 +438,21 @@ class CrforgeVecEnv:
                 self._prev_full_bar_ms[m] = np.maximum(1.0, obs[m, :, self._full_bar_ms_idx])
                 self._prev_play_open[m] = obs[m, :, self._play_open_idx]
                 self._stall_decisions[m] = 0
+
+    def _is_board_empty(self, obs_row: np.ndarray) -> bool:
+        """Return True if no alive non-tower entities are currently on the arena."""
+        n_ent = int(obs_row[self._ent_count_idx])
+        if n_ent <= 0:
+            return True
+        rows = obs_row[
+            self._ent_start : self._ent_start + min(n_ent, self._max_ent) * self._ent_ints
+        ].reshape(-1, self._ent_ints)
+        return not bool(
+            np.any(
+                (rows[:, self._ent_kind_off] != self._kind_tower)
+                & ((rows[:, self._ent_flags_off] & self._flag_alive) != 0)
+            )
+        )
 
     def set_pending_env_decks(
         self,
@@ -731,11 +756,29 @@ class CrforgeVecEnv:
 
         high_elixir_wait = np.zeros((self.num_envs, 2), dtype=np.float32)
         hew_weight = float(self.vb_decision_ticks) / 10.0
+        hew_min_raw = int(
+            round(float(self.config.high_elixir_wait_min_elixir) * self._elixir_scale)
+        )
+        hew_empty_raw = int(
+            round(
+                max(
+                    float(self.config.high_elixir_wait_min_elixir),
+                    float(self.config.high_elixir_wait_empty_board_min_elixir),
+                )
+                * self._elixir_scale
+            )
+        )
         for i in np.flatnonzero(valid_mask & self._opening_done):
             for seat in (0, 1):
+                if raw_actions[i, seat] != ACTION_WAIT:
+                    continue
+                thr_raw = (
+                    hew_empty_raw
+                    if (hew_empty_raw > hew_min_raw and self._is_board_empty(obs_before[i, seat]))
+                    else hew_min_raw
+                )
                 if (
-                    raw_actions[i, seat] == ACTION_WAIT
-                    and int(obs_before[i, seat, self._elixir_idx]) >= 97_000
+                    int(obs_before[i, seat, self._elixir_idx]) >= thr_raw
                     and int(obs_before[i, seat, self._pending_count_idx]) == 0
                     and int(obs_before[i, seat, self._play_open_idx]) == 0
                 ):

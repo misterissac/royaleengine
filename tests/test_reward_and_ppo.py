@@ -1734,13 +1734,13 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v19 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v20 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
     cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
     assert cfg.everlight_sample is True
-    assert cfg.everlight_sample_prob == pytest.approx(0.50)
+    assert cfg.everlight_sample_prob == pytest.approx(0.25)
     assert cfg.init_use_ema is True
     assert cfg.bc_warmstart.enabled is False
     assert cfg.lr == pytest.approx(1.0e-4)
@@ -1748,8 +1748,11 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.ema_decay == pytest.approx(0.985)
     assert cfg.total_updates == 350
     assert cfg.opponent_curriculum == []
-    assert cfg.opponent_mix["everlight"] == pytest.approx(0.48)
-    assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.32)
+    assert cfg.opponent_mix["scripted"] == pytest.approx(0.10)
+    assert cfg.opponent_mix["search_d0"] == pytest.approx(0.06)
+    assert cfg.opponent_mix["search_d1"] == pytest.approx(0.04)
+    assert cfg.opponent_mix["everlight"] == pytest.approx(0.42)
+    assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.36)
     assert cfg.bc_kl_coef_start == pytest.approx(0.015)
     assert cfg.bc_kl_coef_end == pytest.approx(0.003)
     assert cfg.anchor_refresh_interval == 50
@@ -1758,7 +1761,7 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.anchor_refresh_pin_slot is False
     assert cfg.ent_slot_weight == pytest.approx(0.25)
     assert cfg.slot_uniform_kl_coef == pytest.approx(0.005)
-    assert cfg.slot_logit_mean_l2_coef == pytest.approx(1e-4)
+    assert cfg.slot_logit_mean_l2_coef == pytest.approx(5.0e-4)
     assert cfg.adv_norm_min_tier_samples == 64
     assert cfg.adv_norm_min_tier_win_frames == 32
     assert cfg.adv_stage_center is True
@@ -1781,22 +1784,35 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
     assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
     assert cfg.bc_aux_sil_awr_unit_mean is True
+    assert cfg.bc_aux_sil_spell_quota == pytest.approx(0.25)
     assert cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.40)
     assert cfg.bc_aux_chunks_path == ""
-    assert cfg.bc_aux_targeted_d0_episodes == 24
-    assert cfg.bc_aux_targeted_d0_chunks == 24
-    assert cfg.bc_aux_targeted_d1_episodes == 24
-    assert cfg.bc_aux_targeted_d1_chunks == 24
+    assert cfg.bc_aux_targeted_d0_episodes == 16
+    assert cfg.bc_aux_targeted_d0_chunks == 16
+    assert cfg.bc_aux_targeted_d1_episodes == 16
+    assert cfg.bc_aux_targeted_d1_chunks == 16
     assert cfg.bc_aux_targeted_d1_horizon_ticks == 40
     assert cfg.bc_aux_include_spell_micro_drills is True
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v19.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v19"
+    assert "H_dual_ability_economy" in cfg.bc_aux_micro_drill_categories
+    assert "eq_spell_finish_low_tower" in cfg.bc_aux_targeted_micro_drill_ids
+    assert cfg.bc_aux_targeted_micro_drill_repeats == 2
+    assert cfg.bc_aux_el_relabel_interval == 50
+    assert cfg.bc_aux_el_relabel_episodes == 8
+    assert cfg.bc_aux_el_relabel_chunks == 24
+    assert cfg.bc_aux_el_relabel_horizon_ticks == 30
+    assert cfg.bc_aux_el_relabel_stride == 2
+    assert cfg.bc_aux_el_relabel_max_candidates == 4
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v20.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v20"
     assert cfg.force_opening_play is False
     assert cfg.force_opening_play_until_update == 0
+    assert cfg.high_elixir_wait_min_elixir == pytest.approx(9.85)
+    assert cfg.high_elixir_wait_empty_board_min_elixir == pytest.approx(9.90)
     assert cfg.reward.beta_hp == pytest.approx(0.25)
-    assert cfg.reward.lambda_high_elixir_wait == pytest.approx(0.030)
-    assert cfg.high_elixir_play_margin_coef == pytest.approx(0.10)
-    assert cfg.high_elixir_play_min_elixir == pytest.approx(0.97)
+    assert cfg.reward.lambda_high_elixir_wait == pytest.approx(0.018)
+    assert cfg.high_elixir_play_margin_coef == pytest.approx(0.04)
+    assert cfg.high_elixir_play_min_elixir == pytest.approx(0.985)
+    assert cfg.high_elixir_empty_board_min_elixir == pytest.approx(0.990)
     assert cfg.high_elixir_play_margin == pytest.approx(1.0)
     assert cfg.det_eval_seed == 20_000
     assert cfg.det_eval_everlight_episodes == 24
@@ -3241,27 +3257,28 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
         assert "det_wr_everlight_raw" in det_res
         assert 0.0 <= det_res["det_wait10_rate"] <= 1.0
 
-    # Verify v19 YAML config values
-    v19_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
-    assert v19_cfg.ema_decay == pytest.approx(0.985)
-    assert v19_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
-    assert v19_cfg.bc_aux_coef_end == pytest.approx(0.002)
-    assert v19_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
-    assert v19_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
-    assert v19_cfg.bc_aux_sil_awr_unit_mean is True
-    assert v19_cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.40)
-    assert v19_cfg.bc_aux_max_chunks == 64
-    assert v19_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
-    assert v19_cfg.det_eval_wait10_hard_gate is False
-    assert v19_cfg.det_eval_log_raw_everlight is True
-    assert v19_cfg.det_eval_on_wall_stop is True
-    assert v19_cfg.max_wall_minutes == pytest.approx(690.0)
-    assert v19_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v19"
-    assert v19_cfg.bc_cache_aux_name == "bc_aux_chunks_v19.pt"
+    # Verify v20 YAML config values
+    v20_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
+    assert v20_cfg.ema_decay == pytest.approx(0.985)
+    assert v20_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
+    assert v20_cfg.bc_aux_coef_end == pytest.approx(0.002)
+    assert v20_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
+    assert v20_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
+    assert v20_cfg.bc_aux_sil_awr_unit_mean is True
+    assert v20_cfg.bc_aux_sil_spell_quota == pytest.approx(0.25)
+    assert v20_cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.40)
+    assert v20_cfg.bc_aux_max_chunks == 64
+    assert v20_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert v20_cfg.det_eval_wait10_hard_gate is False
+    assert v20_cfg.det_eval_log_raw_everlight is True
+    assert v20_cfg.det_eval_on_wall_stop is True
+    assert v20_cfg.max_wall_minutes == pytest.approx(690.0)
+    assert v20_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v20"
+    assert v20_cfg.bc_cache_aux_name == "bc_aux_chunks_v20.pt"
 
 
 def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: Path) -> None:
-    """Verify v19 clean @10 tracking, HEW >=1 non-pending, SIL quota, margin loss, & TPU Java guard."""
+    """Verify v19 clean @10 tracking, HEW non-pending, SIL quota, margin loss, & TPU guard."""
     import shutil
     from collections import deque
     from unittest.mock import patch
@@ -3486,6 +3503,344 @@ def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: P
     ):
         _tpu_ensure_java_21()
         assert mock_run.call_count == 2
+
+
+def test_v20_factored_mirror_spell_sil_opening_exempt_and_el_relabel(tmp_path: Path) -> None:
+    """Verify v20 factored mirror avg, SIL spell quota, opening exempt, drills, & EL relabel."""
+    from collections import deque
+    from unittest.mock import patch
+
+    from crforge_env import ScriptedBot
+
+    from eval.gauntlet import _factored_mirror_avg_probs, _greedy_from_factored_probs
+    from models.action_heads import ActionDist
+    from sim.action_space import FIRST_ABILITY_ACTION, HAND_SLOTS, NUM_TILES
+    from sim.crforge_env import CrforgeVecEnv, EnvConfig
+    from sim.deck_pool import HOG_26_EQ
+    from training.bc_warmstart import (
+        collect_onpolicy_el_loss_d1_aux_chunks,
+        collect_spell_micro_drill_aux_chunks,
+    )
+
+    # 1. Factored mirror averaging prevents P(play)/entropy dilution from flipping slot preference
+    class _DummyHead:
+        def _log_probs(self, dist: ActionDist):
+            from models.action_heads import _masked_log_softmax
+
+            lp_t, _ = _masked_log_softmax(dist.type_logits, dist.type_mask, dim=-1)
+            lp_s, _ = _masked_log_softmax(dist.slot_logits, dist.slot_mask, dim=-1)
+            lp_tl, _ = _masked_log_softmax(dist.tile_logits, dist.tile_mask, dim=-1)
+            return lp_t, lp_s, lp_tl
+
+    t_m = torch.tensor([[True, True, False, False]])
+    s_m = torch.tensor([[True, True, False, False]])
+    tl_m = torch.ones((1, HAND_SLOTS, NUM_TILES), dtype=torch.bool)
+    # Slot 0 (spell) has higher slot prob than Slot 1 (troop) in both twins,
+    # even though twin0 prefers WAIT and Slot 1 has a sharper single tile.
+    tl_0 = torch.full((1, HAND_SLOTS, NUM_TILES), -2.0)
+    tl_0[0, 1, 100] = 6.0
+    tl_1 = torch.full((1, HAND_SLOTS, NUM_TILES), -2.0)
+    tl_1[0, 1, 100] = 6.0
+    d0 = ActionDist(
+        type_logits=torch.tensor([[2.0, 0.0, 0.0, 0.0]]),
+        slot_logits=torch.tensor([[1.0, 0.5, 0.0, 0.0]]),
+        tile_logits=tl_0,
+        type_mask=t_m,
+        slot_mask=s_m,
+        tile_mask=tl_m,
+    )
+    d1 = ActionDist(
+        type_logits=torch.tensor([[0.0, 3.0, 0.0, 0.0]]),
+        slot_logits=torch.tensor([[1.0, 0.5, 0.0, 0.0]]),
+        tile_logits=tl_1,
+        type_mask=t_m,
+        slot_mask=s_m,
+        tile_mask=tl_m,
+    )
+    p_ty, p_sl, p_tl = _factored_mirror_avg_probs(_DummyHead(), d0, d1)
+    assert float(p_sl[0, 0]) > float(p_sl[0, 1])
+    act_mir = int(_greedy_from_factored_probs(p_ty, p_sl, p_tl, t_m, s_m, tl_m).item())
+    assert 1 <= act_mir < 1 + NUM_TILES  # picks slot 0 (spell), not slot 1
+
+    # 2. CrforgeVecEnv empty-board HEW exemption (9.85 non-empty vs 9.90 empty)
+    env = CrforgeVecEnv(
+        EnvConfig(
+            num_envs=1,
+            threads=1,
+            decision_ticks=10,
+            fast_chain_ticks=1,
+            max_fast_chain=3,
+            force_opening_play=False,
+            high_elixir_wait_min_elixir=9.85,
+            high_elixir_wait_empty_board_min_elixir=9.90,
+        )
+    )
+    try:
+        env.reset_from_pool(seed=202, own_deck=HOG_26_EQ, mirror_prob=1.0)
+        elx_idx = env.schema.header["elixir"][0]
+        pend_idx = env.schema.header["pending_count"][0]
+        elx_scale = float(env.schema.scales.get("elixir_scale", 10_000))
+        saw_no_hew_band = False
+        saw_hew_above_990 = False
+        for _ in range(360):
+            obs_b = env.observations[0, 0]
+            elx_v = float(obs_b[elx_idx]) / elx_scale
+            pend_v = int(obs_b[pend_idx])
+            is_empty = env._is_board_empty(obs_b)
+            res = env.step(np.zeros((1, 2), dtype=np.int32))
+            if is_empty and pend_v == 0 and res.high_elixir_wait is not None:
+                if 9.85 <= elx_v < 9.90:
+                    assert float(res.high_elixir_wait[0, 0]) == 0.0
+                    saw_no_hew_band = True
+                elif elx_v >= 9.90 and float(res.high_elixir_wait[0, 0]) > 0.0:
+                    saw_hew_above_990 = True
+                    break
+        assert saw_no_hew_band and saw_hew_above_990
+    finally:
+        env.close()
+
+    # 3. Dedicated bc_aux_sil_spell_quota + empty-board margin exemption + ability drill type_nll
+    mcfg = DilatedResNetGRUConfig.smoke()
+    mcfg.wait_bias = 4.0
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v20_unit"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=16,
+        total_updates=1,
+        num_minibatches=1,
+        update_epochs=1,
+        bc_aux_coef=0.01,
+        bc_aux_batch_chunks=4,
+        bc_aux_burn_in=4,
+        bc_aux_type_weight=0.10,
+        bc_aux_type_high_elixir_only=True,
+        bc_aux_type_min_elixir=0.90,
+        bc_aux_sil_enabled=True,
+        bc_aux_sil_spell_quota=0.25,
+        bc_aux_sil_spell_wb_quota=0.40,
+        high_elixir_play_margin_coef=0.05,
+        high_elixir_play_min_elixir=0.985,
+        high_elixir_empty_board_min_elixir=0.990,
+        high_elixir_play_margin=1.0,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        # 3a. Spell SIL chunk protected against wb-only eviction when n_sp <= ceil(0.25*4)=1
+        dq: deque[dict[str, np.ndarray]] = deque(maxlen=4)
+        sp_ch = {
+            "actions": np.zeros(16, dtype=np.int64),
+            "is_spell_play": np.zeros(16, dtype=bool),
+            "is_wincon_bldg_play": np.zeros(16, dtype=bool),
+        }
+        sp_ch["is_spell_play"][10] = True
+        wb_ch = {
+            "actions": np.zeros(16, dtype=np.int64),
+            "is_spell_play": np.zeros(16, dtype=bool),
+            "is_wincon_bldg_play": np.zeros(16, dtype=bool),
+        }
+        wb_ch["is_wincon_bldg_play"][10] = True
+        learner._append_sil_chunk_stratified(dq, sp_ch, eff_burn_in=4)
+        for _ in range(6):
+            learner._append_sil_chunk_stratified(
+                dq, {k: np.array(v, copy=True) for k, v in wb_ch.items()}, eff_burn_in=4
+            )
+        assert sum(1 for ch in dq if bool(ch["is_spell_play"].any())) >= 1
+
+        learner._bc_aux_chunks = []
+        learner._sil_everlight_chunks.clear()
+        learner._sil_mirror_chunks.clear()
+        learner._sil_everlight_chunks.append(dict(sp_ch))
+        for _ in range(9):
+            learner._sil_everlight_chunks.append(
+                {k: np.array(v, copy=True) for k, v in wb_ch.items()}
+            )
+        sampled = learner._sample_bc_aux_chunks(4)
+        assert sum(1 for ch in sampled if bool(ch["is_spell_play"].any())) >= 1
+
+        # 3b. Empty board at 0.987 produces zero hi_margin_loss gradient; occupied or 0.995 does
+        n_seq, seq_t = 2, 4
+        g_base = torch.zeros((n_seq, seq_t, 110), dtype=torch.float32)
+        g_base[:, :, 7] = 0.987
+        grid_empty = torch.zeros((n_seq, seq_t, 24, 32, 18), dtype=torch.float32)
+        gpu_mb: dict[str, torch.Tensor] = {
+            "grid_base": grid_empty,
+            "grid_friendly_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "grid_enemy_ids": torch.zeros((n_seq, seq_t, 32, 18), dtype=torch.int64),
+            "global_scalars": g_base,
+            "hand_meta": torch.zeros((n_seq, seq_t, 4, 6), dtype=torch.float32),
+            "hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "ability_champ_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "enemy_seen_ids": torch.zeros((n_seq, seq_t, 8), dtype=torch.int64),
+            "enemy_seen_meta": torch.zeros((n_seq, seq_t, 8, 10), dtype=torch.float32),
+            "priv_scalars": torch.zeros((n_seq, seq_t, 81), dtype=torch.float32),
+            "priv_hand_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_next_id": torch.ones((n_seq, seq_t), dtype=torch.int64),
+            "priv_queue_ids": torch.ones((n_seq, seq_t, 4), dtype=torch.int64),
+            "priv_deck_ids": torch.ones((n_seq, seq_t, 8), dtype=torch.int64),
+            "priv_ability_ids": torch.zeros((n_seq, seq_t, 2), dtype=torch.int64),
+            "type_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "slot_mask": torch.ones((n_seq, seq_t, 4), dtype=torch.bool),
+            "tile_mask": torch.ones((n_seq, seq_t, 4, NUM_TILES), dtype=torch.bool),
+            "actions": torch.zeros((n_seq, seq_t), dtype=torch.int64),
+            "old_values_full": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages_slot": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "advantages_tile": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "returns": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "valid": torch.ones((n_seq, seq_t), dtype=torch.float32),
+            "outcome_target": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "outcome_mask": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "dones_gru": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "hx0": torch.zeros((n_seq, mcfg.gru_dim), dtype=torch.float32),
+            "old_lp_type": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "old_lp_slot": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+            "old_lp_tile": torch.zeros((n_seq, seq_t), dtype=torch.float32),
+        }
+        learner.model.train()
+        learner.optimizer.zero_grad(set_to_none=True)
+        learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.arange(n_seq),
+            loss_weight=1.0,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+        )
+        grad_empty_0987 = float(learner.model.action_head.type_head.bias.grad.abs().sum().item())
+        assert grad_empty_0987 == pytest.approx(0.0, abs=1e-7)
+
+        grid_occ = grid_empty.clone()
+        grid_occ[:, :, 0, 10, 8] = 0.25
+        gpu_mb["grid_base"] = grid_occ
+        learner.optimizer.zero_grad(set_to_none=True)
+        learner._ppo_microbatch_backward(
+            gpu_mb,
+            np.arange(n_seq),
+            loss_weight=1.0,
+            bc_kl_coef=0.0,
+            ent_coef=0.0,
+            apply_mir_kl=False,
+            freeze_type=False,
+            freeze_slot=False,
+            freeze_tile=False,
+            frozen_bc_kl_coef=0.0,
+        )
+        grad_occ_0987 = float(learner.model.action_head.type_head.bias.grad.abs().sum().item())
+        assert grad_occ_0987 > 0.0
+
+        # 3c. Micro-drill collector retains ability-only drills + repeats + type_nll supervision
+        drill_chunks = collect_spell_micro_drill_aux_chunks(
+            learner.encoder,
+            seq_len=32,
+            burn_in=8,
+            drill_categories=(),
+            targeted_drill_ids=(
+                "eq_spell_finish_low_tower",
+                "mighty_miner_latest_copy_ability_retarget",
+                "dual_ability_champion_plus_hero_control",
+            ),
+            targeted_drill_repeats=2,
+            install=learner.env.install_dir,
+            tables=learner.env.tables_dir,
+            seed=77,
+        )
+        assert len(drill_chunks) == 6
+        assert all(bool(ch["is_micro_drill"].all()) for ch in drill_chunks)
+        assert any(bool((ch["actions"] >= FIRST_ABILITY_ACTION).any()) for ch in drill_chunks)
+
+        # Force low elixir on drill chunks and verify _compute_bc_aux_loss supervises type_head
+        low_elx_drills = []
+        for ch in drill_chunks:
+            ch2 = {k: np.array(v, copy=True) for k, v in ch.items()}
+            ch2["global_scalars"][:, 7] = 0.40
+            low_elx_drills.append(ch2)
+        learner._bc_aux_chunks = low_elx_drills
+        learner._sil_everlight_chunks.clear()
+        learner._sil_mirror_chunks.clear()
+        learner.optimizer.zero_grad(set_to_none=True)
+        aux_loss = learner._compute_bc_aux_loss()
+        aux_loss.backward()
+        assert learner.model.action_head.type_head.bias.grad is not None
+        assert float(learner.model.action_head.type_head.bias.grad.abs().sum().item()) > 0.0
+
+        # 4. On-policy losing EL relabeling + _refresh_el_relabel_bc_aux preserving drills
+        class _StubElOpp:
+            def __init__(self) -> None:
+                self._bot = ScriptedBot().bind(learner.env.vb)
+                self.firstlight_dir = None
+
+            def start_session(self, sid, adapter, obs, mask) -> None:
+                pass
+
+            def step_batch(self, items, sample=False):
+                rng = np.random.default_rng(1)
+                return [int(self._bot(obs, mask, rng)) for _, _, obs, mask in items]
+
+            def end_session(self, sid) -> None:
+                pass
+
+        with patch(
+            "teachers.fl_royale_adapter.CrforgeToFirstLightAdapter",
+            return_value=object(),
+        ):
+            rel_chunks, rel_stats = collect_onpolicy_el_loss_d1_aux_chunks(
+                learner.model,
+                learner.encoder,
+                _StubElOpp(),
+                object(),
+                learner.device,
+                num_episodes=2,
+                max_chunks=4,
+                seq_len=16,
+                burn_in=4,
+                horizon_ticks=5,
+                max_candidates=2,
+                relabel_stride=4,
+                threads=1,
+                seed=99,
+            )
+            assert rel_stats["episodes"] == 2
+            assert rel_stats["losses"] >= 1
+            assert len(rel_chunks) >= 1
+            assert all(bool(ch["is_el_relabel"].all()) for ch in rel_chunks)
+
+            learner._prestarted_everlight = _StubElOpp()
+            learner._fl_catalog = object()
+            learner._bc_aux_chunks = [
+                {
+                    **{k: np.array(v[:16], copy=True) for k, v in drill_chunks[0].items()},
+                    "is_micro_drill": np.ones(16, dtype=bool),
+                }
+            ]
+            learner.config.bc_aux_max_chunks = 6
+            learner.config.bc_aux_el_relabel_episodes = 2
+            learner.config.bc_aux_el_relabel_chunks = 4
+            learner.config.bc_aux_el_relabel_horizon_ticks = 5
+            learner.config.bc_aux_el_relabel_stride = 4
+            learner.config.bc_aux_el_relabel_max_candidates = 2
+            n_added = learner._refresh_el_relabel_bc_aux(save_and_sync=False)
+            assert n_added >= 1
+            assert any(
+                bool(ch.get("is_micro_drill", np.zeros(1, dtype=bool)).any())
+                for ch in learner._bc_aux_chunks
+            )
+            assert any(
+                bool(ch.get("is_el_relabel", np.zeros(1, dtype=bool)).any())
+                for ch in learner._bc_aux_chunks
+            )
+            learner._prestarted_everlight = None
+
 
 
 

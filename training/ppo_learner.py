@@ -56,6 +56,7 @@ from .bc_warmstart import (
     _COMPACT_DTYPES,
     _RUNTIME_DTYPES,
     BCWarmstartConfig,
+    collect_onpolicy_el_loss_d1_aux_chunks,
     collect_spell_micro_drill_aux_chunks,
     collect_targeted_d1_aux_chunks,
     train_bc_warmstart,
@@ -113,6 +114,8 @@ class PPOConfig:
     force_opening_play_until_update: int = 0
     opening_trigger_elixir: float = 9.5
     opening_cycle_max_cost: int = 3
+    high_elixir_wait_min_elixir: float = 9.7
+    high_elixir_wait_empty_board_min_elixir: float = 9.7
     extra_delay_enabled: bool = False
     extra_delay_min_ticks: int = 3
     extra_delay_max_ticks: int = 7
@@ -191,6 +194,14 @@ class PPOConfig:
     bc_aux_micro_drill_categories: list[str] = field(
         default_factory=lambda: ["B_barb_barrel", "F_hog_eq_offense"]
     )
+    bc_aux_targeted_micro_drill_ids: list[str] = field(default_factory=list)
+    bc_aux_targeted_micro_drill_repeats: int = 1
+    bc_aux_el_relabel_interval: int = 0
+    bc_aux_el_relabel_episodes: int = 8
+    bc_aux_el_relabel_chunks: int = 24
+    bc_aux_el_relabel_horizon_ticks: int = 30
+    bc_aux_el_relabel_stride: int = 2
+    bc_aux_el_relabel_max_candidates: int = 4
     bc_aux_d0_spell_quota: float = 0.50
     bc_aux_d0_wb_quota: float = 0.25
     bc_aux_d0_ability_quota: float = 0.25
@@ -210,6 +221,7 @@ class PPOConfig:
     bc_aux_sil_awr_beta: float = 1.0
     bc_aux_sil_awr_max_weight: float = 5.0
     bc_aux_sil_awr_unit_mean: bool = True
+    bc_aux_sil_spell_quota: float = 0.0
     bc_aux_sil_spell_wb_quota: float = 0.0
     mask_critic_opp_tier: bool = False
 
@@ -251,6 +263,7 @@ class PPOConfig:
     pg_tile_weight: float = 0.60
     high_elixir_play_margin_coef: float = 0.0
     high_elixir_play_min_elixir: float = 0.985
+    high_elixir_empty_board_min_elixir: float = 0.990
     high_elixir_play_margin: float = 0.85
     target_kl: float = 0.02
     weight_decay: float = 0.0
@@ -1280,6 +1293,10 @@ class RecurrentPPOLearner:
             force_opening_play=config.force_opening_play,
             opening_trigger_elixir=config.opening_trigger_elixir,
             opening_cycle_max_cost=config.opening_cycle_max_cost,
+            high_elixir_wait_min_elixir=config.high_elixir_wait_min_elixir,
+            high_elixir_wait_empty_board_min_elixir=(
+                config.high_elixir_wait_empty_board_min_elixir
+            ),
             delay=DelayWrapperConfig(
                 enabled=config.extra_delay_enabled,
                 min_ticks=config.extra_delay_min_ticks,
@@ -1611,6 +1628,12 @@ class RecurrentPPOLearner:
                                         burn_in=int(self.config.bc_aux_burn_in),
                                         drill_categories=tuple(
                                             self.config.bc_aux_micro_drill_categories
+                                        ),
+                                        targeted_drill_ids=tuple(
+                                            self.config.bc_aux_targeted_micro_drill_ids
+                                        ),
+                                        targeted_drill_repeats=int(
+                                            self.config.bc_aux_targeted_micro_drill_repeats
                                         ),
                                         install=self.env.install_dir,
                                         tables=self.env.tables_dir,
@@ -2078,6 +2101,16 @@ class RecurrentPPOLearner:
         self._restored_frozen_bc_state = None
         if self.config.mirror_kl_coef > 0.0:
             self.mir_hx = self.model.init_hidden(self.num_seats, self.device)
+        if (
+            self.update_step == 0
+            and bc_aux_enabled
+            and int(self.config.bc_aux_el_relabel_interval) > 0
+            and not any(
+                bool(ch.get("is_el_relabel", np.zeros(1, dtype=bool)).any())
+                for ch in self._bc_aux_chunks
+            )
+        ):
+            self._refresh_el_relabel_bc_aux(save_and_sync=True)
         self._initialized = True
 
     def _update_ema(self) -> None:
@@ -2488,6 +2521,11 @@ class RecurrentPPOLearner:
         return added_counts[0], added_counts[1]
 
     @staticmethod
+    def _is_sil_chunk_spell(chunk: dict[str, np.ndarray], eff_burn_in: int) -> bool:
+        b = min(max(0, int(eff_burn_in)), max(0, len(chunk.get("actions", ())) // 2))
+        return "is_spell_play" in chunk and bool(chunk["is_spell_play"][b:].any())
+
+    @staticmethod
     def _is_sil_chunk_priority(chunk: dict[str, np.ndarray], eff_burn_in: int) -> bool:
         b = min(max(0, int(eff_burn_in)), max(0, len(chunk.get("actions", ())) // 2))
         has_sp = "is_spell_play" in chunk and bool(chunk["is_spell_play"][b:].any())
@@ -2500,25 +2538,183 @@ class RecurrentPPOLearner:
         chunk: dict[str, np.ndarray],
         eff_burn_in: int,
     ) -> None:
-        """Append to SIL pool while protecting spell/wincon/building chunks from cycle eviction."""
-        if (
-            float(self.config.bc_aux_sil_spell_wb_quota) > 0.0
-            and pool_dq.maxlen is not None
-            and len(pool_dq) >= pool_dq.maxlen
-            and not self._is_sil_chunk_priority(chunk, eff_burn_in)
-            and self._is_sil_chunk_priority(pool_dq[0], eff_burn_in)
-        ):
-            evict_idx = next(
-                (
-                    idx
-                    for idx, item in enumerate(pool_dq)
-                    if not self._is_sil_chunk_priority(item, eff_burn_in)
-                ),
-                None,
-            )
-            if evict_idx is not None:
-                del pool_dq[evict_idx]
+        """Append to SIL pool while protecting spell and wincon/bldg chunks from eviction."""
+        if pool_dq.maxlen is not None and len(pool_dq) >= pool_dq.maxlen:
+            sp_q = float(np.clip(self.config.bc_aux_sil_spell_quota, 0.0, 1.0))
+            wb_q = float(np.clip(self.config.bc_aux_sil_spell_wb_quota, 0.0, 1.0))
+            min_sp = int(math.ceil(sp_q * float(pool_dq.maxlen))) if sp_q > 0.0 else 0
+            if (
+                min_sp > 0
+                and not self._is_sil_chunk_spell(chunk, eff_burn_in)
+                and self._is_sil_chunk_spell(pool_dq[0], eff_burn_in)
+            ):
+                n_sp = sum(1 for item in pool_dq if self._is_sil_chunk_spell(item, eff_burn_in))
+                if n_sp <= min_sp:
+                    evict_idx = next(
+                        (
+                            idx
+                            for idx, item in enumerate(pool_dq)
+                            if not self._is_sil_chunk_priority(item, eff_burn_in)
+                        ),
+                        None,
+                    )
+                    if evict_idx is None:
+                        evict_idx = next(
+                            (
+                                idx
+                                for idx, item in enumerate(pool_dq)
+                                if not self._is_sil_chunk_spell(item, eff_burn_in)
+                            ),
+                            None,
+                        )
+                    if evict_idx is not None:
+                        del pool_dq[evict_idx]
+            elif (
+                wb_q > 0.0
+                and not self._is_sil_chunk_priority(chunk, eff_burn_in)
+                and self._is_sil_chunk_priority(pool_dq[0], eff_burn_in)
+            ):
+                evict_idx = next(
+                    (
+                        idx
+                        for idx, item in enumerate(pool_dq)
+                        if not self._is_sil_chunk_priority(item, eff_burn_in)
+                    ),
+                    None,
+                )
+                if evict_idx is not None:
+                    del pool_dq[evict_idx]
         pool_dq.append(chunk)
+
+    def _refresh_el_relabel_bc_aux(self, *, save_and_sync: bool = True) -> int:
+        """Refresh `bc_aux` pool with on-policy `SearchTeacher(d=1)` losing-EL chunks."""
+        el_relabel_chunks_n = int(self.config.bc_aux_el_relabel_chunks)
+        el_relabel_eps_n = int(self.config.bc_aux_el_relabel_episodes)
+        el_opp = self._prestarted_everlight or self._opp_callables.get("everlight")
+        if el_opp is None or el_relabel_chunks_n <= 0 or el_relabel_eps_n <= 0:
+            return 0
+        aux_cache_name = str(self.config.bc_cache_aux_name or "bc_aux_chunks.pt")
+        aux_cache_path = self.out_dir / aux_cache_name
+        new_cnt = 0
+        rebuilt = False
+        if self.is_main_process:
+            t0 = time.time()
+            eval_m = self.ema_model if self.ema_model is not None else self.model
+            new_chunks, stats = collect_onpolicy_el_loss_d1_aux_chunks(
+                eval_m,
+                self.encoder,
+                el_opp,
+                self._fl_catalog,
+                self.device,
+                num_episodes=el_relabel_eps_n,
+                max_chunks=el_relabel_chunks_n,
+                seq_len=int(self.config.seq_len),
+                burn_in=int(self.config.bc_aux_burn_in),
+                decision_ticks=int(self.config.decision_ticks),
+                fast_chain_ticks=int(self.config.fast_chain_ticks),
+                max_fast_chain=int(self.config.max_fast_chain),
+                level=int(self.config.level),
+                tower_level=int(self.config.tower_level),
+                horizon_ticks=int(self.config.bc_aux_el_relabel_horizon_ticks),
+                max_candidates=int(self.config.bc_aux_el_relabel_max_candidates),
+                relabel_stride=int(self.config.bc_aux_el_relabel_stride),
+                spell_quota_frac=float(self.config.bc_aux_d1_spell_quota),
+                wincon_bldg_quota_frac=float(self.config.bc_aux_d1_wb_quota),
+                ability_quota_frac=float(self.config.bc_aux_d1_ability_quota),
+                use_amp=self.use_amp,
+                threads=max(1, min(4, int(self.config.threads))),
+                seed=int(self.config.det_eval_seed) + 5000 + int(self.update_step) * 97,
+                install=self.env.install_dir,
+                tables=self.env.tables_dir,
+            )
+            new_cnt = len(new_chunks)
+            if new_chunks:
+                drill_chunks = [
+                    ch
+                    for ch in self._bc_aux_chunks
+                    if bool(ch.get("is_micro_drill", np.zeros(1, dtype=bool)).any())
+                ]
+                static_chunks = [
+                    ch
+                    for ch in self._bc_aux_chunks
+                    if not bool(ch.get("is_micro_drill", np.zeros(1, dtype=bool)).any())
+                    and not bool(ch.get("is_el_relabel", np.zeros(1, dtype=bool)).any())
+                ]
+                max_ch_cap = int(self.config.bc_aux_max_chunks)
+                if max_ch_cap > 0:
+                    keep_static = max(0, max_ch_cap - len(drill_chunks) - len(new_chunks))
+                    merged = (drill_chunks + static_chunks[:keep_static] + new_chunks)[:max_ch_cap]
+                else:
+                    merged = drill_chunks + static_chunks + new_chunks
+                self._bc_aux_chunks = merged
+                rebuilt = True
+                if save_and_sync:
+                    torch.save(self._bc_aux_chunks, aux_cache_path)
+                    if self.syncer is not None:
+                        self.syncer.sync_auxiliary_file(aux_cache_path, aux_cache_name)
+            print(
+                f"[PPO] el_relabel bc_aux upd={self.update_step}: "
+                f"losses={stats['losses']}/{stats['episodes']} new_chunks={new_cnt} "
+                f"total_aux={len(self._bc_aux_chunks)} ({time.time() - t0:.1f}s)",
+                flush=True,
+            )
+        if self.is_distributed:
+            payload = [rebuilt, new_cnt]
+            torch_dist.broadcast_object_list(payload, src=0)
+            rebuilt = bool(payload[0])
+            new_cnt = int(payload[1])
+            torch_dist.barrier()
+            if rebuilt and not self.is_main_process and aux_cache_path.is_file():
+                try:
+                    self._bc_aux_chunks = list(
+                        torch.load(aux_cache_path, map_location="cpu", weights_only=False)
+                    )
+                except Exception:
+                    pass
+        bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
+            self.config.bc_aux_coef_end is not None
+            and float(self.config.bc_aux_coef_end) > 0.0
+        )
+        has_aux_local = int(
+            bc_aux_enabled
+            and (
+                len(self._bc_aux_chunks) > 0
+                or (
+                    bool(self.config.bc_aux_sil_enabled)
+                    and (
+                        len(self._sil_everlight_chunks) > 0
+                        or len(self._sil_mirror_chunks) > 0
+                    )
+                )
+            )
+        )
+        if self.is_distributed:
+            aux_t = torch.tensor([has_aux_local], dtype=torch.int32, device=self.device)
+            op = (
+                torch_dist.ReduceOp.MAX
+                if bool(self.config.bc_aux_sil_enabled)
+                else torch_dist.ReduceOp.MIN
+            )
+            torch_dist.all_reduce(aux_t, op=op)
+            has_aux_local = int(aux_t.item())
+        self._has_bc_aux = has_aux_local > 0
+        return new_cnt
+
+    def _maybe_refresh_el_relabel_bc_aux(self, target_updates: int) -> None:
+        interval = int(self.config.bc_aux_el_relabel_interval)
+        if (
+            interval <= 0
+            or (self.update_step % interval) != 0
+            or self.update_step >= target_updates
+        ):
+            return
+        bc_aux_enabled = float(self.config.bc_aux_coef) > 0.0 or (
+            self.config.bc_aux_coef_end is not None
+            and float(self.config.bc_aux_coef_end) > 0.0
+        )
+        if not bc_aux_enabled:
+            return
+        self._refresh_el_relabel_bc_aux(save_and_sync=True)
 
     def _sample_bc_aux_chunks(self, b_aux: int) -> list[dict[str, np.ndarray]]:
         """Sample up to `b_aux` chunks across static `d1` and online SIL pools."""
@@ -2562,6 +2758,7 @@ class RecurrentPPOLearner:
             add = min(rem, len(static_pool) - n_static)
             n_static += add
 
+        sil_spell_quota = float(np.clip(self.config.bc_aux_sil_spell_quota, 0.0, 1.0))
         sil_prio_quota = float(np.clip(self.config.bc_aux_sil_spell_wb_quota, 0.0, 1.0))
         sampled: list[dict[str, np.ndarray]] = []
         for pool, cnt, is_sil_pool in (
@@ -2570,7 +2767,7 @@ class RecurrentPPOLearner:
             (static_pool, n_static, False),
         ):
             if cnt > 0 and pool:
-                if is_sil_pool and sil_prio_quota > 0.0:
+                if is_sil_pool and (sil_spell_quota > 0.0 or sil_prio_quota > 0.0):
                     spell_idxs: list[int] = []
                     wb_only_idxs: list[int] = []
                     for idx_p, ch in enumerate(pool):
@@ -2586,20 +2783,51 @@ class RecurrentPPOLearner:
                             spell_idxs.append(idx_p)
                         elif has_wb:
                             wb_only_idxs.append(idx_p)
-                    n_prio = min(cnt, int(math.ceil(sil_prio_quota * float(cnt))))
+                    n_sp_req = (
+                        min(cnt, int(math.ceil(sil_spell_quota * float(cnt))))
+                        if sil_spell_quota > 0.0
+                        else 0
+                    )
+                    n_prio = max(
+                        n_sp_req,
+                        min(cnt, int(math.ceil(sil_prio_quota * float(cnt)))),
+                    )
                     chosen_idxs: list[int] = []
-                    if n_prio > 0 and spell_idxs:
-                        take_sp = min(n_prio, len(spell_idxs))
-                        chosen_idxs.extend(
-                            int(x)
-                            for x in self.rng.choice(spell_idxs, size=take_sp, replace=False)
-                        )
-                    if len(chosen_idxs) < n_prio and wb_only_idxs:
-                        take_wb = min(n_prio - len(chosen_idxs), len(wb_only_idxs))
-                        chosen_idxs.extend(
-                            int(x)
-                            for x in self.rng.choice(wb_only_idxs, size=take_wb, replace=False)
-                        )
+                    if sil_spell_quota > 0.0:
+                        if n_sp_req > 0 and spell_idxs:
+                            take_sp = min(n_sp_req, len(spell_idxs))
+                            chosen_idxs.extend(
+                                int(x)
+                                for x in self.rng.choice(spell_idxs, size=take_sp, replace=False)
+                            )
+                        if len(chosen_idxs) < n_prio and wb_only_idxs:
+                            take_wb = min(n_prio - len(chosen_idxs), len(wb_only_idxs))
+                            chosen_idxs.extend(
+                                int(x)
+                                for x in self.rng.choice(wb_only_idxs, size=take_wb, replace=False)
+                            )
+                        if len(chosen_idxs) < n_prio and len(spell_idxs) > n_sp_req:
+                            chosen_set = set(chosen_idxs)
+                            rem_sp = [i for i in spell_idxs if i not in chosen_set]
+                            if rem_sp:
+                                take_sp2 = min(n_prio - len(chosen_idxs), len(rem_sp))
+                                chosen_idxs.extend(
+                                    int(x)
+                                    for x in self.rng.choice(rem_sp, size=take_sp2, replace=False)
+                                )
+                    else:
+                        if n_prio > 0 and spell_idxs:
+                            take_sp = min(n_prio, len(spell_idxs))
+                            chosen_idxs.extend(
+                                int(x)
+                                for x in self.rng.choice(spell_idxs, size=take_sp, replace=False)
+                            )
+                        if len(chosen_idxs) < n_prio and wb_only_idxs:
+                            take_wb = min(n_prio - len(chosen_idxs), len(wb_only_idxs))
+                            chosen_idxs.extend(
+                                int(x)
+                                for x in self.rng.choice(wb_only_idxs, size=take_wb, replace=False)
+                            )
                     if len(chosen_idxs) < cnt:
                         chosen_set = set(chosen_idxs)
                         rem_pool = [i for i in range(len(pool)) if i not in chosen_set]
@@ -2639,6 +2867,7 @@ class RecurrentPPOLearner:
         sel_wb: list[np.ndarray] = []
         sel_awr: list[np.ndarray] = []
         sel_is_sil: list[np.ndarray] = []
+        sel_is_drill: list[np.ndarray] = []
         has_stratified = True
         for ch in chosen_chunks:
             obs_d = {
@@ -2666,6 +2895,10 @@ class RecurrentPPOLearner:
             else:
                 sel_awr.append(np.ones_like(ch["valid"], dtype=np.float32))
                 sel_is_sil.append(np.zeros_like(ch["valid"], dtype=bool))
+            if "is_micro_drill" in ch:
+                sel_is_drill.append(np.asarray(ch["is_micro_drill"], dtype=bool))
+            else:
+                sel_is_drill.append(np.zeros_like(ch["valid"], dtype=bool))
 
         aux_obs: dict[str, torch.Tensor] = {}
         for k in _ACTOR_OBS_KEYS:
@@ -2712,6 +2945,11 @@ class RecurrentPPOLearner:
             .to(self.device)
             .reshape(-1)
         )
+        aux_is_drill = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_is_drill, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
 
         aux_hx = self.model.init_hidden(b_aux, self.device)
         with torch.autocast(device_type=self.device.type, enabled=self.use_amp):
@@ -2737,6 +2975,7 @@ class RecurrentPPOLearner:
                 torch.ones_like(lp_t),
             )
         is_play = aux_valid & (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
+        is_ab_act = aux_valid & (aux_acts >= FIRST_ABILITY_ACTION)
         if bool(self.config.bc_aux_sil_awr_unit_mean):
             sil_play = is_play & aux_is_sil & (aux_awr > 0.0)
             if bool(sil_play.any()):
@@ -2748,11 +2987,14 @@ class RecurrentPPOLearner:
             if bool(self.config.bc_aux_type_high_elixir_only):
                 g_aux = aux_obs["global_scalars"].reshape(-1, aux_obs["global_scalars"].shape[-1])
                 no_pending_aux = g_aux[:, 33:49:4].sum(dim=-1) < 0.5
-                hi_mask = (
-                    policy_valid
-                    & is_play
-                    & (g_aux[:, 7] >= float(self.config.bc_aux_type_min_elixir))
-                    & no_pending_aux
+                hi_mask = policy_valid & (
+                    (
+                        is_play
+                        & (g_aux[:, 7] >= float(self.config.bc_aux_type_min_elixir))
+                        & no_pending_aux
+                    )
+                    | is_ab_act
+                    | (aux_is_drill & is_play)
                 )
                 if bool(hi_mask.any()):
                     w_type = hi_mask.float()
@@ -3338,11 +3580,23 @@ class RecurrentPPOLearner:
         if hi_margin_coef > 0.0:
             g_flat = mb_batch["global_scalars"].reshape(-1, mb_batch["global_scalars"].shape[-1])
             no_pending_mb = g_flat[:, 33:49:4].sum(dim=-1) < 0.5
+            base_min_elix = float(self.config.high_elixir_play_min_elixir)
+            empty_min_elix = float(self.config.high_elixir_empty_board_min_elixir)
+            if empty_min_elix > base_min_elix:
+                gb_flat = mb_batch["grid_base"].reshape(-1, *mb_batch["grid_base"].shape[2:])
+                board_empty_mb = gb_flat[:, 0:2].abs().amax(dim=(1, 2, 3)) < 1e-4
+                elix_thr: float | torch.Tensor = torch.where(
+                    board_empty_mb,
+                    torch.full_like(g_flat[:, 7], empty_min_elix),
+                    torch.full_like(g_flat[:, 7], base_min_elix),
+                )
+            else:
+                elix_thr = base_min_elix
             hi_clean = (
                 (policy_mask > 0.5)
                 & dist.type_mask[:, ACTION_WAIT]
                 & dist.type_mask[:, ACTION_PLAY_CARD]
-                & (g_flat[:, 7] >= float(self.config.high_elixir_play_min_elixir))
+                & (g_flat[:, 7] >= elix_thr)
                 & no_pending_mb
             )
             if bool(hi_clean.any()):
@@ -4875,6 +5129,7 @@ class RecurrentPPOLearner:
                 self._run_det_eval()
 
             self._maybe_refresh_anchor(wr100_scripted)
+            self._maybe_refresh_el_relabel_bc_aux(target_updates)
             row = {
                 "update": float(self.update_step),
                 "env_steps": float(self.env_steps),

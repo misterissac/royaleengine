@@ -1114,6 +1114,8 @@ def collect_spell_micro_drill_aux_chunks(
     seq_len: int = 32,
     burn_in: int = 8,
     drill_categories: Sequence[str] = ("B_barb_barrel", "F_hog_eq_offense"),
+    targeted_drill_ids: Sequence[str] = (),
+    targeted_drill_repeats: int = 1,
     install: str | Path | None = None,
     tables: str | Path | None = None,
     seed: int = 2025,
@@ -1127,7 +1129,14 @@ def collect_spell_micro_drill_aux_chunks(
 
     suite = MicroTestSuite(install=install, tables=tables)
     cat_set = set(drill_categories)
-    selected = [d for d in suite.drills if d.category in cat_set]
+    target_set = set(targeted_drill_ids)
+    n_repeats = max(1, int(targeted_drill_repeats))
+    selected = []
+    for d in suite.drills:
+        if d.category in cat_set or d.drill_id in target_set:
+            reps = n_repeats if d.drill_id in target_set else 1
+            for _ in range(reps):
+                selected.append(d)
     if not selected:
         return []
 
@@ -1250,19 +1259,27 @@ def collect_spell_micro_drill_aux_chunks(
             is_play_sl = (
                 valid_arr & (acts_arr >= ACTION_PLAY_CARD) & (acts_arr < FIRST_ABILITY_ACTION)
             )
-            if int(is_play_sl[eff_burn_in:].sum()) <= 0:
+            is_ab_act_sl = valid_arr & (acts_arr >= FIRST_ABILITY_ACTION)
+            if (
+                int(is_play_sl[eff_burn_in:].sum()) <= 0
+                and int(is_ab_act_sl[eff_burn_in:].sum()) <= 0
+            ):
                 continue
             is_spell_play = np.zeros(sl, dtype=bool)
             is_bldg_play = np.zeros(sl, dtype=bool)
             is_wincon_play = np.zeros(sl, dtype=bool)
             is_ability_play = np.zeros(sl, dtype=bool)
             play_idx = np.flatnonzero(is_play_sl)
-            slots = np.clip((acts_arr[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
-            cids = np.clip(hand_ids_arr[play_idx, slots], 0, n_vocab - 1)
-            is_spell_play[play_idx] = is_spell_lut[cids]
-            is_bldg_play[play_idx] = is_bldg_lut[cids]
-            is_wincon_play[play_idx] = is_wincon_lut[cids]
-            is_ability_play[play_idx] = is_ability_lut[cids]
+            if len(play_idx) > 0:
+                slots = np.clip(
+                    (acts_arr[play_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
+                )
+                cids = np.clip(hand_ids_arr[play_idx, slots], 0, n_vocab - 1)
+                is_spell_play[play_idx] = is_spell_lut[cids]
+                is_bldg_play[play_idx] = is_bldg_lut[cids]
+                is_wincon_play[play_idx] = is_wincon_lut[cids]
+                is_ability_play[play_idx] = is_ability_lut[cids]
+            is_ability_play = is_ability_play | is_ab_act_sl
             is_wb_play = is_wincon_play | is_bldg_play
             is_sb_play = is_spell_play | is_wb_play
 
@@ -1273,8 +1290,352 @@ def collect_spell_micro_drill_aux_chunks(
             chunk["is_wincon_bldg_play"] = is_wb_play
             chunk["is_sb_play"] = is_sb_play
             chunk["is_ability_play"] = is_ability_play
+            chunk["is_micro_drill"] = np.ones(sl, dtype=bool)
             chunks.append(chunk)
     return chunks
+
+
+def collect_onpolicy_el_loss_d1_aux_chunks(
+    model: DilatedResNetGRU,
+    encoder: ObsEncoder,
+    everlight_opponent: Any,
+    everlight_catalog: Any | None,
+    device: torch.device,
+    *,
+    num_episodes: int = 8,
+    max_chunks: int = 24,
+    seq_len: int = 32,
+    burn_in: int = 8,
+    decision_ticks: int = 10,
+    fast_chain_ticks: int = 1,
+    max_fast_chain: int = 3,
+    level: int = 11,
+    tower_level: int = 11,
+    horizon_ticks: int = 30,
+    max_candidates: int = 4,
+    relabel_stride: int = 2,
+    spell_quota_frac: float = 0.50,
+    wincon_bldg_quota_frac: float = 0.30,
+    ability_quota_frac: float = 0.20,
+    use_amp: bool = False,
+    threads: int = 2,
+    seed: int = 30_000,
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+) -> tuple[list[dict[str, np.ndarray]], dict[str, int]]:
+    """Run on-policy games vs Everlight and relabel losing states with `SearchTeacher(d=1)`."""
+    from crforge_env import LadderConfig, SideSetup, VectorBattle
+
+    from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+    from teachers.fl_royale_adapter import CrforgeToFirstLightAdapter, FirstLightCatalogIndex
+
+    if int(num_episodes) <= 0 or int(max_chunks) <= 0 or everlight_opponent is None:
+        return [], {"episodes": 0, "losses": 0, "chunks": 0}
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(install, tables)
+    fl_catalog = everlight_catalog or FirstLightCatalogIndex(
+        getattr(everlight_opponent, "firstlight_dir", None)
+    )
+    eps = max(1, int(num_episodes))
+    batch_envs = min(8, eps)
+    use_chain = 0 < int(fast_chain_ticks) < int(decision_ticks)
+    vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
+    sub_steps = max(1, int(decision_ticks) // vb_ticks)
+    max_ch = min(max(1, int(max_fast_chain)), sub_steps)
+    stride = max(1, int(relabel_stride))
+    amp_enabled = bool(use_amp and device.type == "cuda")
+
+    was_training = model.training
+    model.eval()
+    teacher_d1 = SearchTeacher(
+        depth=1,
+        max_candidates=max(1, int(max_candidates)),
+        horizon_ticks=max(5, int(horizon_ticks)),
+        card_stats=encoder.card_stats,
+        install=inst,
+        tables=tbl,
+    )
+    teacher_rng = np.random.default_rng(int(seed) + 41)
+    losing_episodes: list[dict[str, Any]] = []
+    total_eps = 0
+
+    try:
+        with VectorBattle(
+            batch_envs,
+            min(max(1, int(threads)), batch_envs),
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(
+                decision_ticks=vb_ticks,
+                level=int(level),
+                tower_level=int(tower_level),
+                max_ticks=0,
+            ),
+            jvm_args=default_jvm_args(),
+        ) as vb:
+            vb.set_autoreset(True)
+            teacher_d1.bind(vb)
+            s = vb.schema
+            vocab = vb.vocabulary
+            ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
+            ab_slots = min(s.ability_slots, len(ab_cmd_idx))
+            winner_idx = s.info["winner"]
+
+            for start_ep in range(0, eps, batch_envs):
+                n_chunk = min(batch_envs, eps - start_ep)
+                seeds_list: list[int] = []
+                d0_list: list[list[str]] = []
+                d1_list: list[list[str]] = []
+                sl0_list: list[list[int]] = []
+                sl1_list: list[list[int]] = []
+                st0_list: list[SideSetup] = []
+                st1_list: list[SideSetup] = []
+                cand_seats = np.zeros(batch_envs, dtype=np.int32)
+                for i in range(batch_envs):
+                    ep_idx = start_ep + (i if i < n_chunk else 0)
+                    c_seat = ep_idx % 2
+                    cand_seats[i] = c_seat
+                    opp_deck = META_OPPONENT_DECKS[ep_idx % len(META_OPPONENT_DECKS)]
+                    seeds_list.append(int(seed) + ep_idx)
+                    if c_seat == 0:
+                        d0_list.append(list(HOG_26_EQ.cards))
+                        sl0_list.append(list(HOG_26_EQ.slots))
+                        st0_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+                        d1_list.append(list(opp_deck.cards))
+                        sl1_list.append(list(opp_deck.slots))
+                        st1_list.append(SideSetup(towers=opp_deck.tower_troop))
+                    else:
+                        d0_list.append(list(opp_deck.cards))
+                        sl0_list.append(list(opp_deck.slots))
+                        st0_list.append(SideSetup(towers=opp_deck.tower_troop))
+                        d1_list.append(list(HOG_26_EQ.cards))
+                        sl1_list.append(list(HOG_26_EQ.slots))
+                        st1_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+
+                vb.reset(
+                    seeds_list,
+                    d0_list,
+                    d1_list,
+                    slots0=sl0_list,
+                    slots1=sl1_list,
+                    setup0=st0_list,
+                    setup1=st1_list,
+                )
+                hx = model.init_hidden(batch_envs, device)
+                done_ep = np.zeros(batch_envs, dtype=bool)
+                done_ep[n_chunk:] = True
+                tick_in_window = 0
+                macro_step = np.zeros(batch_envs, dtype=np.int64)
+                cand_chain_cnt = np.zeros(batch_envs, dtype=np.int32)
+                cand_last_nw = np.zeros(batch_envs, dtype=bool)
+
+                ep_bufs: list[dict[str, Any]] = [
+                    {**{k: [] for k in _ACTOR_OBS_KEYS}, "actions": [], "dones": [], "valid": []}
+                    for _ in range(n_chunk)
+                ]
+                fl_adapters: dict[int, Any] = {}
+                for i in range(n_chunk):
+                    o_seat = 1 - int(cand_seats[i])
+                    sid = f"el_relabel_{i}"
+                    adapter = CrforgeToFirstLightAdapter(
+                        fl_catalog,
+                        s,
+                        vocab,
+                        seat=o_seat,
+                        own_deck=d0_list[i] if o_seat == 0 else d1_list[i],
+                        own_slots=sl0_list[i] if o_seat == 0 else sl1_list[i],
+                        enemy_deck=d1_list[i] if o_seat == 0 else d0_list[i],
+                        enemy_slots=sl1_list[i] if o_seat == 0 else sl0_list[i],
+                        own_tower_troop=(
+                            st0_list[i].towers if o_seat == 0 else st1_list[i].towers
+                        ),
+                        enemy_tower_troop=(
+                            st1_list[i].towers if o_seat == 0 else st0_list[i].towers
+                        ),
+                        episode_id=f"el_relabel_{seed}_{start_ep + i}",
+                        seed=int(seed + start_ep + i),
+                    )
+                    fl_adapters[i] = adapter
+                    everlight_opponent.start_session(
+                        sid, adapter, vb.observations[i, o_seat], vb.masks[i, o_seat]
+                    )
+
+                try:
+                    while not bool(done_ep.all()):
+                        active = np.flatnonzero(~done_ep)
+                        full_actions = np.zeros((batch_envs, 2), dtype=np.int32)
+                        if tick_in_window == 0:
+                            cand_chain_cnt[active] = 0
+                            cand_last_nw[active] = False
+                            fl_items = [
+                                (
+                                    f"el_relabel_{int(i)}",
+                                    fl_adapters[int(i)],
+                                    vb.observations[int(i), 1 - int(cand_seats[int(i)])],
+                                    vb.masks[int(i), 1 - int(cand_seats[int(i)])],
+                                )
+                                for i in active
+                            ]
+                            fl_acts = everlight_opponent.step_batch(fl_items, sample=False)
+                            for i, act_v in zip(active, fl_acts, strict=True):
+                                full_actions[int(i), 1 - int(cand_seats[int(i)])] = int(act_v)
+
+                            enc = encoder.encode_batch(
+                                vb.observations[active, cand_seats[active]],
+                                vb.masks[active, cand_seats[active]],
+                            )
+                            with torch.no_grad():
+                                with torch.autocast(
+                                    device_type=device.type, enabled=amp_enabled
+                                ):
+                                    dist, _, _, next_hx = model.forward_step(
+                                        enc.to_torch(device),
+                                        hx[:, active],
+                                        include_critic_full=False,
+                                    )
+                                acts = model.action_head.greedy(dist).cpu().numpy().astype(np.int32)
+                            hx[:, active] = next_hx.float()
+
+                            # Relabel selected active macro steps with SearchTeacher(d=1)
+                            relabel_pos: list[int] = []
+                            for k_idx, i in enumerate(active):
+                                if (int(macro_step[i]) % stride) == 0 and bool(
+                                    enc.type_mask[k_idx, 1:].any()
+                                ):
+                                    relabel_pos.append(k_idx)
+                            t_acts_map: dict[int, int] = {}
+                            if relabel_pos:
+                                rel_envs = active[np.asarray(relabel_pos, dtype=np.int64)]
+                                rel_seats = cand_seats[rel_envs]
+                                t_acts = teacher_d1.act_batch(
+                                    vb, rel_envs, rel_seats, teacher_rng
+                                )
+                                for r_k, t_a in zip(relabel_pos, t_acts, strict=True):
+                                    t_acts_map[int(active[r_k])] = int(t_a)
+
+                            for k_idx, i in enumerate(active):
+                                env_i = int(i)
+                                buf = ep_bufs[env_i]
+                                for key in _ACTOR_OBS_KEYS:
+                                    arr = np.asarray(getattr(enc, key)[k_idx])
+                                    dt = _COMPACT_DTYPES.get(key)
+                                    buf[key].append(
+                                        arr.astype(dt, copy=True)
+                                        if dt is not None
+                                        else np.array(arr, copy=True)
+                                    )
+                                t_act = t_acts_map.get(env_i, ACTION_WAIT)
+                                buf["actions"].append(t_act)
+                                buf["dones"].append(0.0)
+                                buf["valid"].append(
+                                    (env_i in t_acts_map) and (t_act >= ACTION_PLAY_CARD)
+                                )
+                                macro_step[env_i] += 1
+
+                                act_i = int(acts[k_idx])
+                                full_actions[env_i, int(cand_seats[env_i])] = act_i
+                                if act_i != ACTION_WAIT:
+                                    cand_last_nw[env_i] = True
+                                    cand_chain_cnt[env_i] = 1
+                        else:
+                            chain_list: list[int] = []
+                            if use_chain:
+                                for i in active:
+                                    c_seat = int(cand_seats[i])
+                                    has_ch = bool(
+                                        vb.masks[i, c_seat, 1:FIRST_ABILITY_ACTION].any()
+                                    ) or any(
+                                        bool(vb.masks[i, c_seat, FIRST_ABILITY_ACTION + k])
+                                        and int(vb.observations[i, c_seat, ab_cmd_idx[k]]) <= 0
+                                        for k in range(ab_slots)
+                                    )
+                                    if cand_last_nw[i] and cand_chain_cnt[i] < max_ch and has_ch:
+                                        chain_list.append(int(i))
+                                    else:
+                                        cand_last_nw[i] = False
+                            if chain_list:
+                                ch_arr = np.asarray(chain_list, dtype=np.int64)
+                                enc_ch = encoder.encode_batch(
+                                    vb.observations[ch_arr, cand_seats[ch_arr]],
+                                    vb.masks[ch_arr, cand_seats[ch_arr]],
+                                )
+                                with torch.no_grad():
+                                    with torch.autocast(
+                                        device_type=device.type, enabled=amp_enabled
+                                    ):
+                                        dist_ch, _, _, next_hx_ch = model.forward_step(
+                                            enc_ch.to_torch(device),
+                                            hx[:, ch_arr],
+                                            include_critic_full=False,
+                                        )
+                                    acts_ch = (
+                                        model.action_head.greedy(dist_ch)
+                                        .cpu()
+                                        .numpy()
+                                        .astype(np.int32)
+                                    )
+                                hx[:, ch_arr] = next_hx_ch.float()
+                                for k_idx, i in enumerate(ch_arr):
+                                    act_i = int(acts_ch[k_idx])
+                                    full_actions[i, int(cand_seats[i])] = act_i
+                                    if act_i != ACTION_WAIT:
+                                        cand_chain_cnt[i] += 1
+                                    else:
+                                        cand_last_nw[i] = False
+
+                        vb.step(full_actions)
+                        tick_in_window = (tick_in_window + 1) % sub_steps
+                        for i in active:
+                            if bool(vb.dones[i]):
+                                env_i = int(i)
+                                done_ep[env_i] = True
+                                total_eps += 1
+                                buf = ep_bufs[env_i]
+                                if buf["dones"]:
+                                    buf["dones"][-1] = 1.0
+                                winner = int(vb.infos[env_i, winner_idx])
+                                if winner != int(cand_seats[env_i]) and len(buf["actions"]) > 0:
+                                    losing_episodes.append(
+                                        {
+                                            **{
+                                                key: np.stack(buf[key], axis=0)
+                                                for key in _ACTOR_OBS_KEYS
+                                            },
+                                            "actions": np.asarray(buf["actions"], dtype=np.int64),
+                                            "dones": np.asarray(buf["dones"], dtype=np.float32),
+                                            "valid": np.asarray(buf["valid"], dtype=bool),
+                                        }
+                                    )
+                                everlight_opponent.end_session(f"el_relabel_{env_i}")
+                finally:
+                    for i in range(n_chunk):
+                        everlight_opponent.end_session(f"el_relabel_{int(i)}")
+    finally:
+        teacher_d1.close()
+        model.train(was_training)
+
+    if not losing_episodes:
+        return [], {"episodes": total_eps, "losses": 0, "chunks": 0}
+
+    chunks = extract_bc_aux_chunks(
+        losing_episodes,
+        encoder.card_stats_matrix,
+        seq_len=int(seq_len),
+        max_chunks=int(max_chunks),
+        seed=int(seed) + 19,
+        spell_quota_frac=float(spell_quota_frac),
+        wincon_bldg_quota_frac=float(wincon_bldg_quota_frac),
+        ability_quota_frac=float(ability_quota_frac),
+        burn_in=int(burn_in),
+    )
+    for ch in chunks:
+        ch["is_el_relabel"] = np.ones(int(seq_len), dtype=bool)
+    return chunks, {
+        "episodes": total_eps,
+        "losses": len(losing_episodes),
+        "chunks": len(chunks),
+    }
 
 
 def _dist_info() -> tuple[int, int]:

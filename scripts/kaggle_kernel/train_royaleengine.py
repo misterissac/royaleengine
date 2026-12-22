@@ -317,8 +317,11 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v19")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v19")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v20")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v20")
+    v19_source_prefix = os.environ.get(
+        "ROYALE_V19_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v19"
+    )
     v18_source_prefix = os.environ.get(
         "ROYALE_V18_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v18"
     )
@@ -326,9 +329,6 @@ def main() -> int:
         "ROYALE_V17_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v17"
     )
     source_prefix = os.environ.get("ROYALE_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v15")
-    v16_source_prefix = os.environ.get(
-        "ROYALE_V16_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v16"
-    )
     soup_alpha = float(os.environ.get("ROYALE_SOUP_ALPHA", "0.00"))
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
     hydrate_seeds = os.environ.get(
@@ -392,16 +392,23 @@ def main() -> int:
         and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
         and not str(cfg.get("init_checkpoint", "")).strip()
     ):
-        seeds_dir = Path("/kaggle/working/v19_seeds")
+        seeds_dir = Path("/kaggle/working/v20_seeds")
+        v19_u280_pt = _download_hf_latest_checkpoint(
+            hf_repo_id,
+            hf_token,
+            v19_source_prefix,
+            seeds_dir / "v19",
+            "latest.pt",
+        )
+        v19_u50_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v19_source_prefix, "best_det.pt", seeds_dir / "v19"
+        )
         v18_u350_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
             hf_token,
             v18_source_prefix,
             seeds_dir / "v18",
             "ckpt_u350.pt",
-        )
-        v18_u300_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, v18_source_prefix, "ckpt_u300.pt", seeds_dir / "v18"
         )
         v17_u272_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
@@ -417,29 +424,26 @@ def main() -> int:
             seeds_dir / "v15",
             "checkpoint_step_002770902.tar.gz",
         )
-        v16_u100_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, v16_source_prefix, "best_det.pt", seeds_dir / "v16"
-        )
         init_pt = (
             _build_checkpoint_soup(
-                v18_u350_pt, v17_u272_pt, soup_alpha, seeds_dir / "v19_soup_init.pt"
+                v19_u280_pt, v19_u50_pt, soup_alpha, seeds_dir / "v20_soup_init.pt"
             )
             if soup_alpha > 0.0
-            else v18_u350_pt
+            else v19_u280_pt
         )
         snap_paths = [
             v15_u293_pt,
-            v16_u100_pt,
             v17_u272_pt,
-            v18_u300_pt,
             v18_u350_pt,
+            v19_u50_pt,
+            v19_u280_pt,
         ]
         cfg["init_checkpoint"] = str(init_pt)
         cfg["frozen_bc_checkpoint"] = str(v15_u293_pt)
         cfg["snapshot_seed_checkpoints"] = [str(p) for p in snap_paths]
         print(
-            f"Hydrated v18->v19 seeds from {v18_source_prefix}, {v17_source_prefix}, "
-            f"{v16_source_prefix} & {source_prefix}: init={init_pt.name} "
+            f"Hydrated v19->v20 seeds from {v19_source_prefix}, {v18_source_prefix}, "
+            f"{v17_source_prefix} & {source_prefix}: init={init_pt.name} "
             f"(soup_alpha={soup_alpha:.2f}), frozen_bc={v15_u293_pt.name}, "
             f"snaps={[p.name for p in snap_paths]}",
             flush=True,

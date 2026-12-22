@@ -16,12 +16,15 @@ from crforge_env import LadderConfig, SideSetup, VectorBattle
 from features.card_stats import CardStatsTable, hero_or_evo_base_name
 from features.encoder import ObsEncoder
 from features.mirror import mirror_actions_np, mirror_encoder_batch_np
+from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
 from sim.action_space import (
     ACTION_ABILITY_0,
     ACTION_ABILITY_1,
     ACTION_PLAY_CARD,
     ACTION_WAIT,
+    ARENA_COLS,
+    ARENA_ROWS,
     FIRST_ABILITY_ACTION,
     HAND_SLOTS,
     NUM_ACTION_TYPES,
@@ -89,6 +92,141 @@ ANCHOR_RATINGS: dict[str, float] = {
 _MIRROR_ACTION_PERM = np.asarray(
     mirror_actions_np(np.arange(TOTAL_ACTIONS, dtype=np.int64)), dtype=np.int64
 )
+
+
+def _factored_mirror_avg_probs(
+    action_head: Any,
+    dist: ActionDist,
+    dist_mir: ActionDist,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Average factorized head probabilities `(type, slot, tile)` across mirrored twins."""
+    lp_t0, lp_s0, lp_tl0 = action_head._log_probs(dist)
+    lp_t1, lp_s1, lp_tl1 = action_head._log_probs(dist_mir)
+    bsz = lp_tl1.shape[0]
+    lp_tl1_unflip = (
+        lp_tl1.reshape(bsz, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+        .flip(-1)
+        .reshape(bsz, HAND_SLOTS, NUM_TILES)
+    )
+    p_t0 = torch.where(dist.type_mask, lp_t0.exp(), torch.zeros_like(lp_t0))
+    p_t1 = torch.where(dist_mir.type_mask, lp_t1.exp(), torch.zeros_like(lp_t1))
+    p_s0 = torch.where(dist.slot_mask, lp_s0.exp(), torch.zeros_like(lp_s0))
+    p_s1 = torch.where(dist_mir.slot_mask, lp_s1.exp(), torch.zeros_like(lp_s1))
+    p_tl0 = torch.where(dist.tile_mask, lp_tl0.exp(), torch.zeros_like(lp_tl0))
+    p_tl1 = torch.where(dist.tile_mask, lp_tl1_unflip.exp(), torch.zeros_like(lp_tl1_unflip))
+    return 0.5 * (p_t0 + p_t1), 0.5 * (p_s0 + p_s1), 0.5 * (p_tl0 + p_tl1)
+
+
+def _greedy_from_factored_probs(
+    p_type: torch.Tensor,
+    p_slot: torch.Tensor,
+    p_tile: torch.Tensor,
+    type_mask: torch.Tensor,
+    slot_mask: torch.Tensor,
+    tile_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Select hierarchical greedy (`type -> slot -> tile`) from averaged factored probs."""
+    bsz = p_type.shape[0]
+    b_idx = torch.arange(bsz, device=p_type.device)
+    a_type = p_type.masked_fill(~type_mask.bool(), -1.0).argmax(dim=-1)
+    slot = p_slot.masked_fill(~slot_mask.bool(), -1.0).argmax(dim=-1)
+    tile_m = tile_mask.bool()[b_idx, slot]
+    tile = p_tile[b_idx, slot].masked_fill(~tile_m, -1.0).argmax(dim=-1)
+
+    raw_action = torch.zeros(bsz, dtype=torch.long, device=p_type.device)
+    raw_action = torch.where(
+        a_type == ACTION_PLAY_CARD, 1 + slot * NUM_TILES + tile, raw_action
+    )
+    raw_action = torch.where(
+        a_type == ACTION_ABILITY_0,
+        torch.full_like(raw_action, FIRST_ABILITY_ACTION),
+        raw_action,
+    )
+    raw_action = torch.where(
+        a_type == ACTION_ABILITY_1,
+        torch.full_like(raw_action, FIRST_ABILITY_ACTION + 1),
+        raw_action,
+    )
+    return raw_action
+
+
+def _factorize_flat_lp_np(
+    flat_lp: np.ndarray,
+    type_mask: np.ndarray,
+    slot_mask: np.ndarray,
+    tile_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract factored `(p_type, p_slot, p_tile)` probabilities from flat 2,307 log-probs."""
+    type_scores = np.full(NUM_ACTION_TYPES, -1e9, dtype=np.float64)
+    if type_mask[ACTION_WAIT]:
+        type_scores[ACTION_WAIT] = float(flat_lp[0])
+    if type_mask[ACTION_ABILITY_0]:
+        type_scores[ACTION_ABILITY_0] = float(flat_lp[FIRST_ABILITY_ACTION])
+    if type_mask[ACTION_ABILITY_1]:
+        type_scores[ACTION_ABILITY_1] = float(flat_lp[FIRST_ABILITY_ACTION + 1])
+
+    play_lps = flat_lp[1:FIRST_ABILITY_ACTION].reshape(HAND_SLOTS, NUM_TILES).astype(np.float64)
+    slot_scores = np.full(HAND_SLOTS, -1e9, dtype=np.float64)
+    p_tile = np.zeros((HAND_SLOTS, NUM_TILES), dtype=np.float64)
+    for sl in range(HAND_SLOTS):
+        if slot_mask[sl]:
+            m_sl = tile_mask[sl]
+            legal_t = play_lps[sl, m_sl]
+            if legal_t.size > 0:
+                lse_t = _logsumexp_1d(legal_t)
+                slot_scores[sl] = lse_t
+                p_tile[sl, m_sl] = np.exp(legal_t - lse_t)
+    p_slot = np.zeros(HAND_SLOTS, dtype=np.float64)
+    if bool(np.any(slot_mask)):
+        legal_s = slot_scores[slot_mask]
+        lse_s = _logsumexp_1d(legal_s)
+        p_slot[slot_mask] = np.exp(legal_s - lse_s)
+        if type_mask[ACTION_PLAY_CARD]:
+            type_scores[ACTION_PLAY_CARD] = lse_s
+
+    p_type = np.zeros(NUM_ACTION_TYPES, dtype=np.float64)
+    if bool(np.any(type_mask)):
+        legal_ty = type_scores[type_mask]
+        lse_ty = _logsumexp_1d(legal_ty)
+        p_type[type_mask] = np.exp(legal_ty - lse_ty)
+    return p_type, p_slot, p_tile
+
+
+def _factored_probs_to_flat_np(
+    p_type: np.ndarray,
+    p_slot: np.ndarray,
+    p_tile: np.ndarray,
+) -> np.ndarray:
+    """Reconstruct 2,307-way probabilities from factored head probabilities."""
+    flat = np.zeros(TOTAL_ACTIONS, dtype=np.float64)
+    flat[ACTION_WAIT] = float(p_type[ACTION_WAIT])
+    flat[1:FIRST_ABILITY_ACTION] = (
+        float(p_type[ACTION_PLAY_CARD]) * p_slot[:, None] * p_tile
+    ).reshape(-1)
+    flat[FIRST_ABILITY_ACTION] = float(p_type[ACTION_ABILITY_0])
+    flat[FIRST_ABILITY_ACTION + 1] = float(p_type[ACTION_ABILITY_1])
+    return flat
+
+
+def _greedy_from_factored_probs_np(
+    p_type: np.ndarray,
+    p_slot: np.ndarray,
+    p_tile: np.ndarray,
+    type_mask: np.ndarray,
+    slot_mask: np.ndarray,
+    tile_mask: np.ndarray,
+) -> int:
+    """Select hierarchical greedy (`type -> slot -> tile`) from NumPy factored probabilities."""
+    best_type = int(np.argmax(np.where(type_mask, p_type, -1.0)))
+    if best_type == ACTION_WAIT:
+        return ACTION_WAIT
+    if best_type == ACTION_ABILITY_0:
+        return FIRST_ABILITY_ACTION
+    if best_type == ACTION_ABILITY_1:
+        return FIRST_ABILITY_ACTION + 1
+    best_slot = int(np.argmax(np.where(slot_mask, p_slot, -1.0)))
+    best_tile = int(np.argmax(np.where(tile_mask[best_slot], p_tile[best_slot], -1.0)))
+    return 1 + best_slot * NUM_TILES + best_tile
 
 
 def _has_non_pending_fast_chain(
@@ -321,21 +459,25 @@ class PolicyWrapper:
                     self._hx_mir_torch = next_hx_mir
                     self.last_v_obs = 0.5 * (float(v_obs.item()) + float(v_obs_mir.item()))
                     self.last_p_win = 0.5 * (p_win0 + p_win1)
-                    lp0 = self._model.action_head.flat_log_probs(dist)[0].cpu().numpy().astype(
-                        np.float64
+                    p_type, p_slot, p_tile = _factored_mirror_avg_probs(
+                        self._model.action_head, dist, dist_mir
                     )
-                    lp1 = (
-                        self._model.action_head.flat_log_probs(dist_mir)[0]
-                        .cpu()
-                        .numpy()
-                        .astype(np.float64)
-                    )
-                    p_avg = 0.5 * (np.exp(lp0) + np.exp(lp1[_MIRROR_ACTION_PERM]))
-                    avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
                     if self.deterministic:
-                        return _hierarchical_greedy_from_flat_lp(
-                            avg_lp, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+                        return int(
+                            _greedy_from_factored_probs(
+                                p_type,
+                                p_slot,
+                                p_tile,
+                                dist.type_mask,
+                                dist.slot_mask,
+                                dist.tile_mask,
+                            ).item()
                         )
+                    p_avg = _factored_probs_to_flat_np(
+                        p_type[0].cpu().numpy().astype(np.float64),
+                        p_slot[0].cpu().numpy().astype(np.float64),
+                        p_tile[0].cpu().numpy().astype(np.float64),
+                    )
                     probs = np.where(mask.astype(bool), p_avg, 0.0)
                     s = probs.sum()
                     if s <= 0.0:
@@ -368,12 +510,25 @@ class PolicyWrapper:
             self.last_v_obs = 0.5 * (float(v_obs[0]) + float(v_obs_mir[0]))
             lp0 = flat_lp[0].astype(np.float64)
             lp1 = flat_lp_mir[0].astype(np.float64)[_MIRROR_ACTION_PERM]
-            p_avg = 0.5 * (np.exp(lp0) + np.exp(lp1))
-            avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
+            p_t0, p_s0, p_tl0 = _factorize_flat_lp_np(
+                lp0, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+            )
+            p_t1, p_s1, p_tl1 = _factorize_flat_lp_np(
+                lp1, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+            )
+            p_type = 0.5 * (p_t0 + p_t1)
+            p_slot = 0.5 * (p_s0 + p_s1)
+            p_tile = 0.5 * (p_tl0 + p_tl1)
             if self.deterministic:
-                return _hierarchical_greedy_from_flat_lp(
-                    avg_lp, batch.type_mask[0], batch.slot_mask[0], batch.tile_mask[0]
+                return _greedy_from_factored_probs_np(
+                    p_type,
+                    p_slot,
+                    p_tile,
+                    batch.type_mask[0],
+                    batch.slot_mask[0],
+                    batch.tile_mask[0],
                 )
+            p_avg = _factored_probs_to_flat_np(p_type, p_slot, p_tile)
             probs = np.where(mask.astype(bool), p_avg, 0.0)
             s = probs.sum()
             if s <= 0.0:
@@ -685,15 +840,16 @@ def _greedy_actions_with_mirror_avg(
             dist_mir, _, _, next_hx_mir = model.forward_step(
                 mir_enc.to_torch(device), hx_mir, include_critic_full=False
             )
-        lp0 = model.action_head.flat_log_probs(dist).cpu().numpy().astype(np.float64)
-        lp1 = model.action_head.flat_log_probs(dist_mir).cpu().numpy().astype(np.float64)
-    bsz = lp0.shape[0]
-    acts = np.zeros(bsz, dtype=np.int32)
-    for k_idx in range(bsz):
-        p_avg = 0.5 * (np.exp(lp0[k_idx]) + np.exp(lp1[k_idx][_MIRROR_ACTION_PERM]))
-        avg_lp = np.where(p_avg > 0.0, np.log(np.maximum(p_avg, 1e-30)), -1e9)
-        acts[k_idx] = _hierarchical_greedy_from_flat_lp(
-            avg_lp, enc.type_mask[k_idx], enc.slot_mask[k_idx], enc.tile_mask[k_idx]
+        p_type, p_slot, p_tile = _factored_mirror_avg_probs(
+            model.action_head, dist, dist_mir
+        )
+        acts = (
+            _greedy_from_factored_probs(
+                p_type, p_slot, p_tile, dist.type_mask, dist.slot_mask, dist.tile_mask
+            )
+            .cpu()
+            .numpy()
+            .astype(np.int32)
         )
     return acts, next_hx.float(), next_hx_mir.float()
 
@@ -984,7 +1140,14 @@ def run_fast_det_eval(
                                             wait10_total += 1
                                             if act_i == ACTION_WAIT:
                                                 wait10_count += 1
-                                            if int(vb.observations[i, c_seat, pending_count_idx]) == 0:
+                                            if (
+                                                int(
+                                                    vb.observations[
+                                                        i, c_seat, pending_count_idx
+                                                    ]
+                                                )
+                                                == 0
+                                            ):
                                                 wait10_clean_total += 1
                                                 if act_i == ACTION_WAIT:
                                                     wait10_clean_count += 1
