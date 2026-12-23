@@ -1,7 +1,7 @@
-# RoyaleEngine: Master Implementation Plan (Post–v14b Audit → v15, Dual-Pool 2× T4 + TPU v5e-8, Phase 2–4 & Game Review Platform)
+# RoyaleEngine: Master Implementation Plan (#1 Top Ladder & Super-Human Hog 2.6 EQ, Dual-Pool 2× T4 + TPU v5e-8, Phase 2–4 & Game Review Platform)
 
-**Last Updated:** 2026-12-14  
-**Current Status:** **Phase 0 & Phase 1 (`v1–v13`) Verified; Phase 2A/2B `v14 / v14b` (`2.51M` Backbone A, `u1–u599` on `2× T4`, [kaggle_v14b_audit_report.md](kaggle_v14b_audit_report.md)) Audited (`88–91` non-eval `sps` with `Everlight` + `search_d1`; 5 targeted RL/eval fixes identified for `v15` continuation from `u599`) → Adopt Kaggle Dual-Pool Free Compute (`50 h/wk` total): Keep `2× NVIDIA T4` (`30 h/wk`, `12h` cap) for `Everlight`-heavy Hog 2.6 EQ PPO (`v15` + Phase 3A main agent), and pair with Separate `TPU v5e-8` (`20 h/wk`, `9h` cap) for parallel CPU-heavy / static-shape workloads (Phase 2B Multi-Deck BC, `ExIt` search + distillation, Backbone B / `Z_2` ablations, clean-room Exploiters, Phase 4B Video-CV).**
+**Last Updated:** 2026-12-22  
+**Current Status:** **Phase 0 & Phase 1 (`v1–v13`) Verified; Phase 2A/2B `v14–v18` Audited (`2.51M` Backbone A on `2× T4`, peaking at `1666.7` Elo & `41.7% det / 37.5% sto / 33.3% mir` EMA `Everlight` Meta in `v18`, [kaggle_v18_audit_report.md](kaggle_v18_audit_report.md)), `v19` committed for `2× T4` continuation, and `ObsEncoder v3.1` + `Z_2`-equivariant `~6.3M` `TPU v5e-8` `ExIt` pipeline implemented ([phase3_tpu_v31_exit.yaml](../configs/phase3_tpu_v31_exit.yaml)) → Upgraded Primary End-Goal: `#1 Top Ladder & Super-Human` Hog 2.6 EQ Strength via Dual-Pool Free Compute (`50 h/wk`: `2× NVIDIA T4` `30 h/wk` for `Everlight`-heavy RL + Phase 3 PFSP League, and `TPU v5e-8` `20 h/wk` for `ObsEncoder v3.1` `Z_2`-equivariant `~6.3M–10M+` scaling, multi-round `ExIt` search + distillation, clean-room Multi-Deck/Exploiter runs, and Phase 4B Video-CV).**
 
 ---
 
@@ -9,33 +9,34 @@
 
 ### 1.1 Dual End-Goals
 
-1. **Top-Ladder / Ultimate Champion Hog 2.6 EQ Bot** (`HogRider`, `Evo Firecracker`, `Evo Cannon`, `Skeletons`, `ElectroSpirit`, `Earthquake`, `BarbLog` [Barbarian Barrel], `MightyMiner`, `King_PrincessTowers`, avg 2.6 elixir) trained on a **\$0 marginal budget**, architected for zero-rewrite generalization across all 25+ meta decks, Hero/dual-Champion decks, and future balance patches / new cards.
-2. **Chess.com-Style Clash Royale Evaluation Website & Playable Arena:** Players play live against the Hog 2.6 EQ bot or upload match replays (tick-exact `.replay.json` on Day 1; real ladder screen-recorded `.mp4` via Stage 2 Video-CV parser) and receive:
+1. **#1 Top Ladder & Super-Human Hog 2.6 EQ Bot** (`HogRider`, `Evo Firecracker`, `Evo Cannon`, `Skeletons`, `ElectroSpirit`, `Earthquake`, `BarbLog` [Barbarian Barrel], `MightyMiner`, `King_PrincessTowers`, avg 2.6 elixir) trained on a **\$0 marginal budget**:
+   * **Operational Strength Target:** Decisively surpass #1 Path of Legends / top-ladder human pros (including top Hog 2.6 EQ specialists) under **strictly fair Fog-of-War (`require_fair`) and Clash Royale's native 20-tick (1.0s) deploy delay**, mastering all 25+ meta matchups (including hard counters such as `LavaLoon`, `Splashyard`, `X-Bow 3.0`, `Log Bait`, and `Royal Recruits`) and all 4 tower troops (`Princess`, `Cannoneer`, `Dagger Duchess`, `Royal Chef`), while remaining architected for zero-rewrite generalization to Hero/dual-Champion decks and future balance patches / new cards.
+2. **Chess.com-Style Clash Royale Evaluation Website & Playable Arena:** Powered by a **Stockfish-class super-human engine oracle**, players play live against the Hog 2.6 EQ bot or upload match replays (tick-exact `.replay.json` on Day 1; real ladder screen-recorded `.mp4` via Stage 2 Video-CV parser) and receive:
    * A calibrated **0–100% Win-Probability Eval Bar & Timeline** with an instant **"Fog-of-War (Fair) vs. God-View (`V_full`)" toggle**.
    * **CAPS-style 0–100 Accuracy Score** (overall + Single/Double/OT + Offense/Defense/Elixir Discipline/Cycle Control).
    * **Counterfactual Move Classification** (`!! / ★ / ?! / ? / ?? / Missed Win`) and blunder detection.
    * **Interactive 8–12s `crforge` Refutation & Best-Line Playback** on an 18×32 HTML5 Canvas 2D arena, plus one-click **"Practice From This Position"** live sparring from that exact tick.
    * **Zero-Hallucination LLM Coach** grounded strictly in deterministic JSON counterfactual diffs.
 
-### 1.2 Feasibility Verdict (Empirically Validated Across Phase 0 + Phase 1 `v1–v13`)
+### 1.2 Feasibility Verdict (Empirically Validated Across Phase 0 + Phase 1–2B)
 
-Reaching top-ladder Hog 2.6 EQ strength alongside a Chess.com-style evaluation platform on **\$0 compute** is **verified viable** across four pillars:
+Reaching **#1 top-ladder and super-human Hog 2.6 EQ strength** alongside a Chess.com-style evaluation platform on **\$0 compute** is **verified viable** across four pillars:
 
-1. **Tick-Exact Open-Source Simulator (`voonhous/crforge`, `17.456.261206`):** Verified locally at **90.5k ticks/s (4 threads)** and **116.4k ticks/s (8 threads)** on M1 Air via zero-copy JPype/NumPy buffers, native `DeepCopy` state cloning at **101–136 µs/fork** (`k=8..16`), 8-candidate 5s lookahead in **11.16 ms**, **283/283** upstream Python tests, **10/10** Hog 2.6 EQ & post–Sept 29, 2025 parity tests, and **0 simulator faults across 50,000+ RL episodes (`v1–v13`)**.
-2. **Compact Spatial-Recurrent CTDE Policy (`DilatedResNetGRU`, `encoder v3.0`):** Even the `642k`-param compact smoke model achieved **`1631.0` Mirror / `1550.6` Stochastic / `1490.8` Deterministic Elo** (`v13`), **100%** vs `Random`, **83.3–95.8%** vs `ScriptedBot`, **87.5–95.8%** vs `SearchTeacher(d=0)`, **91.7–100%** vs `SearchTeacher(d=1)`, critic `EV = 0.85–0.94`, and `0.00%` `@10` elixir freeze. Scaling to the **`~2.42M` Production Backbone A** fits comfortably inside **`7.0–9.5 GB` peak VRAM per Tesla T4** (`15.0 GB` available).
-3. **External High-Skill Sparring & Clean-Room Curriculum:** `FirstLight_CR` (`yes-delay` `Everlight` `v15-general-il100-kl5e-2-v80.pt`, 20-tick delay matching `crforge`) passed **92/92** deck card mappings with **0 rejected actions** behind a strict subprocess JSON-lines isolation boundary ([fl_royale_adapter.py](../teachers/fl_royale_adapter.py)), eliminating cold-start multi-deck opponent bootstrapping alongside clean-room [search_teacher.py](../teachers/search_teacher.py) and our own clean-room Multi-Deck Opponent & Exploiters.
-4. **Native Lookahead Search / Expert Iteration (`ExIt`):** Built on [crforge_snapshot.py](../sim/crforge_snapshot.py) (`fork_exact`, `fork_fair`, `lookahead`, `start_from_replay`), boosting both top-ladder training strength and Stage 2 counterfactual replay critique without needing a massive neural network.
+1. **Tick-Exact Open-Source Simulator (`voonhous/crforge`, `17.456.261206`):** Verified locally at **90.5k ticks/s (4 threads)** and **116.4k ticks/s (8 threads)** on M1 Air via zero-copy JPype/NumPy buffers, native `DeepCopy` state cloning at **101–136 µs/fork** (`k=8..16`), 8-candidate 5s lookahead in **11.16 ms**, **283/283** upstream Python tests, **10/10** Hog 2.6 EQ & post–Sept 29, 2025 parity tests, and **0 simulator faults across 50,000+ RL episodes (`v1–v18`)**.
+2. **Scalable Spatial-Recurrent CTDE Policy (`DilatedResNetGRU`, `encoder v3.0` → `Z_2 v3.1`):** The `642k` smoke model hit `1631.0` Elo (`v13`) and the **`2.51M` Phase 2 T4 workhorse (`encoder v3.0`)** reached **`1666.7` Elo / `41.7%` EMA `Everlight` Meta** (`v18`) inside `7.0–9.5 GB` per T4 (`15.0 GB` available). To push past strong UC into **#1 / super-human play**, the architecture scales cleanly to **`~6.3M–10M+` exact `Z_2`-equivariant `ObsEncoder v3.1`** backbones (full 4 tower-troop profiles + Duchess/Chef resource gauges) in **`128 GB` native `BF16` HBM on `TPU v5e-8`** (plus optional `Backbone B`).
+3. **External High-Skill Sparring & Clean-Room Self-Play Curriculum:** `FirstLight_CR` (`yes-delay` `Everlight` `v15-general-il100-kl5e-2-v80.pt`, 20-tick delay matching `crforge`) passed **92/92** deck card mappings with **0 rejected actions** behind a strict subprocess JSON-lines isolation boundary ([fl_royale_adapter.py](../teachers/fl_royale_adapter.py)). Crucially, `Everlight v15` serves only as an **intermediate sparring and benchmarking rung — never a ceiling**: surpassing #1 human pros requires graduating beyond external imitation into **adversarial PFSP leagues, dedicated hard-counter Exploiters, and pure-win self-play**.
+4. **Native Lookahead Search / Multi-Round Expert Iteration (`ExIt`):** Built on [crforge_snapshot.py](../sim/crforge_snapshot.py) (`fork_exact`, `fork_fair`, `lookahead`, `start_from_replay`), providing an AlphaZero/Stockfish strength multiplier via both **multi-round offline `ExIt` search distillation** during training (`TPU v5e-8`) and **real-time decision-time lookahead / MCTS** at inference — without needing a massive neural network.
 
 ### 1.3 Audit of Original 7 Implementation Ideas & Pinned Clean-Room Stack
 
-| # | Original Idea | Current Status | Audited Verdict (`Phase 0` + `v1–v13`) |
+| # | Original Idea | Current Status | Audited Verdict (`Phase 0` + `v1–v18`) |
 | :--- | :--- | :--- | :--- |
-| **1** | **\$0 Stack:** M1 Air + Kaggle + Modal + OCI Free ARM + Colab Pro | **Verified with dual-pool reallocation** | **Kaggle Dual-Pool (`50 h/wk` total):** `2× T4` (`30 h/wk`, `15 GB VRAM` each, `4 vCPUs`, `12h` cap) runs `Everlight`-heavy RL (`v15` + main Hog 2.6 EQ PPO) with opponents batched on T4 GPUs; separate **`TPU v5e-8` (`20 h/wk`, `8× 16 GB = 128 GB` native `BF16` HBM, `9h` cap, high host vCPU/RAM)** runs Phase 2B Multi-Deck Stage-0 BC, `ExIt` search + distillation, `Backbone B` / `Z_2` ablations, clean-room Exploiters (post-XLA PPO port), and Phase 4B Video-CV — preserving Colab Pro (`100 CU/mo`) and Modal (`\$30/mo`) for Game Review and emergency bursts. OCI ARM (`4 OCPUs`, `24 GB RAM`) hosts 24/7 Elo eval + live WebSocket arena. |
+| **1** | **\$0 Stack:** M1 Air + Kaggle + Modal + OCI Free ARM + Colab Pro | **Verified with dual-pool reallocation** | **Kaggle Dual-Pool (`50 h/wk` total):** `2× T4` (`30 h/wk`, `15 GB VRAM` each, `4 vCPUs`, `12h` cap) runs `Everlight`-heavy RL (`v15–v19` + Phase 3A main agent) with opponents batched on T4 GPUs; separate **`TPU v5e-8` (`20 h/wk`, `8× 16 GB = 128 GB` native `BF16` HBM, `9h` cap, high host vCPU/RAM)** runs `ObsEncoder v3.1` `Z_2`-equivariant `~6.3M–10M+` scaling, multi-round `ExIt` search + distillation, Phase 2B Multi-Deck Stage-0 BC, `Backbone B` ablations, clean-room Exploiters (post-XLA PPO port), and Phase 4B Video-CV — preserving Colab Pro (`100 CU/mo`) and Modal (`\$30/mo`) for Game Review and emergency bursts. OCI ARM (`4 OCPUs`, `24 GB RAM`) hosts 24/7 Elo eval + live WebSocket arena. |
 | **2** | **Engine predicts best opponent response → replay largest 5–10s win-rate drop → LLM explains** | **Upgraded to `P_win` + `fork_fair`** | `v7–v13` revealed shaped `V_obs` (`beta_hp=0.35`, `gamma=0.998`) compresses wins to `+0.45..+0.55` rather than `0..100%` probability. Add a detached calibrated **`P_win(s_obs)` BCE head** on undiscounted match outcomes, separate **Observable vs. Hidden-Info** blunders via `fork_fair`, and feed strictly deterministic JSON diffs to the LLM. |
-| **3** | **Encode comprehensive card stats for new/unreleased cards** | **Hybrid Dual Encoding (`v3.0`)** | 24 normalized `crforge` stats ([card_stats.py](../features/card_stats.py)) + 16-dim learned ID embedding (`CardDualEncoder`) with inverted `1/(1-p)` ID dropout (`0.0` during on-policy PPO; `0.20–0.25` in BC/`ExIt`). |
-| **4** | **Use `voonhous/crforge` as the simulator** | **Verified (`0` faults)** | Sole authoritative physics engine (`17.456.261206`). Native 20-tick play delay, 180° seat symmetry, `require_fair` FoW, post–Sept 29, 2025 Champions/Heroes, evolutions, and `DeepCopy` cloning. |
-| **5** | **Small randomized delay before each bot play** | **Markov wrapper ready** | Native 20-tick (1.0s) delay already active; layer extra 3–7 tick (150–350 ms) human reaction jitter via [delay_wrapper.py](../sim/delay_wrapper.py) in Phase 3B with pending state exposed in observations. |
-| **6** | **MuMu Player + Root + memory reading on live ladder** | **Dropped & replaced** | Violates Supercell ToS and leaks hidden info. Replaced by `Everlight` + `hog26-specialist` benchmarking, 28 deterministic `micro_tests`, public `crforge` Web Arena, and Stage 2 Video-CV replay upload. |
+| **3** | **Encode comprehensive card stats for new/unreleased cards** | **Hybrid Dual Encoding (`v3.0 → v3.1`)** | 24 normalized `crforge` stats ([card_stats.py](../features/card_stats.py)) + 16-dim learned ID embedding (`CardDualEncoder`) with inverted `1/(1-p)` ID dropout (`0.0` during on-policy PPO; `0.20–0.25` in BC/`ExIt`), plus canonical tower-troop profiles (`v3.1`). |
+| **4** | **Use `voonhous/crforge` as the simulator** | **Verified (`0` faults)** | Sole authoritative physics engine (`17.456.261206` / `17.456.261210`). Native 20-tick play delay, 180° seat symmetry, `require_fair` FoW, post–Sept 29, 2025 Champions/Heroes, evolutions, and `DeepCopy` cloning. |
+| **5** | **Small randomized delay before each bot play** | **Optional human-parity mode** | Native 20-tick (1.0s) delay is always active; [delay_wrapper.py](../sim/delay_wrapper.py) (extra 3–7 tick / 150–350 ms human reaction jitter with Markov pending obs) is kept **strictly optional** for human-reaction-matched benchmarking and web sparring, while **Uncapped Fair Super-Human Mode** runs with `delay_wrapper` OFF (zero artificial human nerf under strict `require_fair` FoW). |
+| **6** | **MuMu Player + Root + memory reading on live ladder** | **Dropped & replaced** | Violates Supercell ToS and leaks hidden info. Replaced by `Everlight` + `hog26-specialist` + **dedicated hard-counter Exploiters** benchmarking, 28+ deterministic `micro_tests`, public `crforge` Web Arena sparring against **#1 / Top-200 human challengers**, and Stage 2 Video-CV replay upload. |
 | **7** | **Modular, modifiable, evaluatable architecture** | **Verified & active** | Strictly separated packages behind YAML configs, pytest suites, atomic SHA-256 HF/R2 sync ([checkpoint_sync.py](../infra/checkpoint_sync.py)), and 24/7 eval daemon ([oci_eval_daemon.py](../infra/oci_eval_daemon.py)). |
 
 **Pinned Upstream Stack ([SOURCES.md](../third_party/SOURCES.md)):** Keep **`voonhous/crforge`** (`main` @ `7e0a30f0f3aa59572a0169debaf66ef7b4e4d395`) as the sole physics simulator. Reference **`FirstLight-Zero`** (`main` @ `4fc9ebec1106ef8070c170dadd93b77f908b1184`) and **`ClashRoyaleAi`** (`main` @ `ec28641b59e08967dca6b9b8c86d10f2f391182e`) only as clean-room architectural/algorithmic blueprints. Keep **`FirstLight_CR`** (`yes-delay` @ `d29716d57ee32a9d39ff92bf513aea1b0f3f1d23`, `main` @ `4c82496ad5af49a3c7ea2392f26ff7bac33d9707`, `FL-Royale` @ `cf16ef1759f465d74f1797c5e92fe3d939bbb4fc`) strictly isolated behind the subprocess JSON-lines boundary in [fl_royale_adapter.py](../teachers/fl_royale_adapter.py) — never import its Python modules into RoyaleEngine core or ship its weights in Stage 2.
@@ -68,7 +69,7 @@ Reaching top-ladder Hog 2.6 EQ strength alongside a Chess.com-style evaluation p
 3. **Strict Train/Eval Consistency (`det-vs-sto` Alignment):** Keep `id_dropout_p=0.0` during on-policy PPO, keep `inactivity_mode="none"` / `"penalty"` (never silent `force_action`), use exact hierarchical `type -> slot -> tile` greedy decoding, and prevent `tile_conv` blurring (`H_tile <= 2.1`) so deterministic argmax matches stochastic play (`0.0–4.2 pp` gap in `v12–v13`).
 4. **CTDE Critic Isolation & Value Calibration (`v6–v13`):** Keep `detach_v_obs=True` (`13.2×` lower `v_obs` grad noise), use 2-layer `128-d` MLP + LayerNorm for `V_obs` (`EV = 0.85–0.94`), and **add a separate detached BCE `P_win(s_obs)` head** on undiscounted `{0, 0.5, 1}` outcomes because shaped discounted `V_obs` compresses 100% wins to `+0.45..+0.55`.
 5. **Stratified Multi-Epoch `bc_aux` Without Play Bias (`v11–v13`):** `bc_aux` must keep `bc_aux_type_weight=0.0` and `bc_aux_burn_in=8` (eliminates `v11`'s `2.58` elixir over-spam). Never merge `HogRider` into a shared bucket with spells on `1/6` minibatches (`v13` squeezed `EQ=1/Log=0`): enforce **stratified quotas** (`>=40%` spells `3.0×`, `>=20%` `Hog+Cannon` `1.5×`) and run on `mb_idx == 0` of **every PPO epoch** (`3×` cadence).
-6. **Pinned Anchor in Phase 2A, Explicit Anchor Handoff in Phase 2B/3:** `anchor_refresh_pin_slot=True` + `frozen_bc_kl_coef=0.025` prevents `MightyMiner` from burying `Earthquake`/`HogRider` against Phase 1 bots. However, `SearchTeacher` is ~1250–1300 Elo; once the bot surpasses `SearchTeacher(d=1)` and competes vs `Everlight`, **re-anchor (`Anchor Handoff`) and anneal `frozen_bc_kl` and `bc_aux` toward `0.0`** (replacing them with `ExIt` self-distillation) so imitation regularization never caps top-ladder ceiling.
+6. **Pinned Anchor in Phase 2A, Explicit Anchor Handoff in Phase 2B/3:** `anchor_refresh_pin_slot=True` + `frozen_bc_kl_coef=0.025` prevents `MightyMiner` from burying `Earthquake`/`HogRider` against Phase 1 bots. However, `SearchTeacher` (~1250–1300 Elo) and `Everlight v15` are strictly bootstrapping/benchmarking rungs — never upper bounds; once the bot competes vs `Everlight`, **re-anchor (`Anchor Handoff`) and anneal `bc_kl`, `frozen_bc_kl`, and `bc_aux` all the way to `0.0`** (replacing them with `ExIt` self-distillation + pure-win PFSP self-play) so imitation regularization never caps the **#1 top-ladder / super-human ceiling**.
 7. **Soft Mirror MSE Hits a Pareto Wall — Use `mirror_average=True` Now & Exact `Z_2` Equivariance Next:** Raising soft `logit_mse` from `0.30` to `0.40` (`v13`) cut `conv_std` by 30% (`2.59 → 1.82`) while `mir_tv_tile` stayed `0.124`. Keep crisp `0.30` (`Stage 0: 0.015/0.25`) + `mirror_average=True` at inference (`1631.0` Elo, `11-1 d1`), and test exact `Z_2` reflection equivariance in Phase 2B/3 to get `mir_tv_tile=0.0000` at 1× cost.
 8. **Smooth LR Decay (`3e-5`), EMA (`0.995`), & Composite `best_det` Selection:** `lr_end=1.0e-4` allowed `±90` Elo late oscillation (`u290` vs `u300`), and 24-game `det_eval_interval=25` locked noisy `u125` in `v13`. Decay `lr` cosine to `3.0e-5`, maintain `EMA(0.995)` weights for eval/export, align `save_every_updates=det_eval_interval=25` (`min_update=200`), and gate `best_det` on multi-opponent WR + micro-tests + card balance.
 9. **Phase-1 Opponent Incentive Ceiling (`v13` Proof):** Against `Random`, `ScriptedBot`, and `SearchTeacher(d=0)`, `Hog + MM + FC + cycle` already wins `83–96%` without casting `Earthquake` or `BarbLog`. True RL advantage for situational spells only exists against **Phase 2+ opponents (`SearchTeacher d=1`, `Everlight`, Multi-Deck Policy, and Archetype Exploiters)**.
@@ -145,8 +146,8 @@ Reaching top-ladder Hog 2.6 EQ strength alongside a Chess.com-style evaluation p
 | **Stage 0 BC (`v14/v15` Hog)** | `2× T4` *(cached)* | `2.51M`, `400` raw (`800` mir) eps, `d1_prob=0.40`, `12` ep | — | **`~0.7h`** (done/cached) | `~180k` frames | Cached `bc_init_2p4m_v14.pt` + `bc_aux_chunks_v14.pt` on HF |
 | **Phase 2A/2B (`v14b → v15` Hog EQ)** | **`2× T4` (`10.5h`/sess)** | `2.51M`, `48` envs (`24/rank`), `steps=192`, `Everlight + d1 + self_snapshot` | `88–110/s` | **2–3 sessions (`21–31h`)** | `600 → 1,200+` upd (`~11M+` dec) | Resume `v14b` `u599` w/ 5 fixes; handoff at stable `d=1/EL`; **`>45–50%` vs `Everlight`** |
 | **Phase 2B (Multi-Deck Opp)** | **`TPU v5e-8` BC + RL** *(or `2× T4` RL)* | `2.51M` across 25 meta decks (`2k–4k` `d=1` eps BC on TPU, then clean-room RL) | `155–220+/s` | **1–2 TPU sess (`8–16h`) + 1–2 RL sess** | `1,100` upd (`~10.1M` dec) | Clean-room 25-deck opponent (**>=75% vs `d=1`**) run parallel to `v15` |
-| **Phase 3A (PFSP + Exploiters)** | **`2× T4` League + `TPU v5e-8` Exploiters/Abl.** | Main League on `2× T4` (`35%` Multi-Deck, `25%` Exploiters, `20%` `FL_CR`, `20%` Mirror); clean-room Exploiters & `Z_2`/`Backbone B` on `TPU v5e-8` | `170–205/s` (T4) | **4–5 T4 sess + 2–3 TPU sess** | `~3,000+` upd (`~28M+` dec) | Robust vs counters (`LavaLoon`, `Splashyard`, `X-Bow`, `Bait`, `Recruits`) |
-| **Phase 3B (250ms Micro + `ExIt`)** | **`2× T4` RL + `TPU v5e-8` `ExIt`** | `decision_ticks=5`, `delay_wrapper` (3–7t), `alpha_stage→0`, `P_win` cal; `fork_exact` + distill on `TPU v5e-8` | `110–135/s` (T4) | **2–3 T4 sess + 2 TPU `ExIt` sess** | `~1,000` upd (`~9M` dec) | **>60–65% vs `Everlight`**, `>50%` vs `hog26-spec`, **>=27/28 drills** |
+| **Phase 3A (PFSP + Exploiters + `v3.1` Scaling)** | **`2× T4` League + `TPU v5e-8` `v3.1` / Exploiters** | Scale to **`~6.3M–10M+` `Z_2`-equivariant `ObsEncoder v3.1`** (all 4 tower troops) + multi-cycle PFSP (`35%` Multi-Deck, `25%` Hard-Counter Exploiters, `20%` `FL_CR`, `20%` Mirror) on `2× T4` + `TPU v5e-8` | `170–205/s` (T4) | **5–6 T4 sess + 3–4 TPU sess** | `~4,000+` upd (`~38M+` dec) | Dominates counters (`LavaLoon`, `Splashyard`, `X-Bow`, `Bait`, `Recruits`, `Miner Poison`) + all 4 tower troops |
+| **Phase 3B (250ms Micro + Pure-Win Self-Play + Multi-Round `ExIt`)** | **`2× T4` RL + `TPU v5e-8` `ExIt`** | `decision_ticks=5` (opt. `2–4`), `delay_wrapper` OFF for uncapped super-human mode (opt. `3–7t` human-parity eval), `alpha_stage→0`, `bc_kl/frozen_bc_kl→0`, `P_win` cal; multi-round `fork_exact` + distill on `TPU v5e-8` | `110–135/s` (T4) | **3–4 T4 sess + 3–4 TPU `ExIt` sess** | `~1,500+` upd (`~14M+` dec) | **`>= 80–85%` raw (`>= 90%` w/ search) vs `Everlight`**, **`>= 75%` vs `hog26-spec`**, **`28/28` core drills**, **`>= 45–50%` vs fresh Exploiters** |
 | **Phase 4B (Video-CV Detector)** | **`TPU v5e-8`** *(train)* / **Modal** *(serve)* | Fixed-crop HUD OCR + troop/card detector (`BF16`) | — | **1–2 TPU sess (`8–16h`)** | Offline CV epochs | Track B `.mp4` → `crforge` resync parser at **\$0** training cost |
 
 ### 3.6 Full \$0 Compute & Storage Ecosystem
@@ -174,7 +175,7 @@ Reaching top-ladder Hog 2.6 EQ strength alongside a Chess.com-style evaluation p
 ### 4.2 Environment, Decision Cadence & Reactive Micro Progression
 
 * **Phase 2A–2B (`decision_ticks=10` [500 ms] + `fast_chain_ticks=1` [50 ms], `max_fast_chain=3`):** Proven in `v5–v13` to give 2× longer horizon credit assignment per 192-step rollout while preserving exact 50 ms intra-decision card cycle ordering (`Skeletons -> Firecracker`, `Hog + Earthquake`). Semi-MDP GAE discounts by `dt_ticks`.
-* **Phase 3B Top-Ladder Micro Reflexes (`decision_ticks=5` [250 ms] + `fast_chain_ticks=1`):** Before final ladder evaluation, fine-tune at **250 ms macro cadence** (cutting reaction lag vs fast `GoblinBarrel` / `HogRider` bridges in half) and activate [delay_wrapper.py](../sim/delay_wrapper.py) (3–7 tick human reaction jitter on top of `crforge`'s native `PLAY_DELAY_TICKS=20`).
+* **Phase 3B Super-Human Micro Reflexes (`decision_ticks=5` [250 ms], optional `2–4` ticks [100–200 ms] + `fast_chain_ticks=1`):** Before final ladder evaluation, fine-tune at **250 ms macro cadence** (or `100–200 ms` rapid response, cutting reaction lag vs fast `GoblinBarrel` / `HogRider` / prediction spells). Native `crforge` `PLAY_DELAY_TICKS=20` (1.0s) remains enforced; [delay_wrapper.py](../sim/delay_wrapper.py) (3–7 tick human reaction jitter) stays **OFF in Uncapped Fair Super-Human Mode** and is enabled strictly as an **optional human-parity evaluation / web-sparring mode**.
 
 ### 4.3 Asymmetric CTDE Observation Space (`encoder v3.0`, Verified)
 
@@ -192,26 +193,26 @@ Reaching top-ladder Hog 2.6 EQ strength alongside a Chess.com-style evaluation p
   2. `V_obs(s_obs) ∈ [-1, 1]`: Detached (`detach_v_obs=True`) 2-layer `128-d` MLP + LayerNorm predicting shaped Actor-observable return.
   3. **`[NEW v14]` `P_win(s_obs) ∈ (0, 1)`:** Detached (`detach_v_obs=True`) calibrated **Win-Probability Head** trained via **Binary Cross-Entropy directly on undiscounted match outcomes $y \in \{0.0, 0.5, 1.0\}$** (with post-hoc temperature scaling on held-out gauntlet matches). Solves `v13`'s shaping compression (`V_obs=+0.55` on 100% wins) and directly drives the Chess.com-style Eval Bar from Phase 2A onward.
 * **EMA (`0.995`) Shadow Weights:** Track shadow EMA weights in `PPOLearner` for `det_eval`, `best_det.pt`, ONNX export, and website serving.
-* **Symmetry & Entity Upgrades:**
-  * `v14` (Phase 2A): Keep `mirror_augment=True` + crisp `logit_mse` (`mirror_kl_tile_weight=0.30, peak_weight=0.10`; Stage 0 `0.015/0.25`) + `mirror_average=True` at inference/eval (`1631.0` Elo, `11-1 d1`).
-  * Phase 2B/3 A/B on Modal/Colab L4: Test **exact `Z_2` Reflection-Equivariant Backbone A** (pairing `(L+R, L-R)` scalars and flip-equivariant spatial decoder) for `mir_tv_tile = 0.0000` in 1× forward pass (saving ~20–25% PPO compute/VRAM by dropping `mirror_kl`), plus **Backbone B (`HybridEntitySpatialNet`, ~3.5M params)** if it beats Backbone A in Elo per GPU-hour.
+* **Symmetry, Tower-Troop Observability & Super-Human Capacity Scaling:**
+  * Phase 2A/2B (`2× T4`, `encoder v3.0`, `2.42–2.51M`): Keep `mirror_augment=True` + crisp `logit_mse` + `mirror_average=True` at eval (`1666.7` Elo in `v18`).
+  * Phase 3A/3B (`TPU v5e-8`, `128 GB` native `BF16` HBM): Scale to **`~6.3M–10M+` exact `Z_2` Reflection-Equivariant `ObsEncoder v3.1`** (`configs/phase3_tpu_v31_exit.yaml`, encoding all 4 tower troops + Dagger Duchess / Royal Chef resource gauges with `mir_tv_tile = 0.0000` in 1× forward pass), and benchmark optional **Backbone B (`HybridEntitySpatialNet`, ~3.5–10M)** — promoting whichever wins Elo per compute-hour.
 
 ### 4.5 Reward, Regularization & Anchor Handoff Schedule Across Phases
 
-| Parameter | Phase 2A Early (`v14`, `upd 1–600`) | Phase 2A Late (`upd 601–1,200`) | Phase 3A (PFSP + Exploiters) | Phase 3B (Top-Ladder Polish) |
+| Parameter | Phase 2A Early (`v14`, `upd 1–600`) | Phase 2A Late (`upd 601–1,200`) | Phase 3A (PFSP + Exploiters) | Phase 3B (Super-Human Polish) |
 | :--- | :---: | :---: | :---: | :---: |
 | **`beta_hp` / `alpha_stage`** | `0.35` / `1.0` | `0.35` / `1.0` | `0.20` / `0.50` | `0.0` / **`1.0 → 0.0`** |
 | **`gamma` / `gae_lambda`** | `0.998` / `0.97` | `0.998` / `0.97` | `0.999` / `0.97` | `0.9995` / `0.98` |
 | **`lambda_leak` / `lambda_king`** | `0.10` / `0.15` | `0.08` / `0.15` | `0.04` / `0.10` | `0.01` / `0.0` |
-| **`bc_kl_coef` (EMA anchor)** | `0.035 → 0.010` (`400u`) | `0.010` | `0.005` *(re-anchored)* | `0.0` |
-| **`frozen_bc_kl_coef`** | `0.025` (`bc_init`) | **`0.010`** *(handoff to Ph2A champ)* | `0.003` | **`0.0`** |
-| **`bc_aux_coef` (stratified, all ep)** | `0.045 → 0.025` | `0.015 → 0.005` | **`0.0`** *(replaced by `ExIt`)* | `0.0` |
+| **`bc_kl_coef` (EMA anchor)** | `0.035 → 0.010` (`400u`) | `0.010` | `0.005` *(re-anchored)* | **`0.0`** *(zero tether)* |
+| **`frozen_bc_kl_coef`** | `0.025` (`bc_init`) | **`0.010`** *(handoff to Ph2A champ)* | `0.003` | **`0.0`** *(zero tether)* |
+| **`bc_aux_coef` (stratified, all ep)** | `0.045 → 0.025` | `0.015 → 0.005` | **`0.0`** *(replaced by `ExIt`)* | **`0.0`** |
 | **`lr` schedule (cosine)** | `3.0e-4 → 3.0e-5` | `1.5e-4 → 3.0e-5` | `1.0e-4 → 2.0e-5` | `5.0e-5 → 1.0e-5` |
-| **`decision_ticks` / `delay_wrapper`** | `10` / `off` | `10` / `off` | `10` / `off` | **`5` (250ms)** / **`on` (3–7t)** |
+| **`decision_ticks` / `delay_wrapper`** | `10` / `off` | `10` / `off` | `10` / `off` | **`5` (250ms, opt. `2–4`)** / **`off` (opt. `3–7t` human-parity eval)** |
 
-### 4.6 Decision-Time Lookahead Search & Expert Iteration (`search/rollout_search.py`, `training/exit_distill.py`)
+### 4.6 Super-Human Strength Multiplier: Decision-Time Lookahead Search & Multi-Round `ExIt` (`search/rollout_search.py`, `training/exit_distill.py`)
 
-Built on [crforge_snapshot.py](../sim/crforge_snapshot.py) (`101–136 µs/fork`, `11.16 ms` per 8-cand 5s lookahead):
+Built on [crforge_snapshot.py](../sim/crforge_snapshot.py) (`101–136 µs/fork`, `11.16 ms` per 8-cand 5s lookahead), serving as our **AlphaZero/Stockfish strength multiplier** both offline (`ExIt` self-improvement loop on `TPU v5e-8`) and at inference (real-time decision-time lookahead / MCTS):
 
 1. **Candidate Expansion:** At state $s_t$, collect `WAIT`, open abilities, and top-$K$ ($K=4\text{–}6$) card+tile actions from $\pi_\theta(s_t)$ filtered by spatial non-maximum suppression (`radius=2` tiles) so candidates represent distinct tactical plays.
 2. **Batched Short-Horizon Rollout:** Fork via `fork_exact` (training `ExIt`) or `fork_fair` (`2–3×` determinized unseen enemy hands under Fog of War), apply candidate $a_i$, and roll forward $H \in [5\text{s}, 12\text{s}]$ using policy playouts (or 2-ply minimax over opponent's top 3 replies in Stage 2).
@@ -259,7 +260,7 @@ Built on [crforge_snapshot.py](../sim/crforge_snapshot.py) (`101–136 µs/fork`
 | **Missed Win** | `✕` | $P_{\text{win}}(a^*) \ge 0.90$ and $P_{\text{win}}(a_{\text{user}}) \le 0.65$ (e.g., missed `Earthquake` finish) |
 
 * **Fog-of-War Attribution:** Tag every Mistake/Blunder as **`Observable Blunder`** (refuted using revealed cards in `enemy_seen`) or **`Hidden-Info Risk`** (refuted only by an unrevealed card in `enemy_unseen_slots`).
-* **CAPS-Style Accuracy Score:** $\text{Accuracy} = 100 \cdot \exp\!\big(-k \cdot \overline{\Delta P}_{\text{weighted}}\big)$ across evaluated decisions, calibrated so `Everlight` scores ~82–88 and top-ladder policies score ~90–96.
+* **CAPS-Style Accuracy Score:** $\text{Accuracy} = 100 \cdot \exp\!\big(-k \cdot \overline{\Delta P}_{\text{weighted}}\big)$ across evaluated decisions, calibrated so `Everlight` scores ~82–88, top-ladder human pros score ~90–94, and the **super-human Hog 2.6 EQ engine** defines the ~96–99+ reference ceiling.
 
 ### 5.4 Zero-Hallucination LLM Coach (`critique/coach.py`)
 
@@ -284,7 +285,9 @@ royaleengine/
 │   ├── phase0.yaml                  # [DONE] Phase 0 paths, benchmark grid, checkpoint sync config
 │   ├── phase1_default.yaml          # [DONE] 2.42M Backbone A config (update in v14)
 │   ├── phase1_smoke.yaml            # [DONE] 642k smoke config (validated across v1-v13)
-│   └── phase2_hog26_2p4m.yaml       # [v14]  Production 2.42M + Phase 2 Everlight/d=1 + 10.5h T4 DDP config
+│   ├── phase2_hog26_2p4m.yaml       # [DONE] Production 2.42M + Phase 2 Everlight/d=1 + 10.5h T4 DDP config
+│   ├── phase2b_hog26_2p4m.yaml      # [DONE] Phase 2B continuation config (v15-v19 on 2x T4 DDP)
+│   └── phase3_tpu_v31_exit.yaml     # [DONE] Scaled ~6.3M Z_2-equivariant ObsEncoder v3.1 + TPU v5e-8 ExIt config
 ├── sim/
 │   ├── jvm_utils.py                 # [DONE] JDK 21 auto-discovery for JPype, crforge path resolution
 │   ├── deck_pool.py                 # [DONE] HOG_26_EQ + 25 meta decks + 4 tower troops + SLOT_EVO/HERO
@@ -298,7 +301,8 @@ royaleengine/
 │   └── search_teacher.py            # [DONE] Clean-room depth 0/1/2 lookahead + minimax teacher across 25 decks
 ├── features/
 │   ├── card_stats.py                # [DONE] 24 normalized crforge stats across 92 cards + EV1/Hero/Champ
-│   ├── encoder.py                   # [DONE -> v14 5-tier opp_tier] Vectorized CTDE encoder v3.0
+│   ├── encoder.py                   # [DONE] Vectorized CTDE encoder v3.0 / v3.1 (5-tier opp_tier + tower troops)
+│   ├── tower_troop.py               # [DONE] Simulator-agnostic TowerTroopObs contract (v3.1) & resource tracker
 │   └── mirror.py                    # [DONE] NumPy + Torch 18x32 horizontal flip & replay mirroring
 ├── models/
 │   ├── dilated_resnet_gru.py        # [DONE] Backbone A (2.42M default / 642k smoke), fused cuDNN GRU, ONNX export
@@ -307,8 +311,10 @@ royaleengine/
 │   └── hybrid_entity_net.py         # [Phase 3] Optional Backbone B (Entity Transformer + Spatial U-Net)
 ├── training/
 │   ├── reward.py                    # [DONE] Potential tower HP + leak + premature King activation + annealing
-│   ├── bc_warmstart.py              # [DONE -> v14 stratified bc_aux] Compact BC warm-start + mirror MSE + aux chunks
-│   ├── ppo_learner.py               # [DONE -> v14 upgrades] Recurrent CTDE DDP PPO + AMP + sync + resume
+│   ├── bc_warmstart.py              # [DONE] Stratified BC warm-start + mirror MSE + aux chunks
+│   ├── ppo_learner.py               # [DONE] Recurrent CTDE DDP PPO + AMP + SIL + sync + resume
+│   ├── tpu_exit_trainer.py          # [DONE] TPU v5e-8 host-CPU ExIt orchestrator (v3.1 multi-deck/tower)
+│   ├── tpu_xla_worker.py            # [DONE] Pure PyTorch-XLA TPU v5e-8 BF16 worker for BC & ExIt
 │   ├── league.py                    # [Phase 3] PFSP manager (50-100 FP16 VRAM checkpoints + exploiters)
 │   └── exit_distill.py              # [Phase 3] Expert Iteration (lookahead search -> policy/value distillation)
 ├── search/
@@ -333,11 +339,12 @@ royaleengine/
 │   └── kaggle_kernel/               # [DONE -> v14+TpuV5E8] 2x T4 DDP runner + TpuV5E8 probe/BC/ExIt metadata & runner
 ├── tests/                           # [DONE] 9 automated pytest suites covering sim, features, models, PPO, eval, sync
 ├── docs/
-│   ├── implementation_plan.md       # [DONE] This master plan (post-v14b + dual-pool T4/TPU)
+│   ├── implementation_plan.md       # [DONE] Master plan (#1 Top Ladder & Super-Human goal, dual-pool T4/TPU)
 │   ├── phase0_report.md             # [DONE] Phase 0 benchmarks & parity report
 │   ├── phase0_bench_m1.json         # [DONE] Raw M1 Air benchmark telemetry
 │   ├── phase1_report.md             # [DONE] Phase 1 completion report
-│   └── kaggle_v5..v14b_audit_report.md # [DONE] 10 full forensic audit reports (v5 through v14b)
+│   ├── tower_troop_obs_design.md    # [DONE] Simulator-agnostic ObsEncoder v3.1 tower-troop design spec
+│   └── kaggle_v5..v18_audit_report.md # [DONE] 14 full forensic audit reports (v5 through v18)
 └── third_party/                     # [gitignored binaries + tracked SOURCES.md]
 ```
 
@@ -368,46 +375,51 @@ royaleengine/
 7. **Create `configs/phase2_hog26_2p4m.yaml`:** `2.42M` Backbone A, `48` envs (`24/rank`), `steps=192`, `num_minibatches=4/rank`, escalating curriculum (`upd >= 300`: `search_d1 0.15 + everlight 0.15`; `upd >= 600`: `everlight 0.35`).
 8. **Local Verification (`~10 min`):** Run full `pytest`, `ruff check`, a 5-update smoke test verifying stratified spell quotas, `P_win` logging, batched `Everlight` RPC, and `max_wall_minutes` graceful exit.
 
-### Phase 2A `v14 / v14b` (`u1–u599` on `2× T4`, Audited ✅) → Immediate `v15` Continuation (`2× T4`) + Parallel `TPU v5e-8` Onboarding
+### Phase 2A/2B `v14–v19` (`2× T4` DDP) + Parallel `TPU v5e-8` `ObsEncoder v3.1 / Z_2` Track
 
-* **Phase 2A/2B `v14 / v14b` Milestone ([v14b audit](kaggle_v14b_audit_report.md)):** Completed `599` updates on `2× T4` (`2.51M` Backbone A, `max_frames_per_microbatch=512`, `88–91` non-eval `sps` with `25% Everlight + 15% search_d1`). Audit diagnosed 5 concrete RL/eval fixes (`self_snapshot` deck isolation, global rollout tier normalization, anchor handoff timing, `DET_EVAL` fixes, and `everlight_sample=False`).
-* **Immediate `v15` Track (`2× T4`, `30 h/wk`):** Apply the 5 audit fixes and resume `v14b` from `u599 → u1200` on `2× T4` (`max_wall_minutes: 630`), executing **Anchor Handoff** once `WR vs Everlight >= 35%` and gating on **`>= 45–50%` WR vs `Everlight`** across 25 meta decks, **`>= 90%`** vs `SearchTeacher(d=1)`, **`>= 26/28` micro-tests**, and `P_win` Brier `< 0.18`.
-* **Parallel `TPU v5e-8` Onboarding Track (`20 h/wk` separate quota):** Run the 5-min `TpuV5E8` container probe (`os.cpu_count()`, `free -h`, `torch_xla` PJRT, `crforge` scaling) and add `<50`-line branchless XLA hygiene (`models/dilated_resnet_gru.py`, `training/bc_warmstart.py`) with zero disruption to `v15` on `2× T4`.
+* **Phase 2A/2B `v14–v18` Progress ([v14b audit](kaggle_v14b_audit_report.md) → [v18 audit](kaggle_v18_audit_report.md)):** `v14–v18` validated `2.51M` Backbone A on `2× T4` DDP (`0/350` positive `policy_loss`, `1666.7` anchored Elo `mir`, `76–81%` H2H vs `v15`, `41.7% det / 37.5% sto / 33.3% mir` EMA `Everlight` Meta in `v18`). **`v19` (`21bb7f6`)** is committed on `2× T4` (`@10` clean-midgame standoff fix, unblocked `best_*` gating, stratified `SIL` quota, `EL=0.48` + stochastic `Everlight` diversity), gating on **`>= 45–50%` WR vs `Everlight`** across 25 meta decks, **`>= 90%`** vs `SearchTeacher(d=1)`, **`>= 25–26/28` micro-tests**, and `P_win` Brier `< 0.18`.
+* **Parallel `TPU v5e-8` `ObsEncoder v3.1` + `Z_2` Track (`20 h/wk` separate quota):** `features/tower_troop.py`, `training/tpu_exit_trainer.py`, `training/tpu_xla_worker.py`, and `configs/phase3_tpu_v31_exit.yaml` (`~6.3M` `Z_2`-equivariant `ObsEncoder v3.1` across all 4 tower troops) are implemented to bypass the `2.51M` T4 capacity wall and drive multi-round `ExIt` scaling.
 
 ### Phase 2B (`TPU v5e-8` BC + Dual-Pool RL + OCI Setup): Clean-Room Multi-Deck Opponent + Website MVP v0.1
 
-1. **Clean-Room Multi-Deck Opponent Stage-0 BC on `TPU v5e-8` (`25` decks, concurrent with `v15`):** Generate `2,000–4,000` `SearchTeacher(d=1)` multi-deck episodes on TPU VM host vCPUs and train Stage-0 BC in static-shape `BF16` (`max_wall_minutes: 480`), publishing `bc_init_multideck_2p5m.pt` to HF Hub.
-2. **Multi-Deck RL + OCI Website MVP v0.1:** Run Multi-Deck RL vs `SearchTeacher` + Phase 2A Hog EQ (on `2× T4`, or on `TPU v5e-8` once the static-shape `torch_xla` PPO wrapper lands). Provision OCI Always Free ARM via [oci_bootstrap.sh](../scripts/oci_bootstrap.sh), start 24/7 [oci_eval_daemon.py](../infra/oci_eval_daemon.py), and launch MVP v0.1 (`web/backend/` + `web/frontend/`).
+1. **Clean-Room Multi-Deck Opponent Stage-0 BC on `TPU v5e-8` (`25` decks + 4 tower troops):** Generate `2,000–4,000` `SearchTeacher(d=1)` multi-deck episodes on TPU VM host vCPUs and train Stage-0 BC in static-shape `BF16` (`max_wall_minutes: 480`), publishing `bc_init_multideck_2p5m.pt` (and `v3.1` weights) to HF Hub.
+2. **Multi-Deck RL + OCI Website MVP v0.1:** Run Multi-Deck RL vs `SearchTeacher` + Phase 2A/2B Hog EQ (on `2× T4`, or on `TPU v5e-8` once the static-shape `torch_xla` PPO wrapper lands). Provision OCI Always Free ARM via [oci_bootstrap.sh](../scripts/oci_bootstrap.sh), start 24/7 [oci_eval_daemon.py](../infra/oci_eval_daemon.py), and launch MVP v0.1 (`web/backend/` + `web/frontend/`).
 * **Phase 2B Exit Gate:** Multi-Deck Opponent beats `SearchTeacher(d=1)` **`>= 75%`** across 25 meta decks; Website MVP v0.1 live on OCI ARM + Cloudflare Pages.
 
-### Phase 3A (`2× T4` Main League + `TPU v5e-8` Exploiters & Ablations): PFSP League RL & Architecture Bake-Off
+### Phase 3A (`2× T4` Main League + `TPU v5e-8` `v3.1` Scaling & Exploiters): Multi-Cycle PFSP League & Hard-Counter Exploiters
 
-1. **PFSP League on `2× T4` (`30 h/wk`, `max_wall_minutes: 630`):** Hold 50–100 FP16 historical checkpoints in T4 VRAM (`~4.8 MB` each) and sample via Prioritized Fictitious Self-Play:
-   * `35%` Adaptive **Clean-Room Multi-Deck Opponent Policy** (latest + PFSP history).
-   * `25%` **Targeted Archetype Exploiters** (short 4–8h clean-room RL runs specialized on hard Hog EQ counters — `LavaLoon`, `Splashyard`, `X-Bow 3.0`, `Log Bait`, `Royal Recruits`, `Miner Poison`, `Bridge Spam`, `Golem`; run **on `TPU v5e-8`** (`20 h/wk`) once static-shape `torch_xla` PPO lands so they consume zero T4 league hours).
-   * `20%` **`FirstLight_CR` Anchors** (`Everlight` + `hog26-specialist1/2.pt` via compatibility wrapper on `2× T4`).
+1. **Scaled `ObsEncoder v3.1` + `Z_2`-Equivariant Backbone (`TPU v5e-8` `128 GB` `BF16`):** Graduate from the `2.51M` `v3.0` T4 workhorse to **`~6.3M–10M+` exact `Z_2` Reflection-Equivariant `ObsEncoder v3.1`** (`configs/phase3_tpu_v31_exit.yaml`, covering `Princess`, `Cannoneer`, `Dagger Duchess`, `Royal Chef`), benchmarking optional **Backbone B (`HybridEntitySpatialNet`)** in `BF16` HBM and promoting whichever wins Elo per compute-hour.
+2. **Multi-Cycle PFSP League on `2× T4` (`30 h/wk`, `max_wall_minutes: 630`):** Hold 50–100 FP16 historical checkpoints in T4 VRAM (`~4.8–12 MB` each) and sample via Prioritized Fictitious Self-Play across multiple league cycles:
+   * `35%` Adaptive **Clean-Room Multi-Deck Opponent Policy** (latest + PFSP history across 25+ meta decks & 4 tower troops).
+   * `25%` **Iterative Hard-Counter Exploiters** (short 4–8h clean-room RL runs trained specifically to find leaks in the latest Hog 2.6 EQ policy across hard counters — `LavaLoon`, `Splashyard`, `X-Bow 3.0`, `Log Bait`, `Royal Recruits`, `Miner Poison`, `Bridge Spam`, `Golem`; run **on `TPU v5e-8`** (`20 h/wk`) once static-shape `torch_xla` PPO lands so they consume zero T4 league hours).
+   * `20%` **`FirstLight_CR` Anchors** (`Everlight` + `hog26-specialist1/2.pt` via compatibility wrapper on `2× T4`, used strictly as benchmark/diversity sparring).
    * `20%` **Hog 2.6 EQ Mirror PFSP**.
-2. **`TPU v5e-8` Architecture Ablations (Replacing Colab Pro CUs):** Benchmark **exact `Z_2` Reflection-Equivariant Backbone A**, **`5M–10M` capacity scaling**, and **Backbone B (`HybridEntitySpatialNet`)** in `128 GB` native `BF16` HBM; promote only if winning Elo per compute-hour.
 
-### Phase 3B (`2× T4` Micro/Reward Polish + `TPU v5e-8` `ExIt` & Distillation): Top-Ladder Polish
+### Phase 3B (`2× T4` Micro/Pure-Win Polish + `TPU v5e-8` Multi-Round `ExIt` & Distillation): Super-Human Polish
 
-1. **250 ms Reactive Micro + Human Delay (`2× T4`):** Fine-tune at **`decision_ticks=5` (250 ms)** + `fast_chain_ticks=1` and enable [delay_wrapper.py](../sim/delay_wrapper.py) (`3–7` tick jitter).
-2. **Pure Win-Rate Annealing & `P_win` Temperature Calibration:** Linearly anneal `alpha_stage: 1.0 → 0.0`, `frozen_bc_kl → 0.0`, `gamma → 0.9995`, and fit scalar temperature calibration on held-out matches.
-3. **Expert Iteration on `TPU v5e-8` (`search/rollout_search.py` + `training/exit_distill.py`):** Run 2–3 rounds of parallel `fork_exact` lookahead search on TPU VM host vCPUs over hard PFSP/exploiter positions and distill improved policy/value targets in `BF16` at **\$0** (saving Modal credits strictly for live website bursts).
-* **Phase 3 Exit Gate:** **`>= 60–65%` WR vs `Everlight`** across 25 meta decks, **`> 50%` vs `hog26-specialist1/2.pt`**, **`>= 27/28` (`> 95%`) micro-tests**, `P_win` Brier `< 0.14` & ECE `< 0.03`, and zero obvious macro/King-activation blunders on manual inspection.
+1. **Super-Human Micro Reflexes (`2× T4`):** Fine-tune at **`decision_ticks=5` (250 ms)** (and benchmark `2–4` ticks [100–200 ms]) + `fast_chain_ticks=1`. Keep `crforge` native `PLAY_DELAY_TICKS=20` enforced and keep [delay_wrapper.py](../sim/delay_wrapper.py) (`3–7` tick jitter) **OFF for Uncapped Fair Super-Human Mode** (exposing it strictly as an optional human-reaction-matched evaluation toggle).
+2. **Zero-Tether Pure Win-Rate Self-Play & `P_win` Calibration:** Anneal `alpha_stage: 1.0 → 0.0`, **`bc_kl → 0.0`**, **`frozen_bc_kl → 0.0`**, `bc_aux = 0.0`, `gamma → 0.9995`, and fit scalar temperature calibration on held-out matches so zero imitation bias caps super-human play.
+3. **Multi-Round Expert Iteration on `TPU v5e-8` (`search/rollout_search.py` + `training/exit_distill.py`):** Run 2–4+ AlphaZero-style rounds of parallel `fork_exact` lookahead search on TPU VM host vCPUs over hard PFSP/exploiter/losing states and distill improved policy/value targets in `BF16` at **\$0** (saving Modal credits strictly for live website bursts).
+* **Phase 3 Super-Human Policy Exit Gate:**
+  * **`>= 80–85%` WR vs `Everlight v15`** across 25 meta decks as a **raw neural policy** (**`>= 90%`** with decision-time search).
+  * **`>= 75%` WR vs `hog26-specialist1/2.pt`** (under fair delay parity).
+  * **`28/28` (100%)** core [micro_tests.py](../eval/micro_tests.py) + **`>= 95%`** on expanded pro/super-human counter-play & tower-troop drills.
+  * **Exploiter & League Robustness:** **`>= 45–50%` WR** even against dedicated fresh hard-counter Exploiters (`LavaLoon`, `Splashyard`, `X-Bow 3.0`, `Log Bait`, `Royal Recruits`, `Miner Poison`) and **`>= 65%` aggregate WR** across the 25-deck clean-room league.
+  * `P_win` Brier `< 0.12` & ECE `< 0.025`, and zero obvious macro, King-activation, or spell-cycle blunders on manual inspection.
 
-### Phase 4 (Weeks 13–16): Search-Augmented Bot, Full Chess.com-Style Game Review Website & Human Feedback Loop
+### Phase 4 (Weeks 13–16): Search-Augmented Super-Human Bot, #1 Pro Benchmarking, Full Game Review Website & Human Feedback Loop
 
-1. **Phase 4A — Search-Augmented Bot, Full Game Review (`critique/analyzer.py`, `critique/coach.py`), & Public Arena:**
-   * Benchmark `Policy + rollout_search` (`0.5s`, `2s`, `5s` budgets) over raw policy vs `Everlight` and human masters.
+1. **Phase 4A — Search-Augmented Super-Human Bot, #1 Human Pro Benchmarking, & Full Game Review (`critique/analyzer.py`, `critique/coach.py`):**
+   * Benchmark `Policy + rollout_search / MCTS` (`0.25s`, `0.5s`, `2s`, `5s` budgets) over raw policy vs `Everlight`, Exploiter ensembles, and **#1 / Top-200 Path of Legends human masters** in blind `crforge` matches.
+   * **Phase 4 Super-Human Exit Gate:** Achieve **`>= 65–75%+` WR in Uncapped Fair Super-Human Mode** (and **`>= 55%+` WR even with optional human-reaction-matched `delay_wrapper` enabled**) against Ultimate Champion / Top-200 & #1-caliber human pros in blind `crforge` matches.
    * Ship full Chess.com-style Game Review UI (2-ply `rollout_search` refutation & best-line playback, CAPS accuracy, `Observable` vs `Hidden-Info` blunder tags, "Practice From This Position", zero-hallucination LLM Coach graded on 50 reviews with strong players).
-   * Launch public **"Beat the Hog 2.6 EQ Bot"** arena on OCI ARM; convert every human win over the bot into a new [micro_tests.py](../eval/micro_tests.py) drill and Exploiter seed!
+   * Launch public **"Beat the Hog 2.6 EQ Bot"** arena on OCI ARM; convert every human win over the bot into a new [micro_tests.py](../eval/micro_tests.py) drill and Exploiter / `ExIt` seed!
 2. **Phase 4B — Real Ladder Video-to-`crforge` Replay Parser (`TPU v5e-8` Training + Modal Inference):**
    * Train the HUD OCR & card/unit detector in `BF16` on **`TPU v5e-8`** (`\$0`), then serve async `.mp4` uploads on **Modal** → `SnapshotManager.start_from_replay` 10–15s periodic resync → full `critique/analyzer.py` + AI Coach review.
 
 ---
 
-## 8. Key Risks & Mitigations (Post–`v14b`, Dual-Pool `2× T4` + `TPU v5e-8` & Website)
+## 8. Key Risks & Mitigations (Post–`v18`, Dual-Pool `2× T4` + `TPU v5e-8` & Super-Human Scaling)
 
 | Risk | Concrete Impact | Mitigation |
 | :--- | :--- | :--- |
@@ -419,14 +431,14 @@ royaleengine/
 | **6. Shaped `V_obs` Distorting Website Eval Bar** | `V_obs` compresses 100% wins to `+0.55` (`v13`) and tracks shaping HP diffs. | Add detached **`P_win(s_obs)` BCE head** trained directly on `{0, 0.5, 1}` outcomes + held-out temperature scaling. |
 | **7. LLM Coaching Hallucinations** | LLMs invent card interactions or misread elixir math if fed raw text. | Pass **only deterministic `crforge` JSON counterfactual diffs**; verify 50 reviews with strong players before public launch. |
 | **8. Video-CV Replay Reconstruction Drift** | Early CV timing errors cascade over 3–5 min Clash Royale matches. | Ship **Track A (zero-CV Web Arena + `.replay.json`)** first; in Track B use `SnapshotManager.start_from_replay` 10–15s periodic state resyncs. |
-| **9. `TPU v5e-8` XLA Recompilation & No-CUDA `Everlight` Constraint** | Dynamic batch/sequence shapes (`has_done` GRU split, `fast_chain`, `snap_envs`, tail chunks) trigger catastrophic XLA recompiles; TPU VMs have no CUDA GPU for `Everlight`. | Run mandatory 5-min `TpuV5E8` probe first; enforce branchless GRU + static-shape BC/PPO padding, native `BF16` (no `GradScaler`), and route strictly clean-room workloads (Multi-Deck BC, `ExIt`, ablations, clean-room Exploiters, CV) to TPU while keeping `Everlight` on `2× T4`. |
+| **9. `TPU v5e-8` XLA Recompilation & No-CUDA `Everlight` Constraint** | Dynamic batch/sequence shapes (`has_done` GRU split, `fast_chain`, `snap_envs`, tail chunks) trigger catastrophic XLA recompiles; TPU VMs have no CUDA GPU for `Everlight`. | Run mandatory 5-min `TpuV5E8` probe first; enforce branchless GRU + static-shape BC/PPO padding, native `BF16` (no `GradScaler`), and route strictly clean-room or host-CPU-stepped workloads (`ExIt`, Multi-Deck BC, ablations, clean-room Exploiters, CV) to TPU while keeping GPU-batched `Everlight` RL on `2× T4`. |
+| **10. External Teacher & Model Capacity Ceiling Blocking Super-Human Play** | `2.51M` `v3.0` + `Everlight` imitation plateaus near strong Ultimate Champion (`~42%` EMA `EL` Meta in `v18`) without breaking #1 human pros or surviving hard counters. | Scale to **`~6.3M–10M+` `Z_2`-equivariant `ObsEncoder v3.1`** (`TPU v5e-8` `128 GB` `BF16`), enforce full zero-tether detachment (`bc_kl=0, frozen_bc_kl=0, alpha_stage=0`), run multi-cycle PFSP + iterative Hard-Counter Exploiters + multi-round `ExIt`, and pair with real-time `rollout_search` / MCTS at inference. |
 
 ---
 
-## 9. Immediate Post–`v14b` Dual-Track Execution Checklist
+## 9. Immediate Dual-Track Execution Checklist (Post–`v18` → Super-Human Scaling)
 
-1. **Track A (`2× T4`, `30 h/wk`) — Ship `v15` Fixes & Resume From `v14b` `u599`:** Implement the 5 targeted RL/eval fixes from [kaggle_v14b_audit_report.md](kaggle_v14b_audit_report.md) (`self_snapshot` deck isolation, global rollout tier normalization, anchor handoff timing, `DET_EVAL` fixes, `everlight_sample=False`), verify via local `pytest` + 5-update smoke, and resume `v15` `u599 → u1200` on `2× T4` (`max_wall_minutes: 630`).
-2. **Track B (`TPU v5e-8`, `20 h/wk` Separate Quota) — 5-Min Environment Probe:** Push a lightweight `TpuV5E8` probe kernel (`"enable_gpu": false, "enable_tpu": true, "machine_shape": "TpuV5E8"`) to confirm exact exposed `os.cpu_count()`, `free -h`, `torch` / `torch_xla` PJRT `xmp.spawn` behavior, and JDK 21 `crforge` scaling (`4 / 8 / 16 / 32` threads).
-3. **Add Lightweight XLA Hygiene (`<50` Lines):** Make `forward_sequence` in [dilated_resnet_gru.py](../models/dilated_resnet_gru.py) branchless on `device.type == "xla"` and remove host-sync `.any()` / tail-chunk shape variation in [bc_warmstart.py](../training/bc_warmstart.py) with `torch.autocast("xla", dtype=torch.bfloat16)`.
-4. **Launch Concurrent Phase 2B Multi-Deck Opponent BC on `TPU v5e-8`:** Generate `2,000–4,000` `SearchTeacher(d=1)` episodes across 25 meta decks and train `bc_init_multideck_2p5m.pt` (`max_wall_minutes: 480`) in parallel with `v15` at **\$0** marginal cost.
-5. **Provision OCI ARM MVP v0.1 & Prep Static-Shape XLA PPO Adapter:** Bring up [oci_eval_daemon.py](../infra/oci_eval_daemon.py) + Arena MVP v0.1, then add static-bucket PPO padding (`training/ppo_learner.py`) only after Track A & Multi-Deck BC succeed so Phase 3A Exploiters and Phase 3B `ExIt` can tap the full `20 h/wk` TPU pool.
+1. **Track A (`2× T4`, `30 h/wk`) — Run `v19` (`21bb7f6`) & Advance Phase 2B:** Execute `v19` on `2× T4` (`max_wall_minutes: 630`) validating `@10` standoff resolution, unblocked `best_*` saves, stratified `SIL`, and stochastic `Everlight` diversity toward the `>= 45–50%` `EL` Meta milestone.
+2. **Track B (`TPU v5e-8`, `20 h/wk` Separate Quota) — Launch `ObsEncoder v3.1` `Z_2` `~6.3M` `ExIt` Pipeline:** Run `scripts/kaggle_tpu_kernel/train_tpu_exit.py` with `configs/phase3_tpu_v31_exit.yaml` to train the `Z_2`-equivariant tower-troop-aware backbone via multi-round `SearchTeacher(d=1)` `ExIt` distillation in `BF16` at **\$0**.
+3. **Graduate Beyond Imitation Into Phase 3A PFSP League & Hard-Counter Exploiters:** Stand up `training/league.py` + `search/rollout_search.py` + `training/exit_distill.py` + clean-room Multi-Deck Opponent & iterative Hard-Counter Exploiters (`LavaLoon`, `Splashyard`, `X-Bow 3.0`, `Log Bait`, `Royal Recruits`, `Miner Poison`), severing all `bc_kl / frozen_bc_kl` tethers (`→ 0.0`) as pure-win self-play takes over.
+4. **Provision OCI ARM MVP v0.1 & Launch Pro/Public Arena Feedback Loop:** Bring up [oci_eval_daemon.py](../infra/oci_eval_daemon.py) + Arena MVP v0.1 (`web/backend/` + `web/frontend/`), benchmark `Policy + rollout_search` vs #1/Top-200 human players, and convert every human win into new [micro_tests.py](../eval/micro_tests.py) drills and Exploiter/`ExIt` seeds.

@@ -21,7 +21,12 @@ from sim.action_space import (
     FactorizedActionSpace,
 )
 from sim.delay_wrapper import EXTRA_PENDING_DIM
-from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker
+from sim.fog_of_war import (
+    CYCLE_LENGTH,
+    SELF_CYCLE_BASE_DIM,
+    OpponentBeliefTracker,
+    SelfCycleTracker,
+)
 
 from .card_stats import CardStatsTable, hero_or_evo_base_name
 from .tower_troop import TowerResourceTracker, TowerTroopRegistry
@@ -48,6 +53,7 @@ BELIEF_OFFSET = ABILITY_CTX_END  # 107
 BELIEF_DIM = 3
 GLOBAL_SCALAR_DIM = BELIEF_OFFSET + BELIEF_DIM  # 110
 ENEMY_SEEN_META_DIM = 5 + (CYCLE_LENGTH + 1)  # 10: 5 base + 5-way one-hot(cards_until_hand)
+SELF_CYCLE_META_DIM = SELF_CYCLE_BASE_DIM + (CYCLE_LENGTH + 1)  # 11: 6 base + 5-way one-hot(cuh)
 
 PRIV_PENDING_OFFSET = 20
 PRIV_ABILITY_OFFSET = 36
@@ -106,6 +112,8 @@ class EncoderBatch:
     ability_champ_ids: np.ndarray  # (B, 2) int64
     enemy_seen_ids: np.ndarray  # (B, 8) int64
     enemy_seen_meta: np.ndarray  # (B, 8, 10) float32
+    self_cycle_ids: np.ndarray  # (B, 8) int64
+    self_cycle_meta: np.ndarray  # (B, 8, 11) float32
 
     # Action factorized masks
     type_mask: np.ndarray  # (B, 4) bool
@@ -143,6 +151,8 @@ class EncoderBatch:
             "ability_champ_ids": torch.from_numpy(self.ability_champ_ids).to(device),
             "enemy_seen_ids": torch.from_numpy(self.enemy_seen_ids).to(device),
             "enemy_seen_meta": torch.from_numpy(self.enemy_seen_meta).to(device),
+            "self_cycle_ids": torch.from_numpy(self.self_cycle_ids).to(device),
+            "self_cycle_meta": torch.from_numpy(self.self_cycle_meta).to(device),
             "type_mask": torch.from_numpy(self.type_mask).to(device),
             "slot_mask": torch.from_numpy(self.slot_mask).to(device),
             "tile_mask": torch.from_numpy(self.tile_mask).to(device),
@@ -200,6 +210,7 @@ class ObsEncoder:
         self.evo_need_by_id = card_stats.evo_cycle_need_for_vocab(self.vocab_names)
         self.action_space = FactorizedActionSpace.from_schema(schema)
         self.belief_tracker = OpponentBeliefTracker(schema)
+        self.self_cycle_tracker = SelfCycleTracker(schema, evo_need_by_id=self.evo_need_by_id)
 
         # Lookup table flagging evo/hero/champion vocabulary rows (index = vocab_id + 1)
         self._is_special_form = np.zeros(self.vocab_size + 1, dtype=np.float32)
@@ -309,6 +320,13 @@ class ObsEncoder:
         self._flag_hidden = s.flags["hidden"]
         self._flag_invisible = s.flags["invisible"]
         self._flag_underground = s.flags["underground"]
+
+    def reset_trackers(self) -> None:
+        """Reset stateful observation trackers (self cycle and tower-troop estimators)."""
+        self.self_cycle_tracker.reset_all()
+        if self.tower_tracker is not None:
+            for slot_idx in range(self.tower_tracker._bsz):
+                self.tower_tracker.reset_slot(slot_idx)
 
     @staticmethod
     def _to_emb_id(raw_ids: np.ndarray, vocab_size: int) -> np.ndarray:
@@ -427,6 +445,8 @@ class ObsEncoder:
         delay_pending: np.ndarray | None = None,
         opp_obs: np.ndarray | None = None,
         opp_tier: np.ndarray | int | None = None,
+        *,
+        stream_ids: Sequence[int] | np.ndarray | None = None,
     ) -> EncoderBatch:
         """Encode `(B, seat_ints)` FAIR observations & `(B, 2307)` masks into `EncoderBatch`."""
         obs = np.asarray(seat_obs, dtype=np.int32)
@@ -573,6 +593,19 @@ class ObsEncoder:
         s_idx_seen = np.arange(8)[None, :]
         cuh_onehot[b_idx_seen, s_idx_seen, cuh_idx] = is_seen_mask.astype(np.float32)
         enemy_seen_meta = np.concatenate([base5, cuh_onehot], axis=-1).astype(np.float32)
+
+        # Fog-of-War self cycle tracking: (B, 8) deck IDs + (B, 8, 11) cycle metadata
+        self_cycle = self.self_cycle_tracker.extract_and_step(obs, stream_ids=stream_ids)
+        self_cycle_ids = np.where(
+            self_cycle.deck_ids > 0, np.clip(self_cycle.deck_ids, 0, self.vocab_size), 0
+        ).astype(np.int64)
+        sc_valid = self_cycle_ids > 0
+        sc_pos_known = sc_valid & (self_cycle.cards_until_hand >= 0)
+        sc_base = self_cycle.per_card_features * sc_valid[:, :, None].astype(np.float32)
+        sc_cuh_oh = np.zeros((bsz, 8, CYCLE_LENGTH + 1), dtype=np.float32)
+        sc_cuh_idx = np.clip(self_cycle.cards_until_hand, 0, CYCLE_LENGTH)
+        sc_cuh_oh[b_idx_seen, s_idx_seen, sc_cuh_idx] = sc_pos_known.astype(np.float32)
+        self_cycle_meta = np.concatenate([sc_base, sc_cuh_oh], axis=-1).astype(np.float32)
 
         # Entity rasterization onto (32, 18) grid + king_awake + ability unit coordinates
         ent_start = self.schema.header_ints
@@ -742,7 +775,23 @@ class ObsEncoder:
         g[:, ABILITY_CTX_START:ABILITY_CTX_END] = ab_features.reshape(bsz, ABILITY_CTX_DIM)
 
         next_id = self._to_emb_id(obs[:, self._h_next_card], self.vocab_size)
-        queue_ids = self._to_emb_id(obs[:, self._h_queue], self.vocab_size)
+        # Strict FoW queue_ids: next_id first, then remaining out-of-hand deck cards sorted
+        # ascending (never reads obs[:, self._h_queue], which exposes hidden initial queue order).
+        queue_ids = np.zeros((bsz, HAND_SLOTS), dtype=np.int64)
+        for b in range(bsz):
+            in_h = {int(x) for x in hand_ids[b] if int(x) > 0}
+            nxt = int(next_id[b])
+            q_list: list[int] = []
+            if nxt > 0 and nxt not in in_h:
+                q_list.append(nxt)
+            rem = sorted(
+                int(x)
+                for x in self_cycle_ids[b]
+                if int(x) > 0 and int(x) not in in_h and int(x) != nxt
+            )
+            q_list.extend(rem)
+            for qi, qid in enumerate(q_list[:HAND_SLOTS]):
+                queue_ids[b, qi] = qid
 
         priv_tuple: tuple[np.ndarray | None, ...] = (None,) * 6
         if opp_obs is not None:
@@ -770,6 +819,8 @@ class ObsEncoder:
             ability_champ_ids=ability_champ_ids,
             enemy_seen_ids=belief.seen_ids,
             enemy_seen_meta=enemy_seen_meta,
+            self_cycle_ids=self_cycle_ids,
+            self_cycle_meta=self_cycle_meta,
             type_mask=fact_masks.type_mask,
             slot_mask=fact_masks.slot_mask,
             tile_mask=fact_masks.tile_mask,

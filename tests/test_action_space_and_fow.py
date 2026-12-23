@@ -28,7 +28,7 @@ from sim.delay_wrapper import (
     DelayWrapperConfig,
     ExtraDelayBuffer,
 )
-from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker
+from sim.fog_of_war import CYCLE_LENGTH, OpponentBeliefTracker, SelfCycleTracker
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 
 
@@ -572,3 +572,239 @@ def test_force_opening_play_alternates_and_tiebreaker_finishes_without_truncatio
         assert float(done_res.rewards[1, 0]) == pytest.approx(1.0)
         assert float(done_res.rewards[1, 1]) == pytest.approx(-1.0)
         assert int(s.field(done_res.observations[1, 0], "tick")) > 6000
+
+
+def test_self_cycle_tracker_fow_starting_invisibility_and_4card_cycle(crforge_paths) -> None:
+    """Verify SelfCycleTracker tracks 4-card cycle strictly from FoW-legal state."""
+    from features.card_stats import CardStatsTable
+    from features.encoder import SELF_CYCLE_META_DIM, ObsEncoder
+
+    inst, tbl = crforge_paths
+    stats = CardStatsTable(tbl)
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        s = vb.schema
+        name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
+        mm_id = name_to_id["MightyMiner"]
+        tracker = SelfCycleTracker(s)
+        enc = ObsEncoder(s, vb.vocabulary, stats)
+
+        vb.reset(
+            [123],
+            list(HOG_26_EQ.cards),
+            list(META_OPPONENT_DECKS[0].cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(META_OPPONENT_DECKS[0].slots),
+        )
+
+        # Tick 0: 4 in hand (cuh=0), 1 next (cuh=1), 3 hidden queue cards (cuh=-1, pos_known=0)
+        obs0 = vb.observations[0, 0].copy()
+        sc0 = tracker.extract_and_step(obs0, stream_ids=[0])
+        deck0 = [int(x) for x in s.field(obs0, "deck")]
+        hand0 = [int(x) for x in s.field(obs0, "hand_card")]
+        next0 = int(s.field(obs0, "next_card"))
+        cuh_by_cid0 = {deck0[j]: int(sc0.cards_until_hand[0, j]) for j in range(8)}
+        feat_by_cid0 = {deck0[j]: sc0.per_card_features[0, j] for j in range(8)}
+
+        for cid in hand0:
+            assert cuh_by_cid0[cid] == 0
+            assert feat_by_cid0[cid][0] == 1.0  # pos_known
+            assert feat_by_cid0[cid][1] == 1.0  # in_hand
+            assert feat_by_cid0[cid][2] == 0.0  # is_next
+        assert cuh_by_cid0[next0] == 1
+        assert feat_by_cid0[next0][0] == 1.0
+        assert feat_by_cid0[next0][1] == 0.0
+        assert feat_by_cid0[next0][2] == 1.0
+        assert feat_by_cid0[next0][3] == pytest.approx(0.25)
+
+        hidden_init = [c for c in deck0 if c not in hand0 and c != next0]
+        assert len(hidden_init) == 3
+        for cid in hidden_init:
+            assert cuh_by_cid0[cid] == -1
+            assert list(feat_by_cid0[cid][:4]) == [0.0, 0.0, 0.0, 0.0]
+
+        # Strict FoW invariance: corrupting/shuffling H_QUEUE changes ZERO outputs
+        obs0_corrupt = obs0.copy()
+        q_idx = np.asarray(s.header["queue"], dtype=np.int64)
+        obs0_corrupt[q_idx] = obs0_corrupt[q_idx][::-1]
+        enc_clean = enc.encode_batch(obs0, vb.masks[0, 0], stream_ids=[0])
+        enc_corrupt = enc.encode_batch(obs0_corrupt, vb.masks[0, 0], stream_ids=[0])
+        assert enc_clean.self_cycle_meta.shape == (1, 8, SELF_CYCLE_META_DIM)
+        assert np.array_equal(enc_clean.self_cycle_ids, enc_corrupt.self_cycle_ids)
+        assert np.array_equal(enc_clean.self_cycle_meta, enc_corrupt.self_cycle_meta)
+        assert np.array_equal(enc_clean.queue_ids, enc_corrupt.queue_ids)
+        assert np.array_equal(enc_clean.global_scalars, enc_corrupt.global_scalars)
+
+        # Unknown cards have zeroed one-hot vector [6:11] in ObsEncoder
+        for j, cid in enumerate(deck0):
+            if cid in hidden_init:
+                assert np.all(enc_clean.self_cycle_meta[0, j, 6:11] == 0.0)
+
+        def _wait(n: int) -> None:
+            for _ in range(n):
+                vb.actions[0, 0] = s.wait
+                vb.actions[0, 1] = s.wait
+                vb.step()
+                tracker.extract_and_step(vb.observations[0, 0], stream_ids=[0])
+                tracker.extract_and_step(vb.observations[0, 1], stream_ids=[1])
+
+        def _play_card_and_refill(
+            prefer_cid: int | None = None, exclude: set[int] | None = None
+        ) -> int:
+            excl = exclude or set()
+            for _ in range(300):
+                o0 = vb.observations[0, 0]
+                hand = [int(x) for x in s.field(o0, "hand_card")]
+                pend = [int(x) for x in s.field(o0, "hand_pending")]
+                costs = [int(x) for x in s.field(o0, "hand_cost")]
+                cands: list[int] = []
+                if prefer_cid is not None and prefer_cid in hand:
+                    cands.append(hand.index(prefer_cid))
+                else:
+                    cands = [
+                        sl
+                        for _, sl in sorted((costs[sl], sl) for sl in range(4))
+                        if hand[sl] >= 0 and hand[sl] not in excl and pend[sl] == 0
+                    ]
+                for sl in cands:
+                    n_t = s.cols * s.rows
+                    open_t = np.flatnonzero(vb.masks[0, 0, 1 + sl * n_t : 1 + (sl + 1) * n_t])
+                    if len(open_t) > 0:
+                        played_cid = hand[sl]
+                        vb.actions[0, 0] = int(1 + sl * n_t + open_t[0])
+                        vb.actions[0, 1] = s.wait
+                        vb.step()
+                        tracker.extract_and_step(vb.observations[0, 0], stream_ids=[0])
+                        tracker.extract_and_step(vb.observations[0, 1], stream_ids=[1])
+                        # Step until played_cid has left hand and slot has refilled
+                        for _ in range(30):
+                            _wait(1)
+                            cur_h = [int(x) for x in s.field(vb.observations[0, 0], "hand_card")]
+                            if played_cid not in cur_h and all(c >= 0 for c in cur_h):
+                                return played_cid
+                _wait(1)
+            raise AssertionError("Failed to play a card and refill")
+
+        def _cuh_map() -> dict[int, int]:
+            o0 = vb.observations[0, 0]
+            sc = tracker.extract_and_step(o0, stream_ids=[0])
+            d = [int(x) for x in s.field(o0, "deck")]
+            return {d[j]: int(sc.cards_until_hand[0, j]) for j in range(8)}
+
+        # Wait until start cooldown opens
+        while int(s.field(vb.observations[0, 0], "play_open_in_ticks")) > 0:
+            _wait(1)
+
+        # Cycle until MightyMiner is in hand, then track its full 4-card cycle
+        for _ in range(8):
+            cur_h = [int(x) for x in s.field(vb.observations[0, 0], "hand_card")]
+            if mm_id in cur_h:
+                break
+            _play_card_and_refill()
+
+        # Reset episode and test fresh starting-hand invisibility -> 4-card cycle!
+        vb.reset(
+            [456],
+            list(HOG_26_EQ.cards),
+            list(META_OPPONENT_DECKS[0].cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(META_OPPONENT_DECKS[0].slots),
+        )
+        sc_fresh = tracker.extract_and_step(vb.observations[0, 0], stream_ids=[0])
+        assert int(np.sum(sc_fresh.cards_until_hand[0] == -1)) == 3  # Reset restored 3 unknowns!
+
+        while int(s.field(vb.observations[0, 0], "play_open_in_ticks")) > 0:
+            _wait(1)
+
+        # Play 1: cuh=4, 2 remaining initial cards still unknown (-1)
+        c1 = _play_card_and_refill()
+        m1 = _cuh_map()
+        assert m1[c1] == 4
+        assert sum(1 for v in m1.values() if v == -1) == 2
+
+        # Play 2: c1 -> 3, c2 -> 4, last remaining initial card deduced to 2 (0 unknowns!)
+        c2 = _play_card_and_refill(exclude={c1})
+        m2 = _cuh_map()
+        assert m2[c1] == 3
+        assert m2[c2] == 4
+        assert sum(1 for v in m2.values() if v == -1) == 0
+        assert sorted(v for v in m2.values() if v > 0) == [1, 2, 3, 4]
+
+        # Play 3: c1 -> 2, c2 -> 3, c3 -> 4
+        c3 = _play_card_and_refill(exclude={c1, c2})
+        m3 = _cuh_map()
+        assert m3[c1] == 2
+        assert m3[c2] == 3
+        assert m3[c3] == 4
+
+        # Play 4: c1 -> 1 (next card out of hand!), c2 -> 2, c3 -> 3, c4 -> 4
+        c4 = _play_card_and_refill(exclude={c1, c2, c3})
+        m4 = _cuh_map()
+        assert m4[c1] == 1
+        assert int(s.field(vb.observations[0, 0], "next_card")) == c1
+        assert m4[c2] == 2
+        assert m4[c3] == 3
+        assert m4[c4] == 4
+
+        # Play 5: c1 -> 0 (back in hand!)
+        c5 = _play_card_and_refill(exclude={c1, c2, c3, c4})
+        m5 = _cuh_map()
+        assert m5[c1] == 0
+        assert c1 in [int(x) for x in s.field(vb.observations[0, 0], "hand_card")]
+        assert m5[c2] == 1
+        assert m5[c3] == 2
+        assert m5[c4] == 3
+        assert m5[c5] == 4
+
+        # Multi-stream isolation: seat 1 tracker remained clean / independent of seat 0 plays
+        sc_s1 = tracker.extract_and_step(vb.observations[0, 1], stream_ids=[1])
+        assert int(np.sum(sc_s1.cards_until_hand[0] == -1)) == 3
+
+        # Mid-refill empty hand slot (EMPTY = -1) after back-to-back plays
+        saw_empty = False
+        for _ in range(200):
+            o0 = vb.observations[0, 0]
+            elix = int(s.field(o0, "elixir"))
+            costs = [int(x) for x in s.field(o0, "hand_cost")]
+            pend = [int(x) for x in s.field(o0, "hand_pending")]
+            cheap = [
+                sl
+                for _, sl in sorted((costs[sl], sl) for sl in range(4))
+                if costs[sl] <= 3 and pend[sl] == 0
+            ]
+            if elix >= 70_000 and len(cheap) >= 2:
+                n_t = s.cols * s.rows
+                sl_a, sl_b = cheap[0], cheap[1]
+                ta = np.flatnonzero(vb.masks[0, 0, 1 + sl_a * n_t : 1 + (sl_a + 1) * n_t])
+                tb = np.flatnonzero(vb.masks[0, 0, 1 + sl_b * n_t : 1 + (sl_b + 1) * n_t])
+                if len(ta) > 0 and len(tb) > 0:
+                    vb.actions[0, 0] = int(1 + sl_a * n_t + ta[0])
+                    vb.actions[0, 1] = s.wait
+                    vb.step()
+                    tracker.extract_and_step(vb.observations[0, 0], stream_ids=[0])
+                    vb.actions[0, 0] = int(1 + sl_b * n_t + tb[0])
+                    vb.actions[0, 1] = s.wait
+                    vb.step()
+                    tracker.extract_and_step(vb.observations[0, 0], stream_ids=[0])
+                    for _ in range(20):
+                        _wait(1)
+                        o_mid = vb.observations[0, 0]
+                        h_mid = [int(x) for x in s.field(o_mid, "hand_card")]
+                        if any(c < 0 for c in h_mid):
+                            saw_empty = True
+                            sc_mid = tracker.extract_and_step(o_mid, stream_ids=[0])
+                            d_mid = [int(x) for x in s.field(o_mid, "deck")]
+                            nxt_mid = int(s.field(o_mid, "next_card"))
+                            nxt_j = d_mid.index(nxt_mid)
+                            assert int(sc_mid.cards_until_hand[0, nxt_j]) == 0
+                            assert sc_mid.per_card_features[0, nxt_j, 1] == 0.0  # in_hand=0
+                            assert sc_mid.per_card_features[0, nxt_j, 2] == 1.0  # is_next=1
+                    break
+            _wait(1)
+        assert saw_empty

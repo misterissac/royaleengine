@@ -20,6 +20,7 @@ from features.encoder import (
     OPP_TIER_OFFSET,
     PRIV_ABILITY_OFFSET,
     PRIV_ABILITY_SLOT_DIM,
+    SELF_CYCLE_META_DIM,
     ObsEncoder,
     encode_opp_tier,
 )
@@ -454,6 +455,75 @@ def test_ctde_fow_isolation_model_params_and_gru_resets(crforge_paths) -> None:
         assert torch.allclose(d_sa.slot_logits, d_sp.slot_logits, atol=1e-5)
         assert torch.allclose(vo_sa, vo_sp, atol=1e-5)
         assert not torch.allclose(d_sa.type_logits, d_ss.type_logits)
+
+        # Verify self_cycle_ids / self_cycle_meta shapes, permutation invariance, cycle sensitivity,
+        # FoW queue-order invariance, and legacy checkpoint compatibility
+        assert b_ab.self_cycle_ids.shape == (1, 8)
+        assert b_ab.self_cycle_meta.shape == (1, 8, SELF_CYCLE_META_DIM)
+        sc_perm = torch.tensor([3, 1, 7, 0, 5, 2, 6, 4], dtype=torch.long)
+        t_sc = {k: v.clone() for k, v in t_in.items()}
+        t_sc["self_cycle_ids"] = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+        sc_meta_a = torch.zeros((1, 8, SELF_CYCLE_META_DIM), dtype=torch.float32)
+        sc_meta_a[0, :4, 0] = 1.0
+        sc_meta_a[0, :4, 1] = 1.0
+        sc_meta_a[0, :4, 6] = 1.0  # cuh = 0
+        sc_meta_a[0, 4] = torch.tensor([1, 0, 1, 0.25, 0, 0, 0, 1, 0, 0, 0], dtype=torch.float32)
+        sc_meta_a[0, 5] = torch.tensor([1, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 1], dtype=torch.float32)
+        t_sc["self_cycle_meta"] = sc_meta_a
+
+        t_sc_perm = {k: v.clone() for k, v in t_sc.items()}
+        t_sc_perm["self_cycle_ids"] = t_sc["self_cycle_ids"][:, sc_perm]
+        t_sc_perm["self_cycle_meta"] = t_sc["self_cycle_meta"][:, sc_perm]
+
+        t_sc_shift = {k: v.clone() for k, v in t_sc.items()}
+        sc_meta_shift = sc_meta_a.clone()
+        sc_meta_shift[0, 5] = torch.tensor([1, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0], dtype=torch.float32)
+        t_sc_shift["self_cycle_meta"] = sc_meta_shift
+
+        hx_sc = model_sens.init_hidden(1, "cpu")
+        with torch.no_grad():
+            d_sca, vo_sca, _, _ = model_sens.forward_step(t_sc, hx_sc)
+            d_scp, vo_scp, _, _ = model_sens.forward_step(t_sc_perm, hx_sc)
+            d_scs, _, _, _ = model_sens.forward_step(t_sc_shift, hx_sc)
+        assert torch.allclose(d_sca.type_logits, d_scp.type_logits, atol=1e-5)
+        assert torch.allclose(d_sca.slot_logits, d_scp.slot_logits, atol=1e-5)
+        assert torch.allclose(vo_sca, vo_scp, atol=1e-5)
+        assert not torch.allclose(d_sca.type_logits, d_scs.type_logits)
+
+        # FoW queue-order invariance: permuting H_QUEUE leaves all Actor tensors & logits identical
+        obs_q_perm = obs0.copy()
+        q_hdr = np.asarray(vb.schema.header["queue"], dtype=np.int64)
+        obs_q_perm[q_hdr] = obs_q_perm[q_hdr][::-1]
+        enc_fow = ObsEncoder(vb.schema, vb.vocabulary, stats)
+        b_q1 = enc_fow.encode_batch(obs0, mask0, stream_ids=[0])
+        b_q2 = enc_fow.encode_batch(obs_q_perm, mask0, stream_ids=[1])
+        assert np.array_equal(b_q1.queue_ids, b_q2.queue_ids)
+        assert np.array_equal(b_q1.self_cycle_ids, b_q2.self_cycle_ids)
+        assert np.array_equal(b_q1.self_cycle_meta, b_q2.self_cycle_meta)
+        with torch.no_grad():
+            dq1, _, _, _ = model_sens.forward_step(b_q1.to_torch("cpu"), hx_sc)
+            dq2, _, _, _ = model_sens.forward_step(b_q2.to_torch("cpu"), hx_sc)
+        assert torch.equal(dq1.type_logits, dq2.type_logits)
+        assert torch.equal(dq1.slot_logits, dq2.slot_logits)
+
+        # Legacy checkpoint compatibility: from_checkpoint infers use_self_cycle_obs=False,
+        # and load_state_dict_compat(..., zero_init_new_branches=True) gives step-0 parity
+        leg_cfg = DilatedResNetGRUConfig.smoke()
+        leg_cfg.use_self_cycle_obs = False
+        m_leg = DilatedResNetGRU(enc.card_stats_matrix, leg_cfg).eval()
+        leg_dict = leg_cfg.to_dict()
+        leg_dict.pop("use_self_cycle_obs", None)
+        inferred_cfg = DilatedResNetGRUConfig.from_checkpoint(leg_dict, m_leg.state_dict())
+        assert inferred_cfg.use_self_cycle_obs is False
+        m_upg = DilatedResNetGRU(enc.card_stats_matrix, DilatedResNetGRUConfig.smoke()).eval()
+        m_upg.load_state_dict_compat(m_leg.state_dict(), zero_init_new_branches=True)
+        with torch.no_grad():
+            dl, vl, _, _ = m_leg.forward_step(t_in, hx_sc)
+            du, vu, _, _ = m_upg.forward_step(t_in, hx_sc)
+        assert torch.allclose(dl.type_logits, du.type_logits, atol=1e-6)
+        assert torch.allclose(dl.slot_logits, du.slot_logits, atol=1e-6)
+        assert torch.allclose(dl.tile_logits, du.tile_logits, atol=1e-6)
+        assert torch.allclose(vl, vu, atol=1e-6)
 
         # With tile_conv zeroed out, static spatial prior is strictly symmetric across lanes
         with torch.no_grad():

@@ -20,6 +20,8 @@ class RewardConfig:
     lambda_king: float = 0.15
     lambda_stall: float = 0.02
     lambda_high_elixir_wait: float = 0.0
+    lambda_ab_retrigger: float = 0.0
+    lambda_early_heavy_open: float = 0.0
     draw_tiebreak_coef: float = 0.05
     alpha_stage: float = 1.0
 
@@ -165,6 +167,8 @@ class RewardShaper:
         elixir_leaked: np.ndarray,
         inactivity_stall: np.ndarray | None = None,
         high_elixir_wait: np.ndarray | None = None,
+        ab_retrigger: np.ndarray | None = None,
+        early_heavy_open: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Compute shaped rewards `(N, 2)` float32 and diagnostic components."""
         cur_phi = tower_hp_potential(self.schema, next_obs)
@@ -216,6 +220,16 @@ class RewardShaper:
             if high_elixir_wait is not None
             else np.zeros((self.num_envs, 2), dtype=np.float32)
         )
+        ab_ret = (
+            np.where(valid_2, np.asarray(ab_retrigger, dtype=np.float32), 0.0)
+            if ab_retrigger is not None
+            else np.zeros((self.num_envs, 2), dtype=np.float32)
+        )
+        eho = (
+            np.where(valid_2, np.asarray(early_heavy_open, dtype=np.float32), 0.0)
+            if early_heavy_open is not None
+            else np.zeros((self.num_envs, 2), dtype=np.float32)
+        )
 
         # Terminal draw tiebreak based on HP potential
         is_draw = (
@@ -233,6 +247,8 @@ class RewardShaper:
             - self.config.lambda_king * premature_king.astype(np.float32)
             - self.config.lambda_stall * stall
             - self.config.lambda_high_elixir_wait * hew
+            - self.config.lambda_ab_retrigger * ab_ret
+            - self.config.lambda_early_heavy_open * eho
         )
         total = (r_term + shaping).astype(np.float32)
 
@@ -249,5 +265,7 @@ class RewardShaper:
             "premature_king": premature_king,
             "leaked": leaked,
             "high_elixir_wait": hew,
+            "ab_retrigger": ab_ret,
+            "early_heavy_open": eho,
             "shaping": shaping,
         }

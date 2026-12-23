@@ -34,6 +34,8 @@ _ACTOR_SHARD_KEYS: tuple[str, ...] = (
     "ability_champ_ids",
     "enemy_seen_ids",
     "enemy_seen_meta",
+    "self_cycle_ids",
+    "self_cycle_meta",
     "type_mask",
     "slot_mask",
     "tile_mask",
@@ -81,6 +83,7 @@ def _compute_supervised_batch_loss(
     type_play_pos_weight: float,
     slot_label_smoothing: float,
     spell_weight: float,
+    eq_weight: float,
     wb_weight: float,
     ability_weight: float,
     mirror_augment: bool,
@@ -104,6 +107,11 @@ def _compute_supervised_batch_loss(
     outcomes = batch["outcomes"].to(device).transpose(0, 1).float().contiguous()
     sample_w = batch["sample_weight"].to(device).transpose(0, 1).float().contiguous()
     is_spell = batch["is_spell_play"].to(device).transpose(0, 1).bool().contiguous()
+    is_eq = (
+        batch["is_eq_play"].to(device).transpose(0, 1).bool().contiguous()
+        if "is_eq_play" in batch
+        else torch.zeros_like(is_spell)
+    )
     is_wb = batch["is_wincon_bldg_play"].to(device).transpose(0, 1).bool().contiguous()
     is_ab = batch["is_ability_play"].to(device).transpose(0, 1).bool().contiguous()
 
@@ -159,11 +167,12 @@ def _compute_supervised_batch_loss(
     w_type = policy_valid.float() * pos_w * sample_w.reshape(n_flat)
     type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
 
-    # Stratified card-category weights on plays (Spell / Wincon-Bldg / Ability)
+    # Stratified card-category weights on plays (Spell / Earthquake / Wincon-Bldg / Ability)
     sb_w = torch.ones_like(valid_f)
     sb_w = torch.where(is_ab.reshape(n_flat), torch.full_like(sb_w, float(ability_weight)), sb_w)
     sb_w = torch.where(is_wb.reshape(n_flat), torch.full_like(sb_w, float(wb_weight)), sb_w)
     sb_w = torch.where(is_spell.reshape(n_flat), torch.full_like(sb_w, float(spell_weight)), sb_w)
+    sb_w = torch.where(is_eq.reshape(n_flat), torch.full_like(sb_w, float(eq_weight)), sb_w)
 
     slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
     w_slot = slot_multi.float() * sb_w * sample_w.reshape(n_flat)
@@ -275,7 +284,9 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
 
     torch.manual_seed(int(flags["seed"]) + rank)
     ckpt_in = torch.load(flags["ckpt_in"], map_location="cpu", weights_only=False)
-    mcfg = DilatedResNetGRUConfig.from_dict(ckpt_in["model_config"])
+    mcfg = DilatedResNetGRUConfig.from_checkpoint(
+        ckpt_in["model_config"], ckpt_in["model_state"]
+    )
     card_stats_matrix = np.asarray(ckpt_in["card_stats_matrix"], dtype=np.float32)
 
     shard = torch.load(flags["shard"], map_location="cpu", weights_only=False)
@@ -355,6 +366,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                 type_play_pos_weight=float(flags["type_play_pos_weight"]),
                 slot_label_smoothing=float(flags["slot_label_smoothing"]),
                 spell_weight=float(flags["spell_weight"]),
+                eq_weight=float(flags["eq_weight"]),
                 wb_weight=float(flags["wb_weight"]),
                 ability_weight=float(flags["ability_weight"]),
                 mirror_augment=mir_aug,
@@ -440,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--type-play-pos-weight", type=float, default=1.5)
     parser.add_argument("--slot-label-smoothing", type=float, default=0.05)
     parser.add_argument("--spell-weight", type=float, default=2.0)
+    parser.add_argument("--eq-weight", type=float, default=2.5)
     parser.add_argument("--wb-weight", type=float, default=1.5)
     parser.add_argument("--ability-weight", type=float, default=1.5)
     parser.add_argument("--max-grad-norm", type=float, default=2.0)
@@ -477,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
         "type_play_pos_weight": float(args.type_play_pos_weight),
         "slot_label_smoothing": float(args.slot_label_smoothing),
         "spell_weight": float(args.spell_weight),
+        "eq_weight": float(args.eq_weight),
         "wb_weight": float(args.wb_weight),
         "ability_weight": float(args.ability_weight),
         "max_grad_norm": float(args.max_grad_norm),

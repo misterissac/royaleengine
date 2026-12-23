@@ -47,6 +47,8 @@ class EnvConfig:
     opening_cycle_max_cost: int = 3
     high_elixir_wait_min_elixir: float = 9.7
     high_elixir_wait_empty_board_min_elixir: float = 9.7
+    ability_retrigger_min_ticks: int = 40
+    early_heavy_open_max_elixir: float = 9.5
     delay: DelayWrapperConfig = field(default_factory=DelayWrapperConfig)
     jvm_heap: str = "2g"
     seed: int = 42
@@ -73,6 +75,8 @@ class StepResult:
     delay_pending: np.ndarray  # (N, 2, 12) float32
     infos: np.ndarray  # (N, info_ints) int32
     high_elixir_wait: np.ndarray | None = None  # (N, 2) float32
+    ab_retrigger: np.ndarray | None = None  # (N, 2) float32
+    early_heavy_open: np.ndarray | None = None  # (N, 2) float32
 
 
 class CrforgeVecEnv:
@@ -142,6 +146,11 @@ class CrforgeVecEnv:
         self._hand_card_idx = self.schema.header["hand_card"][0]
         self._hand_cost_idx = self.schema.header["hand_cost"][0]
         self._hand_pending_idx = self.schema.header["hand_pending"][0]
+        self._ab_unit_idx = np.asarray(self.schema.header["ability_unit"], dtype=np.int64)
+        self._ab_cmd_idx = np.asarray(self.schema.header["ability_command_ticks"], dtype=np.int64)
+        self._ab_slots = min(self.schema.ability_slots, len(self._ab_unit_idx))
+        self._last_ab_tick = np.full((self.num_envs, 2, 2), -10_000, dtype=np.int32)
+        self._last_ab_unit = np.full((self.num_envs, 2, 2), -1, dtype=np.int32)
         self._ent_count_idx = self.schema.header["entity_count"][0]
         self._ent_start = self.schema.header_ints
         self._ent_ints = self.schema.entity_ints
@@ -245,6 +254,8 @@ class CrforgeVecEnv:
         self._opening_threat_vocab = np.zeros(n_vocab, dtype=bool)
         self._opening_blocked_vocab = np.zeros(n_vocab, dtype=bool)
         self._is_spell_vocab = np.zeros(n_vocab, dtype=bool)
+        self._has_ability_vocab = np.zeros(n_vocab, dtype=bool)
+        self._is_cycle_vocab = np.zeros(n_vocab, dtype=bool)
         self._opening_spell_tile_masks: dict[int, tuple[np.ndarray, bool]] = {}
 
         grid_r, grid_c = np.divmod(np.arange(NUM_TILES, dtype=np.float32), ARENA_COLS)
@@ -260,6 +271,12 @@ class CrforgeVecEnv:
             ct = card_types.get(cid, "")
             u = unit_facts.get(cid)
             sp = spell_facts.get(cid)
+            stats_row = card_stats.stats_for_name(name)
+            elixir_cost_int = int(round(float(stats_row[0]) * 10.0))
+            has_ab = float(stats_row[21]) > 0.5
+            self._has_ability_vocab[cid] = has_ab
+            if ct != "spell" and elixir_cost_int <= 2:
+                self._is_cycle_vocab[cid] = True
             if ct == "spell":
                 self._is_spell_vocab[cid] = True
                 if name in ("Clone", "Mirror"):
@@ -570,6 +587,8 @@ class CrforgeVecEnv:
             seed = int(self.rng.integers(1, 2**31 - 1))
             j_env.reset(seed, j_d0, j_d1, j_s0, j_s1, j_st0, j_st1)
             self.vb.dones[env_idx] = 1 if bool(j_env.done()) else 0
+        self._last_ab_tick[env_idx].fill(-10_000)
+        self._last_ab_unit[env_idx].fill(-1)
 
     def reset(
         self,
@@ -589,6 +608,8 @@ class CrforgeVecEnv:
         self._record_env_lineups(deck0, deck1, slots0, slots1, setup0, setup1)
         self._resetting.fill(False)
         self._stall_decisions.fill(0)
+        self._last_ab_tick.fill(-10_000)
+        self._last_ab_unit.fill(-1)
         self.delay_buffer.reset_all()
         self._sync_prev_state()
         self._init_opening_envs(None)
@@ -795,6 +816,53 @@ class CrforgeVecEnv:
                     if has_legal_non_pending:
                         high_elixir_wait[i, seat] = hew_weight
 
+        ab_retrigger = np.zeros((self.num_envs, 2), dtype=np.float32)
+        early_heavy_open = np.zeros((self.num_envs, 2), dtype=np.float32)
+        ab_min_ticks = int(self.config.ability_retrigger_min_ticks)
+        eho_max_elix = float(self.config.early_heavy_open_max_elixir)
+        n_vocab = len(self._has_ability_vocab)
+        for i in np.flatnonzero(valid_mask):
+            for seat in (0, 1):
+                act_is = int(raw_actions[i, seat])
+                if act_is >= FIRST_ABILITY_ACTION:
+                    ab_k = int(act_is - FIRST_ABILITY_ACTION)
+                    if 0 <= ab_k < self._ab_slots:
+                        cur_tick = int(obs_before[i, seat, self._tick_idx])
+                        cur_unit = int(obs_before[i, seat, self._ab_unit_idx[ab_k]])
+                        cmd_ticks = int(obs_before[i, seat, self._ab_cmd_idx[ab_k]])
+                        prev_tick = int(self._last_ab_tick[i, seat, ab_k])
+                        prev_unit = int(self._last_ab_unit[i, seat, ab_k])
+                        if cmd_ticks > 0 or (
+                            (cur_tick - prev_tick) <= ab_min_ticks
+                            and (cur_unit <= 0 or cur_unit == prev_unit)
+                        ):
+                            ab_retrigger[i, seat] = 1.0
+                        self._last_ab_tick[i, seat, ab_k] = cur_tick
+                        self._last_ab_unit[i, seat, ab_k] = cur_unit
+                elif 1 <= act_is < FIRST_ABILITY_ACTION:
+                    elix_s = float(obs_before[i, seat, self._elixir_idx]) / self._elixir_scale
+                    if elix_s < eho_max_elix and self._is_board_empty(obs_before[i, seat]):
+                        sl = (act_is - 1) // NUM_TILES
+                        cid = int(obs_before[i, seat, self._hand_card_idx + sl])
+                        if 0 <= cid < n_vocab and bool(self._has_ability_vocab[cid]):
+                            has_cycle_alt = False
+                            for osl in range(HAND_SLOTS):
+                                if osl == sl:
+                                    continue
+                                if int(obs_before[i, seat, self._hand_pending_idx + osl]) != 0:
+                                    continue
+                                ocid = int(obs_before[i, seat, self._hand_card_idx + osl])
+                                if not (0 <= ocid < n_vocab and bool(self._is_cycle_vocab[ocid])):
+                                    continue
+                                o_start = 1 + osl * NUM_TILES
+                                if np.any(
+                                    eff_masks_before[i, seat, o_start : o_start + NUM_TILES]
+                                ):
+                                    has_cycle_alt = True
+                                    break
+                            if has_cycle_alt:
+                                early_heavy_open[i, seat] = 1.0
+
         # 2. Optional extra reaction jitter (disabled in Phase 1-2)
         env_actions = self.delay_buffer.step(raw_actions, masks_before, active_envs=valid_mask)
         if np.any(~valid_mask):
@@ -853,6 +921,8 @@ class CrforgeVecEnv:
                         dones[env_i] = bool(self.vb.dones[env_i])
             self.delay_buffer.reset_envs(reset_flags)
             self._stall_decisions[reset_flags] = 0
+            self._last_ab_tick[reset_flags] = -10_000
+            self._last_ab_unit[reset_flags] = -1
             self._init_opening_envs(reset_flags)
         self._sync_prev_state()
         self._resetting = dones
@@ -874,6 +944,8 @@ class CrforgeVecEnv:
             delay_pending=self.delay_buffer.pending_features(),
             infos=infos,
             high_elixir_wait=high_elixir_wait,
+            ab_retrigger=ab_retrigger,
+            early_heavy_open=early_heavy_open,
         )
 
     def close(self) -> None:

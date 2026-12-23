@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 
 import numpy as np
@@ -19,6 +20,7 @@ from features.encoder import (
     GRID_BASE_CHANNELS,
     HAND_META_DIM,
     PRIV_SCALAR_DIM,
+    SELF_CYCLE_META_DIM,
 )
 from features.mirror import mirror_dict_torch
 from features.tower_troop import (
@@ -119,6 +121,7 @@ class DilatedResNetGRUConfig:
     detach_v_obs: bool = True
     use_tower_troop_obs: bool = False
     z2_equivariant: bool = False
+    use_self_cycle_obs: bool = True
 
     @classmethod
     def smoke(cls) -> DilatedResNetGRUConfig:
@@ -177,6 +180,21 @@ class DilatedResNetGRUConfig:
             d["dilations"] = tuple(int(x) for x in d["dilations"])  # type: ignore[arg-type]
         return cls(**d)  # type: ignore[arg-type]
 
+    @classmethod
+    def from_checkpoint(
+        cls,
+        data: dict[str, object],
+        state_dict: Mapping[str, object] | None = None,
+    ) -> DilatedResNetGRUConfig:
+        """Reconstruct config from checkpoint metadata, inferring legacy self-cycle absence."""
+        cfg = cls.from_dict(data)
+        if "use_self_cycle_obs" not in data:
+            has_sc = state_dict is not None and any(
+                str(k).startswith("self_cycle_") for k in state_dict.keys()
+            )
+            cfg.use_self_cycle_obs = bool(has_sc)
+        return cfg
+
 
 class _OnnxExportWrapper(nn.Module):
     """Stateless-tensor wrapper exporting greedy/policy log-probs + V_obs + next_hx to ONNX."""
@@ -198,6 +216,8 @@ class _OnnxExportWrapper(nn.Module):
         ability_champ_ids: torch.Tensor,
         enemy_seen_ids: torch.Tensor,
         enemy_seen_meta: torch.Tensor,
+        self_cycle_ids: torch.Tensor,
+        self_cycle_meta: torch.Tensor,
         type_mask: torch.Tensor,
         slot_mask: torch.Tensor,
         tile_mask: torch.Tensor,
@@ -215,6 +235,8 @@ class _OnnxExportWrapper(nn.Module):
             "ability_champ_ids": ability_champ_ids,
             "enemy_seen_ids": enemy_seen_ids,
             "enemy_seen_meta": enemy_seen_meta,
+            "self_cycle_ids": self_cycle_ids,
+            "self_cycle_meta": self_cycle_meta,
             "type_mask": type_mask,
             "slot_mask": slot_mask,
             "tile_mask": tile_mask,
@@ -304,6 +326,23 @@ class DilatedResNetGRU(nn.Module):
             nn.SiLU(),
         )
 
+        # Permutation-invariant DeepSets encoder for own card cycle + cards_until_hand metadata
+        if c.use_self_cycle_obs:
+            sc_dim = max(32, ((c.hand_embed_dim * 2) // 3) // 8 * 8)
+            self.self_cycle_enc: nn.Sequential | None = nn.Sequential(
+                nn.Linear(d_card + SELF_CYCLE_META_DIM, sc_dim),
+                nn.SiLU(),
+                nn.Linear(sc_dim, sc_dim),
+                nn.SiLU(),
+            )
+            self.self_cycle_proj: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(2 * sc_dim),
+                nn.Linear(2 * sc_dim, c.global_dim),
+            )
+        else:
+            self.self_cycle_enc = None
+            self.self_cycle_proj = None
+
         dilations = c.dilations
         if len(dilations) < c.num_blocks:
             dilations = tuple(dilations[i % len(dilations)] for i in range(c.num_blocks))
@@ -338,6 +377,39 @@ class DilatedResNetGRU(nn.Module):
             hidden_dim=c.critic_hidden,
         )
         self._last_p_win_logit: torch.Tensor | None = None
+
+    _COMPAT_NEW_PREFIXES: tuple[str, ...] = (
+        "self_cycle_enc.",
+        "self_cycle_proj.",
+        "tower_arch_emb.",
+        "tower_ctx_enc.",
+        "spatial_tower_proj.",
+    )
+
+    def load_state_dict_compat(
+        self,
+        state_dict: Mapping[str, torch.Tensor],
+        *,
+        zero_init_new_branches: bool = True,
+    ) -> None:
+        """Load state_dict allowing missing optional branch weights (with optional zero-init)."""
+        res = self.load_state_dict(state_dict, strict=False)
+        if res.unexpected_keys:
+            raise RuntimeError(
+                f"Unexpected key(s) in state_dict: {list(res.unexpected_keys)[:8]}"
+            )
+        bad_missing = [
+            k for k in res.missing_keys if not k.startswith(self._COMPAT_NEW_PREFIXES)
+        ]
+        if bad_missing:
+            raise RuntimeError(f"Missing required key(s) in state_dict: {bad_missing[:8]}")
+        if (
+            zero_init_new_branches
+            and self.self_cycle_proj is not None
+            and any(k.startswith("self_cycle_") for k in res.missing_keys)
+        ):
+            nn.init.zeros_(self.self_cycle_proj[-1].weight)
+            nn.init.zeros_(self.self_cycle_proj[-1].bias)
 
     def last_p_win_logit(self) -> torch.Tensor:
         """Return raw `P_win(s_obs)` logit tensor from the most recent forward call."""
@@ -412,6 +484,25 @@ class DilatedResNetGRU(nn.Module):
         )
         g = self.global_encoder(global_in)
         if (
+            self.self_cycle_enc is not None
+            and self.self_cycle_proj is not None
+            and "self_cycle_ids" in batch
+            and "self_cycle_meta" in batch
+        ):
+            sc_ids = batch["self_cycle_ids"]  # (N, 8)
+            sc_feats = self.card_encoder(sc_ids)  # (N, 8, 40)
+            sc_meta = batch["self_cycle_meta"].to(dtype=sc_feats.dtype)  # (N, 8, 11)
+            sc_h = self.self_cycle_enc(torch.cat([sc_feats, sc_meta], dim=-1))  # (N, 8, sc_dim)
+            sc_present = (sc_ids > 0).to(dtype=sc_h.dtype).unsqueeze(-1)  # (N, 8, 1)
+            sc_count = sc_present.sum(dim=1)  # (N, 1)
+            sc_mean = (sc_h * sc_present).sum(dim=1) / sc_count.clamp(min=1.0)
+            sc_max_raw = torch.where(
+                sc_present > 0.5, sc_h, torch.full_like(sc_h, -1e4)
+            ).amax(dim=1)
+            sc_max = torch.where(sc_count > 0.5, sc_max_raw, torch.zeros_like(sc_max_raw))
+            sc_set = torch.cat([sc_mean, sc_max], dim=-1)  # (N, 2*sc_dim)
+            g = g + self.self_cycle_proj(sc_set).to(dtype=g.dtype)
+        if (
             self.tower_arch_emb is not None
             and self.tower_ctx_enc is not None
             and "tower_archetype_ids" in batch
@@ -458,6 +549,8 @@ class DilatedResNetGRU(nn.Module):
                 "ability_champ_ids",
                 "enemy_seen_ids",
                 "enemy_seen_meta",
+                "self_cycle_ids",
+                "self_cycle_meta",
                 "tower_archetype_ids",
                 "tower_spec_stats",
                 "tower_princess_dyn",

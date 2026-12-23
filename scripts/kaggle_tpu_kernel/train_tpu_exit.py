@@ -172,10 +172,13 @@ def _ensure_tpu_light_deps(workdir: Path) -> None:
     missing: list[str] = []
     for mod, pkg in (
         ("jpype", "jpype1"),
+        ("gymnasium", "gymnasium"),
+        ("pettingzoo", "pettingzoo"),
         ("yaml", "pyyaml"),
         ("huggingface_hub", "huggingface_hub"),
         ("dotenv", "python-dotenv"),
         ("einops", "einops"),
+        ("orjson", "orjson"),
     ):
         if importlib.util.find_spec(mod) is None:
             missing.append(pkg)
@@ -239,8 +242,8 @@ def main() -> int:
     import yaml
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase3_tpu_v31_exit.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase3_tpu_v31_exit_v1")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase3_tpu_v31_exit_v1")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase3_tpu_v31_exit_v2")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase3_tpu_v31_exit_v2")
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
     rounds_override = os.environ.get("ROYALE_TPU_ROUNDS")
     wall_override = os.environ.get("ROYALE_MAX_WALL_MINUTES")

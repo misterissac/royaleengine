@@ -285,6 +285,11 @@ class PolicyWrapper:
             self._ort_session = ort.InferenceSession(
                 str(self._onnx_path), providers=["CPUExecutionProvider"]
             )
+            self._ort_input_names = frozenset(
+                inp.name for inp in self._ort_session.get_inputs()
+            )
+        else:
+            self._ort_input_names = frozenset()
 
     @classmethod
     def from_checkpoint(
@@ -363,7 +368,14 @@ class PolicyWrapper:
                 if self._ckpt_path is None:
                     raise ValueError("torch PolicyWrapper requires either `model` or `ckpt_path`")
                 ckpt = torch.load(self._ckpt_path, map_location=self.device, weights_only=False)
-                mcfg = DilatedResNetGRUConfig.from_dict(ckpt["model_config"])
+                state_preview = (
+                    ckpt["ema_model_state"]
+                    if isinstance(ckpt.get("ema_model_state"), dict)
+                    else ckpt["model_state"]
+                )
+                mcfg = DilatedResNetGRUConfig.from_checkpoint(
+                    ckpt["model_config"], state_preview
+                )
                 use_tower_obs = bool(mcfg.use_tower_troop_obs)
             else:
                 use_tower_obs = bool(getattr(self._model.config, "use_tower_troop_obs", False))
@@ -374,16 +386,16 @@ class PolicyWrapper:
         if self.backend == "torch":
             if self._model is None:
                 assert ckpt is not None
-                mcfg = DilatedResNetGRUConfig.from_dict(ckpt["model_config"])
-                self._model = DilatedResNetGRU(
-                    self._encoder.card_stats_matrix, mcfg
-                ).to(self.device)
                 state = (
                     ckpt["ema_model_state"]
                     if isinstance(ckpt.get("ema_model_state"), dict)
                     else ckpt["model_state"]
                 )
-                self._model.load_state_dict(state)
+                mcfg = DilatedResNetGRUConfig.from_checkpoint(ckpt["model_config"], state)
+                self._model = DilatedResNetGRU(
+                    self._encoder.card_stats_matrix, mcfg
+                ).to(self.device)
+                self._model.load_state_dict_compat(state, zero_init_new_branches=False)
             self._model.eval()
         self.reset_state()
         return self
@@ -392,6 +404,8 @@ class PolicyWrapper:
         """Reset recurrent hidden state at the start of an episode."""
         self.last_v_obs = None
         self.last_p_win = None
+        if self._encoder is not None:
+            self._encoder.reset_trackers()
         if self.backend == "torch" and self._model is not None:
             self._hx_torch = self._model.init_hidden(1, self.device)
             self._hx_mir_torch = self._model.init_hidden(1, self.device)
@@ -402,8 +416,10 @@ class PolicyWrapper:
             self._hx_mir_np = np.zeros((1, 1, gru_dim), dtype=np.float32)
 
     @staticmethod
-    def _onnx_inputs(batch: Any, hx: np.ndarray) -> dict[str, Any]:
-        return {
+    def _onnx_inputs(
+        batch: Any, hx: np.ndarray, allowed_names: frozenset[str] | None = None
+    ) -> dict[str, Any]:
+        feeds = {
             "grid_base": batch.grid_base,
             "grid_friendly_ids": batch.grid_friendly_ids,
             "grid_enemy_ids": batch.grid_enemy_ids,
@@ -415,11 +431,16 @@ class PolicyWrapper:
             "ability_champ_ids": batch.ability_champ_ids,
             "enemy_seen_ids": batch.enemy_seen_ids,
             "enemy_seen_meta": batch.enemy_seen_meta,
+            "self_cycle_ids": batch.self_cycle_ids,
+            "self_cycle_meta": batch.self_cycle_meta,
             "type_mask": batch.type_mask,
             "slot_mask": batch.slot_mask,
             "tile_mask": batch.tile_mask,
             "hx": hx,
         }
+        if allowed_names:
+            return {k: v for k, v in feeds.items() if k in allowed_names}
+        return feeds
 
     def __call__(
         self,
@@ -499,12 +520,14 @@ class PolicyWrapper:
         if self._hx_np is None or self._hx_mir_np is None:
             self.reset_state()
         assert self._hx_np is not None and self._hx_mir_np is not None
-        flat_lp, v_obs, next_hx = self._ort_session.run(None, self._onnx_inputs(batch, self._hx_np))
+        flat_lp, v_obs, next_hx = self._ort_session.run(
+            None, self._onnx_inputs(batch, self._hx_np, self._ort_input_names)
+        )
         self._hx_np = next_hx
         if self.mirror_average:
             mir_batch = mirror_encoder_batch_np(batch)
             flat_lp_mir, v_obs_mir, next_hx_mir = self._ort_session.run(
-                None, self._onnx_inputs(mir_batch, self._hx_mir_np)
+                None, self._onnx_inputs(mir_batch, self._hx_mir_np, self._ort_input_names)
             )
             self._hx_mir_np = next_hx_mir
             self.last_v_obs = 0.5 * (float(v_obs[0]) + float(v_obs_mir[0]))
@@ -1017,6 +1040,7 @@ def run_fast_det_eval(
                             sl1_list.append(list(HOG_26_EQ.slots))
                             st1_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
 
+                    encoder.reset_trackers()
                     vb.reset(
                         seeds_list,
                         d0_list,
@@ -1112,6 +1136,7 @@ def run_fast_det_eval(
                                 enc = encoder.encode_batch(
                                     vb.observations[active, cand_seats[active]],
                                     vb.masks[active, cand_seats[active]],
+                                    stream_ids=active * 2 + cand_seats[active],
                                 )
                                 acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
                                     eval_m,
@@ -1184,6 +1209,7 @@ def run_fast_det_eval(
                                     enc_ch = encoder.encode_batch(
                                         vb.observations[ch_arr, cand_seats[ch_arr]],
                                         vb.masks[ch_arr, cand_seats[ch_arr]],
+                                        stream_ids=ch_arr * 2 + cand_seats[ch_arr],
                                     )
                                     acts_ch, next_hx_ch, next_hx_mir_ch = (
                                         _greedy_actions_with_mirror_avg(
@@ -1343,4 +1369,141 @@ def run_fast_det_eval(
         "det_log_plays": float(hog_card_counts.get("BarbLog", 0)),
         "det_composite_score": composite_score,
         "det_episodes": float(2 * eps + d1_eps + (el_eps if has_el else 0)),
+    }
+
+
+def run_self_cycle_ablation_probe(
+    model: DilatedResNetGRU,
+    encoder: ObsEncoder,
+    device: torch.device | str = "cpu",
+    *,
+    steps: int = 120,
+    seed: int = 7777,
+    own_deck: DeckSpec = HOG_26_EQ,
+    opp_deck: DeckSpec = META_OPPONENT_DECKS[0],
+    decision_ticks: int = 10,
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+) -> dict[str, float]:
+    """Sequential-rollout ablation comparing intact `self_cycle_meta` vs zeroed `self_cycle_meta`.
+
+    Measures how strongly the policy depends on `SelfCycleTracker` (`cards_until_hand` &
+    `pos_known`) along a live episode trajectory without breaking hidden-state continuity.
+    """
+    from crforge_env import ScriptedBot
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(install, tables)
+    dev = torch.device(device)
+    was_training = model.training
+    model.eval()
+
+    proj_l2 = 0.0
+    sc_proj = getattr(model, "self_cycle_proj", None)
+    if sc_proj is not None:
+        with torch.no_grad():
+            sq = sum(float(p.detach().float().pow(2).sum().item()) for p in sc_proj.parameters())
+            proj_l2 = math.sqrt(max(0.0, sq))
+
+    known_cycle_steps = 0
+    total_steps = 0
+    delta_slot_sum = 0.0
+    tv_slot_sum = 0.0
+    tv_type_sum = 0.0
+    slot_flips = 0
+    multi_slot_steps = 0
+
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=int(decision_ticks), max_ticks=6000),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        bot = ScriptedBot().bind(vb)
+        rng_opp = np.random.default_rng(int(seed) + 1)
+        encoder.reset_trackers()
+        vb.reset(
+            [int(seed)],
+            list(own_deck.cards),
+            list(opp_deck.cards),
+            slots0=list(own_deck.slots),
+            slots1=list(opp_deck.slots),
+            setup0=SideSetup(towers=own_deck.tower_troop),
+            setup1=SideSetup(towers=opp_deck.tower_troop),
+        )
+        hx = model.init_hidden(1, dev)
+
+        try:
+            for _ in range(int(steps)):
+                if bool(vb.dones[0]):
+                    break
+                enc_intact = encoder.encode_batch(
+                    vb.observations[0:1, 0],
+                    vb.masks[0:1, 0],
+                    stream_ids=np.asarray([0], dtype=np.int64),
+                )
+                t_intact = enc_intact.to_torch(dev)
+                t_ablated = dict(t_intact)
+                t_ablated["self_cycle_meta"] = torch.zeros_like(t_intact["self_cycle_meta"])
+
+                with torch.no_grad():
+                    dist_on, _, _, next_hx = model.forward_step(
+                        t_intact, hx, include_critic_full=False
+                    )
+                    dist_off, _, _, _ = model.forward_step(
+                        t_ablated, hx, include_critic_full=False
+                    )
+                    lp_t_on, lp_s_on, _ = model.action_head._log_probs(dist_on)
+                    lp_t_off, lp_s_off, _ = model.action_head._log_probs(dist_off)
+
+                    sc_meta = t_intact["self_cycle_meta"]
+                    # cards_until_hand > 0 means tracked out-of-hand card; idx 0 is pos_known
+                    has_known_cycle = bool((sc_meta[0, :, 0] > 0.5).any())
+                    if has_known_cycle:
+                        known_cycle_steps += 1
+
+                    slot_diff = (dist_on.slot_logits - dist_off.slot_logits).abs()
+                    s_mask = dist_on.slot_mask
+                    if bool(s_mask.any()):
+                        delta_slot_sum += float(slot_diff[s_mask].mean().item())
+                    p_s_on = torch.where(s_mask, lp_s_on.exp(), torch.zeros_like(lp_s_on))
+                    p_s_off = torch.where(s_mask, lp_s_off.exp(), torch.zeros_like(lp_s_off))
+                    tv_slot_sum += float(0.5 * (p_s_on - p_s_off).abs().sum().item())
+
+                    p_t_on = torch.where(
+                        dist_on.type_mask, lp_t_on.exp(), torch.zeros_like(lp_t_on)
+                    )
+                    p_t_off = torch.where(
+                        dist_off.type_mask, lp_t_off.exp(), torch.zeros_like(lp_t_off)
+                    )
+                    tv_type_sum += float(0.5 * (p_t_on - p_t_off).abs().sum().item())
+
+                    if int(s_mask.sum().item()) >= 2:
+                        multi_slot_steps += 1
+                        if int(torch.argmax(p_s_on[0]).item()) != int(
+                            torch.argmax(p_s_off[0]).item()
+                        ):
+                            slot_flips += 1
+
+                    act_0 = int(model.action_head.greedy(dist_on)[0].item())
+
+                hx = next_hx.float()
+                total_steps += 1
+                act_1 = int(bot(vb.observations[0, 1], vb.masks[0, 1], rng_opp))
+                vb.step(np.asarray([[act_0, act_1]], dtype=np.int32))
+        finally:
+            model.train(was_training)
+
+    denom = float(max(1, total_steps))
+    return {
+        "steps": float(total_steps),
+        "known_cycle_steps": float(known_cycle_steps),
+        "mean_abs_delta_slot_logits": delta_slot_sum / denom,
+        "mean_tv_slot": tv_slot_sum / denom,
+        "mean_tv_type": tv_type_sum / denom,
+        "slot_flip_rate": float(slot_flips) / float(max(1, multi_slot_steps)),
+        "self_cycle_proj_l2": float(proj_l2),
     }

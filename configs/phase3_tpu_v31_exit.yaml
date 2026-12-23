@@ -1,5 +1,5 @@
-# RoyaleEngine Parallel Strategic Track: Scaled Z_2-Equivariant Model (~6.3M) + ObsEncoder v3.1
-# + Multi-Deck & Multi-Tower-Troop BC + SearchTeacher(d=1) ExIt on Kaggle TPU v5e-8 (17.456.261210)
+# RoyaleEngine Parallel Strategic Track: Scaled Z_2-Equivariant Model (~6.21M) + ObsEncoder v3.1
+# + Self-Cycle + Multi-Deck/Tower-Troop BC + Neural Lookahead ExIt + PFSP on Kaggle TPU v5e-8
 
 env:
   num_envs: 16
@@ -9,8 +9,13 @@ env:
   max_fast_chain: 3
   level: 11
   tower_level: 11
+  ability_retrigger_min_ticks: 40
   jvm_heap: "4g"
   seed: 42
+
+reward:
+  lambda_ab_retrigger: 0.04
+  lambda_early_heavy_open: 0.02
 
 enable_tower_troop_obs: true
 exact_gauge_dropout_p: 0.25
@@ -59,6 +64,17 @@ exit:
   relabel_max_per_episode: 8
   relabel_horizon_ticks: 40
   relabel_max_candidates: 8
+  relabel_mode: "neural_lookahead"
+  relabel_opp_d0_reply: true
+  relabel_min_margin: 0.02
+  everlight_winner_distill_weight: 1.0
+  everlight_winner_max_per_round: 8
+  meta_deck_pfsp_enabled: true
+  meta_deck_pfsp_power: 2.0
+  meta_deck_pfsp_ema_alpha: 0.15
+  meta_deck_pfsp_floor: 0.05
+  eq_buffer_quota: 0.15
+  spell_buffer_quota: 0.30
   win_sample_weight: 1.5
   relabel_sample_weight: 2.0
   anchor_sample_weight: 1.0
@@ -92,6 +108,7 @@ worker:
   type_play_pos_weight: 1.5
   slot_label_smoothing: 0.05
   spell_weight: 2.0
+  eq_weight: 2.5
   wb_weight: 1.5
   ability_weight: 1.5
   max_grad_norm: 2.0
@@ -109,7 +126,7 @@ eval:
 
 checkpoint_sync:
   sync_backend: hf
-  sync_prefix: "royaleengine/phase3_tpu_v31_exit_v1"
+  sync_prefix: "royaleengine/phase3_tpu_v31_exit_v2"
   sync_interval_minutes: 10.0
   keep_top_k: 3
   milestone_interval: 5

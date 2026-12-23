@@ -21,7 +21,7 @@ import yaml
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
-from features.card_stats import STAT_NAMES, CardStatsTable
+from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
 from features.encoder import (
     ENCODER_VERSION,
     OPP_TIER_DIM,
@@ -48,7 +48,7 @@ from sim.action_space import (
     NUM_TILES,
 )
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
 from sim.delay_wrapper import DelayWrapperConfig
 
 from .bc_warmstart import (
@@ -78,6 +78,8 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "ability_champ_ids",
     "enemy_seen_ids",
     "enemy_seen_meta",
+    "self_cycle_ids",
+    "self_cycle_meta",
     "type_mask",
     "slot_mask",
     "tile_mask",
@@ -88,6 +90,22 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "priv_deck_ids",
     "priv_ability_ids",
 )
+
+
+def _filter_compatible_aux_chunks(
+    chunks: list[Any],
+    required_keys: tuple[str, ...] = _ACTOR_OBS_KEYS,
+) -> tuple[list[dict[str, np.ndarray]], int]:
+    """Filter out legacy aux/SIL chunks missing required keys (e.g. self_cycle_ids/meta)."""
+    req = tuple(required_keys) + ("actions", "dones", "valid")
+    kept: list[dict[str, np.ndarray]] = []
+    dropped = 0
+    for ch in chunks:
+        if isinstance(ch, dict) and all(k in ch for k in req):
+            kept.append(ch)
+        else:
+            dropped += 1
+    return kept, dropped
 
 
 @dataclass
@@ -116,6 +134,8 @@ class PPOConfig:
     opening_cycle_max_cost: int = 3
     high_elixir_wait_min_elixir: float = 9.7
     high_elixir_wait_empty_board_min_elixir: float = 9.7
+    ability_retrigger_min_ticks: int = 40
+    early_heavy_open_max_elixir: float = 9.5
     extra_delay_enabled: bool = False
     extra_delay_min_ticks: int = 3
     extra_delay_max_ticks: int = 7
@@ -140,6 +160,10 @@ class PPOConfig:
     mirror_kl_mb_stride: int = 1
     mirror_kl_tile_peak_weight: float = 0.15
     use_meta_pool: bool = True
+    meta_deck_pfsp_enabled: bool = False
+    meta_deck_pfsp_power: float = 2.0
+    meta_deck_pfsp_ema_alpha: float = 0.15
+    meta_deck_pfsp_floor: float = 0.05
     search_d1_max_candidates: int = 4
     search_d1_horizon_ticks: int = 10
     everlight_device: str = "auto"
@@ -221,6 +245,7 @@ class PPOConfig:
     bc_aux_sil_awr_beta: float = 1.0
     bc_aux_sil_awr_max_weight: float = 5.0
     bc_aux_sil_awr_unit_mean: bool = True
+    bc_aux_sil_eq_quota: float = 0.0
     bc_aux_sil_spell_quota: float = 0.0
     bc_aux_sil_spell_wb_quota: float = 0.0
     mask_critic_opp_tier: bool = False
@@ -1297,6 +1322,8 @@ class RecurrentPPOLearner:
             high_elixir_wait_empty_board_min_elixir=(
                 config.high_elixir_wait_empty_board_min_elixir
             ),
+            ability_retrigger_min_ticks=config.ability_retrigger_min_ticks,
+            early_heavy_open_max_elixir=config.early_heavy_open_max_elixir,
             delay=DelayWrapperConfig(
                 enabled=config.extra_delay_enabled,
                 min_ticks=config.extra_delay_min_ticks,
@@ -1336,6 +1363,11 @@ class RecurrentPPOLearner:
         self._opp_mix_names, self._opp_mix_probs = self._parse_opponent_mix()
         self.opponent_policy = self._build_opponent(config.opponent)
         self._env_opp_kind: list[str] = [config.opponent] * n_envs
+        self._meta_deck_ema_wr: dict[str, float] = {d.name: 0.5 for d in META_OPPONENT_DECKS}
+        self._env_opp_deck_name: list[str] = [""] * n_envs
+        self._meta_cards_to_name: dict[tuple[str, ...], str] = {
+            tuple(d.cards): d.name for d in META_OPPONENT_DECKS
+        }
         self.opp_rngs = [
             np.random.default_rng(self.rank_seed + 1000 + i) for i in range(n_envs)
         ]
@@ -1414,6 +1446,10 @@ class RecurrentPPOLearner:
                 dtype=np.float32,
             )
             > 0.5
+        )
+        self._sil_is_eq_lut = np.asarray(
+            [hero_or_evo_base_name(n) == "Earthquake" for n in self.env.vocab_names],
+            dtype=bool,
         )
         self._has_bc_aux: bool = False
         self._initialized = False
@@ -1583,7 +1619,7 @@ class RecurrentPPOLearner:
                 init_state = _extract_checkpoint_model_state(
                     ckpt, prefer_ema=bool(self.config.init_use_ema)
                 )
-                self.model.load_state_dict(init_state)
+                self.model.load_state_dict_compat(init_state, zero_init_new_branches=True)
                 self.optimizer = self._build_optimizer()
                 self.update_step = 0
                 self.env_steps = 0
@@ -1610,9 +1646,16 @@ class RecurrentPPOLearner:
                         if str(self.config.bc_aux_chunks_path).strip():
                             base_p = Path(self.config.bc_aux_chunks_path).expanduser().resolve()
                             if base_p.is_file():
-                                base_chunks = list(
+                                raw_base = list(
                                     torch.load(base_p, map_location="cpu", weights_only=False)
                                 )
+                                base_chunks, dropped_base = _filter_compatible_aux_chunks(raw_base)
+                                if dropped_base > 0 and self.is_main_process:
+                                    print(
+                                        f"[PPO] discarded {dropped_base} incompatible legacy "
+                                        f"aux chunks from {base_p.name}",
+                                        flush=True,
+                                    )
                         d0_ep_n = int(self.config.bc_aux_targeted_d0_episodes)
                         d0_ch_n = int(self.config.bc_aux_targeted_d0_chunks)
                         d1_ep_n = int(self.config.bc_aux_targeted_d1_episodes)
@@ -1751,9 +1794,18 @@ class RecurrentPPOLearner:
                             torch_dist.barrier()
                     if aux_cache_path.is_file():
                         try:
-                            self._bc_aux_chunks = list(
+                            raw_aux = list(
                                 torch.load(aux_cache_path, map_location="cpu", weights_only=False)
                             )
+                            self._bc_aux_chunks, dropped_aux = _filter_compatible_aux_chunks(
+                                raw_aux
+                            )
+                            if dropped_aux > 0 and self.is_main_process:
+                                print(
+                                    f"[PPO] discarded {dropped_aux} incompatible legacy aux "
+                                    f"chunks from {aux_cache_path.name}",
+                                    flush=True,
+                                )
                         except Exception:
                             self._bc_aux_chunks = []
             elif self.config.bc_warmstart.enabled:
@@ -1775,24 +1827,39 @@ class RecurrentPPOLearner:
                             cached_bc.get("model_config") == self.config.model.to_dict()
                             and cached_bc.get("encoder_version") == ENCODER_VERSION
                         ):
-                            self.model.load_state_dict(cached_bc["model_state"])
+                            aux_valid = True
                             if bc_aux_enabled and aux_cache_path.is_file():
-                                self._bc_aux_chunks = list(
+                                raw_aux = list(
                                     torch.load(
                                         aux_cache_path, map_location="cpu", weights_only=False
                                     )
                                 )
-                            self.optimizer = self._build_optimizer()
-                            self.update_step = 0
-                            self.env_steps = 0
-                            self._anchor_source = bc_path
-                            cache_ok = True
-                            if self.is_main_process:
-                                print(
-                                    f"[PPO] loaded cached Stage-0 BC from {bc_path.name} "
-                                    f"(aux_chunks={len(self._bc_aux_chunks)})",
-                                    flush=True,
+                                filtered_aux, dropped_aux = _filter_compatible_aux_chunks(raw_aux)
+                                if dropped_aux > 0 and not filtered_aux:
+                                    aux_valid = False
+                                    if self.is_main_process:
+                                        print(
+                                            f"[PPO] discarding {dropped_aux} incompatible legacy "
+                                            "aux chunks (missing required keys); regenerating.",
+                                            flush=True,
+                                        )
+                                else:
+                                    self._bc_aux_chunks = filtered_aux
+                            if aux_valid:
+                                self.model.load_state_dict_compat(
+                                    cached_bc["model_state"], zero_init_new_branches=True
                                 )
+                                self.optimizer = self._build_optimizer()
+                                self.update_step = 0
+                                self.env_steps = 0
+                                self._anchor_source = bc_path
+                                cache_ok = True
+                                if self.is_main_process:
+                                    print(
+                                        f"[PPO] loaded cached Stage-0 BC from {bc_path.name} "
+                                        f"(aux_chunks={len(self._bc_aux_chunks)})",
+                                        flush=True,
+                                    )
                     except Exception as exc:
                         if self.is_main_process:
                             print(
@@ -1878,18 +1945,34 @@ class RecurrentPPOLearner:
             if bc_aux_enabled and not self._bc_aux_chunks:
                 if aux_cache_path.is_file():
                     try:
-                        self._bc_aux_chunks = list(
+                        raw_aux = list(
                             torch.load(aux_cache_path, map_location="cpu", weights_only=False)
                         )
+                        self._bc_aux_chunks, dropped_aux = _filter_compatible_aux_chunks(raw_aux)
+                        if dropped_aux > 0 and self.is_main_process:
+                            print(
+                                f"[PPO] discarded {dropped_aux} incompatible legacy aux "
+                                f"chunks from {aux_cache_path.name}",
+                                flush=True,
+                            )
                     except Exception:
                         self._bc_aux_chunks = []
                 elif str(self.config.bc_aux_chunks_path).strip():
                     base_p = Path(self.config.bc_aux_chunks_path).expanduser().resolve()
                     if base_p.is_file():
                         try:
-                            self._bc_aux_chunks = list(
+                            raw_aux = list(
                                 torch.load(base_p, map_location="cpu", weights_only=False)
                             )
+                            self._bc_aux_chunks, dropped_aux = _filter_compatible_aux_chunks(
+                                raw_aux
+                            )
+                            if dropped_aux > 0 and self.is_main_process:
+                                print(
+                                    f"[PPO] discarded {dropped_aux} incompatible legacy aux "
+                                    f"chunks from {base_p.name}",
+                                    flush=True,
+                                )
                         except Exception:
                             self._bc_aux_chunks = []
 
@@ -1945,10 +2028,22 @@ class RecurrentPPOLearner:
                 try:
                     sil_data = torch.load(sil_cache_path, map_location="cpu", weights_only=False)
                     if isinstance(sil_data, dict):
-                        for ch in sil_data.get("everlight", []) or []:
+                        el_ok, el_drop = _filter_compatible_aux_chunks(
+                            list(sil_data.get("everlight", []) or [])
+                        )
+                        mir_ok, mir_drop = _filter_compatible_aux_chunks(
+                            list(sil_data.get("mirror", []) or [])
+                        )
+                        for ch in el_ok:
                             self._sil_everlight_chunks.append(ch)
-                        for ch in sil_data.get("mirror", []) or []:
+                        for ch in mir_ok:
                             self._sil_mirror_chunks.append(ch)
+                        if (el_drop + mir_drop) > 0 and self.is_main_process:
+                            print(
+                                f"[PPO] discarded {el_drop + mir_drop} incompatible legacy SIL "
+                                "chunks (missing required keys)",
+                                flush=True,
+                            )
                 except Exception:
                     self._sil_everlight_chunks.clear()
                     self._sil_mirror_chunks.clear()
@@ -2010,16 +2105,19 @@ class RecurrentPPOLearner:
                 self.device
             )
             if self._restored_anchor_state is not None:
-                anc.load_state_dict(self._restored_anchor_state)
+                anc.load_state_dict_compat(
+                    self._restored_anchor_state, zero_init_new_branches=True
+                )
             else:
                 assert self._anchor_source is not None
                 anc_ckpt = torch.load(
                     self._anchor_source, map_location=self.device, weights_only=False
                 )
-                anc.load_state_dict(
+                anc.load_state_dict_compat(
                     _extract_checkpoint_model_state(
                         anc_ckpt, prefer_ema=bool(self.config.init_use_ema)
-                    )
+                    ),
+                    zero_init_new_branches=True,
                 )
             if self.is_distributed:
                 _broadcast_model(anc, src=0)
@@ -2052,16 +2150,19 @@ class RecurrentPPOLearner:
                 self.device
             )
             if self._restored_frozen_bc_state is not None:
-                fbc.load_state_dict(self._restored_frozen_bc_state)
+                fbc.load_state_dict_compat(
+                    self._restored_frozen_bc_state, zero_init_new_branches=True
+                )
             else:
                 assert fbc_source is not None
                 fbc_ckpt = torch.load(
                     fbc_source, map_location=self.device, weights_only=False
                 )
-                fbc.load_state_dict(
+                fbc.load_state_dict_compat(
                     _extract_checkpoint_model_state(
                         fbc_ckpt, prefer_ema=bool(self.config.init_use_ema)
-                    )
+                    ),
+                    zero_init_new_branches=True,
                 )
             if self.is_distributed:
                 _broadcast_model(fbc, src=0)
@@ -2087,7 +2188,9 @@ class RecurrentPPOLearner:
                 self.device
             )
             if self._restored_ema_state is not None:
-                ema_m.load_state_dict(self._restored_ema_state)
+                ema_m.load_state_dict_compat(
+                    self._restored_ema_state, zero_init_new_branches=True
+                )
             else:
                 ema_m.load_state_dict(self.model.state_dict())
             if self.is_distributed:
@@ -2204,6 +2307,24 @@ class RecurrentPPOLearner:
             del self._snapshot_pool[oldest_sid]
         self._gc_opp_models()
 
+    def _sample_meta_opponent_deck(self) -> DeckSpec:
+        """Sample a Meta opponent deck uniformly or via PFSP over EMA win rates."""
+        if not bool(self.config.meta_deck_pfsp_enabled):
+            return META_OPPONENT_DECKS[int(self.rng.integers(len(META_OPPONENT_DECKS)))]
+        power = float(self.config.meta_deck_pfsp_power)
+        floor = max(1e-4, float(self.config.meta_deck_pfsp_floor))
+        weights = np.asarray(
+            [
+                (1.0 - float(np.clip(self._meta_deck_ema_wr.get(d.name, 0.5), 0.05, 0.95)))
+                ** power
+                + floor
+                for d in META_OPPONENT_DECKS
+            ],
+            dtype=np.float64,
+        )
+        weights /= weights.sum()
+        return META_OPPONENT_DECKS[int(self.rng.choice(len(META_OPPONENT_DECKS), p=weights))]
+
     def _sample_pfsp_snap_id(self) -> int:
         if not self._snapshot_pool:
             return -1
@@ -2237,7 +2358,7 @@ class RecurrentPPOLearner:
         state_fp32 = {
             k: (v.float() if v.is_floating_point() else v) for k, v in rec["state"].items()
         }
-        opp_m.load_state_dict(state_fp32)
+        opp_m.load_state_dict_compat(state_fp32, zero_init_new_branches=True)
         opp_m.eval()
         for p in opp_m.parameters():
             p.requires_grad_(False)
@@ -2392,9 +2513,11 @@ class RecurrentPPOLearner:
                     int,
                     int,
                     int,
+                    int,
                     float,
                     float,
                     int,
+                    np.ndarray,
                     np.ndarray,
                     np.ndarray,
                     np.ndarray,
@@ -2452,6 +2575,7 @@ class RecurrentPPOLearner:
                 gated_valid = win_valid & ((~is_play_sl) | good_play_sl)
 
                 is_spell_play = np.zeros(sl, dtype=bool)
+                is_eq_play = np.zeros(sl, dtype=bool)
                 is_bldg_play = np.zeros(sl, dtype=bool)
                 is_wincon_play = np.zeros(sl, dtype=bool)
                 is_ability_play = np.zeros(sl, dtype=bool)
@@ -2461,15 +2585,18 @@ class RecurrentPPOLearner:
                 )
                 cids = np.clip(hand_ids_all[c, play_idx, slots], 0, n_vocab - 1)
                 is_spell_play[play_idx] = self._sil_is_spell_lut[cids]
+                is_eq_play[play_idx] = self._sil_is_eq_lut[cids]
                 is_bldg_play[play_idx] = self._sil_is_bldg_lut[cids]
                 is_wincon_play[play_idx] = self._sil_is_wincon_lut[cids]
                 is_ability_play[play_idx] = self._sil_is_ability_lut[cids]
                 is_wb_play = is_wincon_play | is_bldg_play
                 is_sb_play = is_spell_play | is_wb_play
+                eq_cnt = int(is_eq_play[eff_burn_in:].sum())
                 spell_cnt = int(is_spell_play[eff_burn_in:].sum())
                 wb_cnt = int(is_wb_play[eff_burn_in:].sum())
                 cands.append(
                     (
+                        eq_cnt,
                         spell_cnt,
                         wb_cnt,
                         play_cnt,
@@ -2478,6 +2605,7 @@ class RecurrentPPOLearner:
                         c,
                         gated_valid,
                         is_spell_play,
+                        is_eq_play,
                         is_wb_play,
                         is_sb_play,
                         is_ability_play,
@@ -2485,7 +2613,8 @@ class RecurrentPPOLearner:
                     )
                 )
             cands.sort(
-                key=lambda item: (item[0], item[1], item[2], item[3], item[4]), reverse=True
+                key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]),
+                reverse=True,
             )
             added = 0
             for (
@@ -2494,9 +2623,11 @@ class RecurrentPPOLearner:
                 _,
                 _,
                 _,
+                _,
                 c,
                 gated_valid,
                 is_spell_sl,
+                is_eq_sl,
                 is_wb_sl,
                 is_sb_sl,
                 is_ab_sl,
@@ -2511,6 +2642,7 @@ class RecurrentPPOLearner:
                 chunk["dones"] = np.array(dones_all[c], dtype=np.float32, copy=True)
                 chunk["valid"] = np.array(gated_valid, dtype=bool, copy=True)
                 chunk["is_spell_play"] = np.array(is_spell_sl, dtype=bool, copy=True)
+                chunk["is_eq_play"] = np.array(is_eq_sl, dtype=bool, copy=True)
                 chunk["is_wincon_bldg_play"] = np.array(is_wb_sl, dtype=bool, copy=True)
                 chunk["is_sb_play"] = np.array(is_sb_sl, dtype=bool, copy=True)
                 chunk["is_ability_play"] = np.array(is_ab_sl, dtype=bool, copy=True)
@@ -2519,6 +2651,23 @@ class RecurrentPPOLearner:
                 added += 1
             added_counts.append(added)
         return added_counts[0], added_counts[1]
+
+    def _is_sil_chunk_eq(self, chunk: dict[str, np.ndarray], eff_burn_in: int) -> bool:
+        b = min(max(0, int(eff_burn_in)), max(0, len(chunk.get("actions", ())) // 2))
+        if "is_eq_play" in chunk:
+            return bool(chunk["is_eq_play"][b:].any())
+        if "actions" not in chunk or "hand_ids" not in chunk or "valid" not in chunk:
+            return False
+        acts = np.asarray(chunk["actions"][b:])
+        v_sl = np.asarray(chunk["valid"][b:], dtype=bool)
+        p_sl = v_sl & (acts >= ACTION_PLAY_CARD) & (acts < FIRST_ABILITY_ACTION)
+        if not np.any(p_sl):
+            return False
+        p_idx = np.flatnonzero(p_sl)
+        slots = np.clip((acts[p_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
+        n_v = max(1, len(self._sil_is_eq_lut))
+        cids = np.clip(np.asarray(chunk["hand_ids"][b:])[p_idx, slots], 0, n_v - 1)
+        return bool(self._sil_is_eq_lut[cids].any())
 
     @staticmethod
     def _is_sil_chunk_spell(chunk: dict[str, np.ndarray], eff_burn_in: int) -> bool:
@@ -2538,12 +2687,51 @@ class RecurrentPPOLearner:
         chunk: dict[str, np.ndarray],
         eff_burn_in: int,
     ) -> None:
-        """Append to SIL pool while protecting spell and wincon/bldg chunks from eviction."""
+        """Append to SIL pool while protecting Earthquake, spell, and wincon/bldg chunks."""
         if pool_dq.maxlen is not None and len(pool_dq) >= pool_dq.maxlen:
+            eq_q = float(np.clip(self.config.bc_aux_sil_eq_quota, 0.0, 1.0))
             sp_q = float(np.clip(self.config.bc_aux_sil_spell_quota, 0.0, 1.0))
             wb_q = float(np.clip(self.config.bc_aux_sil_spell_wb_quota, 0.0, 1.0))
+            min_eq = int(math.ceil(eq_q * float(pool_dq.maxlen))) if eq_q > 0.0 else 0
             min_sp = int(math.ceil(sp_q * float(pool_dq.maxlen))) if sp_q > 0.0 else 0
             if (
+                min_eq > 0
+                and not self._is_sil_chunk_eq(chunk, eff_burn_in)
+                and self._is_sil_chunk_eq(pool_dq[0], eff_burn_in)
+            ):
+                n_eq = sum(1 for item in pool_dq if self._is_sil_chunk_eq(item, eff_burn_in))
+                if n_eq <= min_eq:
+                    evict_idx = next(
+                        (
+                            idx
+                            for idx, item in enumerate(pool_dq)
+                            if not self._is_sil_chunk_priority(item, eff_burn_in)
+                            and not self._is_sil_chunk_eq(item, eff_burn_in)
+                        ),
+                        None,
+                    )
+                    if evict_idx is None:
+                        evict_idx = next(
+                            (
+                                idx
+                                for idx, item in enumerate(pool_dq)
+                                if not self._is_sil_chunk_spell(item, eff_burn_in)
+                                and not self._is_sil_chunk_eq(item, eff_burn_in)
+                            ),
+                            None,
+                        )
+                    if evict_idx is None:
+                        evict_idx = next(
+                            (
+                                idx
+                                for idx, item in enumerate(pool_dq)
+                                if not self._is_sil_chunk_eq(item, eff_burn_in)
+                            ),
+                            None,
+                        )
+                    if evict_idx is not None:
+                        del pool_dq[evict_idx]
+            elif (
                 min_sp > 0
                 and not self._is_sil_chunk_spell(chunk, eff_burn_in)
                 and self._is_sil_chunk_spell(pool_dq[0], eff_burn_in)
@@ -2555,6 +2743,7 @@ class RecurrentPPOLearner:
                             idx
                             for idx, item in enumerate(pool_dq)
                             if not self._is_sil_chunk_priority(item, eff_burn_in)
+                            and not self._is_sil_chunk_eq(item, eff_burn_in)
                         ),
                         None,
                     )
@@ -2564,6 +2753,7 @@ class RecurrentPPOLearner:
                                 idx
                                 for idx, item in enumerate(pool_dq)
                                 if not self._is_sil_chunk_spell(item, eff_burn_in)
+                                and not self._is_sil_chunk_eq(item, eff_burn_in)
                             ),
                             None,
                         )
@@ -2579,6 +2769,7 @@ class RecurrentPPOLearner:
                         idx
                         for idx, item in enumerate(pool_dq)
                         if not self._is_sil_chunk_priority(item, eff_burn_in)
+                        and not self._is_sil_chunk_eq(item, eff_burn_in)
                     ),
                     None,
                 )
@@ -2758,6 +2949,7 @@ class RecurrentPPOLearner:
             add = min(rem, len(static_pool) - n_static)
             n_static += add
 
+        sil_eq_quota = float(np.clip(self.config.bc_aux_sil_eq_quota, 0.0, 1.0))
         sil_spell_quota = float(np.clip(self.config.bc_aux_sil_spell_quota, 0.0, 1.0))
         sil_prio_quota = float(np.clip(self.config.bc_aux_sil_spell_wb_quota, 0.0, 1.0))
         sampled: list[dict[str, np.ndarray]] = []
@@ -2767,46 +2959,77 @@ class RecurrentPPOLearner:
             (static_pool, n_static, False),
         ):
             if cnt > 0 and pool:
-                if is_sil_pool and (sil_spell_quota > 0.0 or sil_prio_quota > 0.0):
-                    spell_idxs: list[int] = []
+                if is_sil_pool and (
+                    sil_eq_quota > 0.0 or sil_spell_quota > 0.0 or sil_prio_quota > 0.0
+                ):
+                    eq_idxs: list[int] = []
+                    other_spell_idxs: list[int] = []
                     wb_only_idxs: list[int] = []
                     for idx_p, ch in enumerate(pool):
                         b_ch = min(
                             max(0, int(self.config.bc_aux_burn_in)),
                             max(0, len(ch.get("actions", ())) // 2),
                         )
+                        has_eq = self._is_sil_chunk_eq(ch, b_ch)
                         has_sp = "is_spell_play" in ch and bool(ch["is_spell_play"][b_ch:].any())
                         has_wb = "is_wincon_bldg_play" in ch and bool(
                             ch["is_wincon_bldg_play"][b_ch:].any()
                         )
-                        if has_sp:
-                            spell_idxs.append(idx_p)
+                        if has_eq:
+                            eq_idxs.append(idx_p)
+                        elif has_sp:
+                            other_spell_idxs.append(idx_p)
                         elif has_wb:
                             wb_only_idxs.append(idx_p)
-                    n_sp_req = (
+                    spell_idxs = eq_idxs + other_spell_idxs
+                    n_eq_req = (
+                        min(cnt, int(math.ceil(sil_eq_quota * float(cnt))))
+                        if sil_eq_quota > 0.0
+                        else 0
+                    )
+                    n_sp_req = max(
+                        n_eq_req,
                         min(cnt, int(math.ceil(sil_spell_quota * float(cnt))))
                         if sil_spell_quota > 0.0
-                        else 0
+                        else 0,
                     )
                     n_prio = max(
                         n_sp_req,
                         min(cnt, int(math.ceil(sil_prio_quota * float(cnt)))),
                     )
                     chosen_idxs: list[int] = []
+                    if n_eq_req > 0 and eq_idxs:
+                        take_eq = min(n_eq_req, len(eq_idxs))
+                        chosen_idxs.extend(
+                            int(x)
+                            for x in self.rng.choice(eq_idxs, size=take_eq, replace=False)
+                        )
                     if sil_spell_quota > 0.0:
-                        if n_sp_req > 0 and spell_idxs:
-                            take_sp = min(n_sp_req, len(spell_idxs))
+                        need_sp = max(0, n_sp_req - len(chosen_idxs))
+                        if need_sp > 0 and other_spell_idxs:
+                            take_sp = min(need_sp, len(other_spell_idxs))
                             chosen_idxs.extend(
                                 int(x)
-                                for x in self.rng.choice(spell_idxs, size=take_sp, replace=False)
+                                for x in self.rng.choice(
+                                    other_spell_idxs, size=take_sp, replace=False
+                                )
                             )
+                        if len(chosen_idxs) < n_sp_req:
+                            chosen_set = set(chosen_idxs)
+                            rem_eq = [i for i in eq_idxs if i not in chosen_set]
+                            if rem_eq:
+                                take_eq2 = min(n_sp_req - len(chosen_idxs), len(rem_eq))
+                                chosen_idxs.extend(
+                                    int(x)
+                                    for x in self.rng.choice(rem_eq, size=take_eq2, replace=False)
+                                )
                         if len(chosen_idxs) < n_prio and wb_only_idxs:
                             take_wb = min(n_prio - len(chosen_idxs), len(wb_only_idxs))
                             chosen_idxs.extend(
                                 int(x)
                                 for x in self.rng.choice(wb_only_idxs, size=take_wb, replace=False)
                             )
-                        if len(chosen_idxs) < n_prio and len(spell_idxs) > n_sp_req:
+                        if len(chosen_idxs) < n_prio:
                             chosen_set = set(chosen_idxs)
                             rem_sp = [i for i in spell_idxs if i not in chosen_set]
                             if rem_sp:
@@ -2816,12 +3039,15 @@ class RecurrentPPOLearner:
                                     for x in self.rng.choice(rem_sp, size=take_sp2, replace=False)
                                 )
                     else:
-                        if n_prio > 0 and spell_idxs:
-                            take_sp = min(n_prio, len(spell_idxs))
-                            chosen_idxs.extend(
-                                int(x)
-                                for x in self.rng.choice(spell_idxs, size=take_sp, replace=False)
-                            )
+                        if len(chosen_idxs) < n_prio and spell_idxs:
+                            chosen_set = set(chosen_idxs)
+                            rem_sp = [i for i in spell_idxs if i not in chosen_set]
+                            if rem_sp:
+                                take_sp = min(n_prio - len(chosen_idxs), len(rem_sp))
+                                chosen_idxs.extend(
+                                    int(x)
+                                    for x in self.rng.choice(rem_sp, size=take_sp, replace=False)
+                                )
                         if len(chosen_idxs) < n_prio and wb_only_idxs:
                             take_wb = min(n_prio - len(chosen_idxs), len(wb_only_idxs))
                             chosen_idxs.extend(
@@ -2870,6 +3096,8 @@ class RecurrentPPOLearner:
         sel_is_drill: list[np.ndarray] = []
         has_stratified = True
         for ch in chosen_chunks:
+            if not all(k in ch for k in _ACTOR_OBS_KEYS):
+                continue
             obs_d = {
                 k: np.asarray(ch[k], dtype=_RUNTIME_DTYPES.get(k, ch[k].dtype))
                 for k in _ACTOR_OBS_KEYS
@@ -2899,6 +3127,10 @@ class RecurrentPPOLearner:
                 sel_is_drill.append(np.asarray(ch["is_micro_drill"], dtype=bool))
             else:
                 sel_is_drill.append(np.zeros_like(ch["valid"], dtype=bool))
+
+        if not sel_obs:
+            return torch.zeros((), device=self.device, dtype=torch.float32)
+        b_aux = len(sel_obs)
 
         aux_obs: dict[str, torch.Tensor] = {}
         for k in _ACTOR_OBS_KEYS:
@@ -3037,11 +3269,20 @@ class RecurrentPPOLearner:
         else:
             mirror_p = self.config.mirror_prob
         opp_overrides = (
-            [HOG_26_EQ if k == "self_snapshot" else None for k in self._env_opp_kind]
+            [
+                HOG_26_EQ
+                if k == "self_snapshot"
+                else (self._sample_meta_opponent_deck() if self.config.use_meta_pool else None)
+                for k in self._env_opp_kind
+            ]
             if self.config.opponent == "mixed"
-            else None
+            else (
+                [self._sample_meta_opponent_deck() for _ in range(self.env.num_envs)]
+                if (not self.self_play and self.config.use_meta_pool)
+                else None
+            )
         )
-        obs, _, _ = self.env.reset_from_pool(
+        obs, _, own_seats = self.env.reset_from_pool(
             seed=self.rank_seed,
             own_deck=HOG_26_EQ,
             opp_decks=opp_pool,
@@ -3049,6 +3290,11 @@ class RecurrentPPOLearner:
             swap_seats_odd=True,
             opp_deck_overrides=opp_overrides,
         )
+        for ei in range(self.env.num_envs):
+            opp_cards = tuple(
+                self.env.env_decks1[ei] if int(own_seats[ei]) == 0 else self.env.env_decks0[ei]
+            )
+            self._env_opp_deck_name[ei] = self._meta_cards_to_name.get(opp_cards, "")
         self.reward_shaper.reset(obs)
         self.hx = self.model.init_hidden(self.num_seats, self.device)
         if self.anchor_model is not None:
@@ -3100,6 +3346,7 @@ class RecurrentPPOLearner:
             delay_pending=actor_delay,
             opp_obs=opp_obs,
             opp_tier=None if bool(self.config.mask_critic_opp_tier) else tiers,
+            stream_ids=envs * 2 + seats,
         )
         if self.config.mirror_augment:
             mir_mask = self._seat_mirrored if seat_sel is None else self._seat_mirrored[seat_sel]
@@ -3144,6 +3391,7 @@ class RecurrentPPOLearner:
                 for c, mw, u, fn_s in self._top_det_ckpts
             ],
             "next_snap_id": int(self._next_snap_id),
+            "meta_deck_ema_wr": dict(self._meta_deck_ema_wr),
         }
         if model_override is not None:
             payload["raw_model_state"] = self.model.state_dict()
@@ -3175,7 +3423,7 @@ class RecurrentPPOLearner:
         ckpt = torch.load(
             Path(path).expanduser().resolve(), map_location=self.device, weights_only=False
         )
-        self.model.load_state_dict(ckpt["model_state"])
+        self.model.load_state_dict_compat(ckpt["model_state"], zero_init_new_branches=True)
         if load_optimizer and "optimizer_state" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
         if self.use_amp and "grad_scaler_state" in ckpt:
@@ -3186,15 +3434,21 @@ class RecurrentPPOLearner:
         if "ema_model_state" in ckpt:
             self._restored_ema_state = ckpt["ema_model_state"]
             if self.ema_model is not None:
-                self.ema_model.load_state_dict(self._restored_ema_state)
+                self.ema_model.load_state_dict_compat(
+                    self._restored_ema_state, zero_init_new_branches=True
+                )
         if "anchor_model_state" in ckpt:
             self._restored_anchor_state = ckpt["anchor_model_state"]
             if self.anchor_model is not None:
-                self.anchor_model.load_state_dict(self._restored_anchor_state)
+                self.anchor_model.load_state_dict_compat(
+                    self._restored_anchor_state, zero_init_new_branches=True
+                )
         if "frozen_bc_model_state" in ckpt:
             self._restored_frozen_bc_state = ckpt["frozen_bc_model_state"]
             if self.frozen_bc_model is not None:
-                self.frozen_bc_model.load_state_dict(self._restored_frozen_bc_state)
+                self.frozen_bc_model.load_state_dict_compat(
+                    self._restored_frozen_bc_state, zero_init_new_branches=True
+                )
         if "snapshot_pool" in ckpt and isinstance(ckpt["snapshot_pool"], dict):
             self._snapshot_pool = {
                 int(sid): {
@@ -3226,6 +3480,10 @@ class RecurrentPPOLearner:
                 if isinstance(item, (list, tuple)) and len(item) >= 4:
                     parsed_top.append((float(item[0]), float(item[1]), int(item[2]), str(item[3])))
             self._top_det_ckpts = parsed_top
+        if "meta_deck_ema_wr" in ckpt and isinstance(ckpt["meta_deck_ema_wr"], dict):
+            for k, v in ckpt["meta_deck_ema_wr"].items():
+                if str(k) in self._meta_deck_ema_wr:
+                    self._meta_deck_ema_wr[str(k)] = float(v)
         self.update_step = int(ckpt.get("update", 0))
         self.env_steps = int(ckpt.get("env_steps", 0))
         return ckpt
@@ -3740,6 +3998,12 @@ class RecurrentPPOLearner:
             opp_k = self._env_opp_kind[env_i]
             s_id = int(self._env_snap_id[env_i]) if opp_k == "self_snapshot" else -1
             rollout_outcomes.append((opp_k, float(outcome), s_id))
+            prev_deck = self._env_opp_deck_name[env_i]
+            if opp_k != "self_snapshot" and prev_deck in self._meta_deck_ema_wr:
+                alpha_m = float(np.clip(self.config.meta_deck_pfsp_ema_alpha, 0.0, 1.0))
+                self._meta_deck_ema_wr[prev_deck] = (
+                    (1.0 - alpha_m) * self._meta_deck_ema_wr[prev_deck] + alpha_m * float(outcome)
+                )
             if self.config.opponent == "mixed":
                 next_opp = str(self.rng.choice(cur_mix_names, p=cur_mix_probs))
                 self._env_opp_kind[env_i] = next_opp
@@ -3749,6 +4013,7 @@ class RecurrentPPOLearner:
                     if new_sid >= 0:
                         self._get_or_load_opp_model(new_sid)
                     next_opp_deck = HOG_26_EQ
+                    self._env_opp_deck_name[env_i] = ""
                 else:
                     self._env_snap_id[env_i] = -1
                     if (not self.config.use_meta_pool) or (
@@ -3756,10 +4021,10 @@ class RecurrentPPOLearner:
                         and bool(self.rng.random() < float(self.config.mirror_prob))
                     ):
                         next_opp_deck = HOG_26_EQ
+                        self._env_opp_deck_name[env_i] = ""
                     else:
-                        next_opp_deck = META_OPPONENT_DECKS[
-                            int(self.rng.integers(len(META_OPPONENT_DECKS)))
-                        ]
+                        next_opp_deck = self._sample_meta_opponent_deck()
+                        self._env_opp_deck_name[env_i] = next_opp_deck.name
                 self.env.set_pending_opponent_deck(
                     env_i, int(self.seat_indices[env_i]), HOG_26_EQ, next_opp_deck
                 )
@@ -3770,10 +4035,10 @@ class RecurrentPPOLearner:
                     self.rng.random() < float(self.config.mirror_prob)
                 ):
                     next_opp_deck = HOG_26_EQ
+                    self._env_opp_deck_name[env_i] = ""
                 else:
-                    next_opp_deck = META_OPPONENT_DECKS[
-                        int(self.rng.integers(len(META_OPPONENT_DECKS)))
-                    ]
+                    next_opp_deck = self._sample_meta_opponent_deck()
+                    self._env_opp_deck_name[env_i] = next_opp_deck.name
                 self.env.set_pending_opponent_deck(
                     env_i, int(self.seat_indices[env_i]), HOG_26_EQ, next_opp_deck
                 )
@@ -4139,6 +4404,7 @@ class RecurrentPPOLearner:
                                 masks_all[snap_arr, opp_s_arr],
                                 delay_pending=delay_feat[snap_arr, opp_s_arr],
                                 opp_obs=None,
+                                stream_ids=snap_arr * 2 + opp_s_arr,
                             )
                             with torch.no_grad():
                                 with torch.autocast(
@@ -4168,6 +4434,8 @@ class RecurrentPPOLearner:
                     res.elixir_leaked,
                     res.inactivity_stall,
                     high_elixir_wait=res.high_elixir_wait,
+                    ab_retrigger=res.ab_retrigger,
+                    early_heavy_open=res.early_heavy_open,
                 )
 
                 for s in range(self.num_seats):
@@ -4416,6 +4684,8 @@ class RecurrentPPOLearner:
                         res.elixir_leaked,
                         res.inactivity_stall,
                         high_elixir_wait=res.high_elixir_wait,
+                        ab_retrigger=res.ab_retrigger,
+                        early_heavy_open=res.early_heavy_open,
                     )
 
                     for s in range(self.num_seats):

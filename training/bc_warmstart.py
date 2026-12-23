@@ -52,6 +52,8 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "ability_champ_ids",
     "enemy_seen_ids",
     "enemy_seen_meta",
+    "self_cycle_ids",
+    "self_cycle_meta",
     "type_mask",
     "slot_mask",
     "tile_mask",
@@ -438,6 +440,7 @@ def collect_teacher_episodes(
                     delay_pending=delay_feat[valid_envs, seats_v],
                     opp_obs=obs_all[valid_envs, 1 - seats_v],
                     opp_tier=tiers_v,
+                    stream_ids=valid_envs * 2 + seats_v,
                 )
                 if cfg.teacher_depth > 0:
                     acts_v = teacher.act_batch(env.vb, valid_envs, seats_v, teacher_rngs[0])
@@ -586,6 +589,7 @@ def collect_teacher_episodes(
                         delay_pending=delay_feat[active_envs, seats_a],
                         opp_obs=obs_sub[active_envs, 1 - seats_a],
                         opp_tier=tiers_a,
+                        stream_ids=active_envs * 2 + seats_a,
                     )
                     if cfg.teacher_depth > 0:
                         acts_a = teacher.act_batch(env.vb, active_envs, seats_a, teacher_rngs[0])
@@ -1165,6 +1169,7 @@ def collect_spell_micro_drill_aux_chunks(
         s = vb.schema
         name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
         for idx, spec in enumerate(selected):
+            encoder.reset_trackers()
             replay_json, start_tick, _ = suite._prepare_scenario(vb, spec)
             SnapshotManager.resync_from_replay(vb, 0, replay_json, start_tick)
             ref_pol = suite.build_reference_policy(spec, vb)
@@ -1190,6 +1195,7 @@ def collect_spell_micro_drill_aux_chunks(
                 enc_step = encoder.encode_batch(
                     vb.observations[0:1, 0],
                     vb.masks[0:1, 0],
+                    stream_ids=np.array([0], dtype=np.int64),
                 )
                 if not chunk:
                     drill_keys = list(_ACTOR_OBS_KEYS)
@@ -1484,6 +1490,7 @@ def collect_onpolicy_el_loss_d1_aux_chunks(
                             enc = encoder.encode_batch(
                                 vb.observations[active, cand_seats[active]],
                                 vb.masks[active, cand_seats[active]],
+                                stream_ids=active * 2 + cand_seats[active],
                             )
                             with torch.no_grad():
                                 with torch.autocast(
@@ -1559,6 +1566,7 @@ def collect_onpolicy_el_loss_d1_aux_chunks(
                                 enc_ch = encoder.encode_batch(
                                     vb.observations[ch_arr, cand_seats[ch_arr]],
                                     vb.masks[ch_arr, cand_seats[ch_arr]],
+                                    stream_ids=ch_arr * 2 + cand_seats[ch_arr],
                                 )
                                 with torch.no_grad():
                                     with torch.autocast(
