@@ -77,6 +77,7 @@ class StepResult:
     high_elixir_wait: np.ndarray | None = None  # (N, 2) float32
     ab_retrigger: np.ndarray | None = None  # (N, 2) float32
     early_heavy_open: np.ndarray | None = None  # (N, 2) float32
+    unilateral_elixir_leaked: np.ndarray | None = None  # (N, 2) float32
 
 
 class CrforgeVecEnv:
@@ -910,6 +911,11 @@ class CrforgeVecEnv:
             np.minimum(expected_regen, np.maximum(0.0, self._prev_elixir + expected_regen - 10.0)),
             0.0,
         ).astype(np.float32)
+        unilateral_elixir_leaked = np.where(
+            can_leak & (~can_leak[:, ::-1]),
+            elixir_leaked,
+            0.0,
+        ).astype(np.float32)
 
         # 5. Reset buffers on fresh episodes and update prev telemetry & opening masks
         if np.any(reset_flags):
@@ -946,6 +952,7 @@ class CrforgeVecEnv:
             high_elixir_wait=high_elixir_wait,
             ab_retrigger=ab_retrigger,
             early_heavy_open=early_heavy_open,
+            unilateral_elixir_leaked=unilateral_elixir_leaked,
         )
 
     def close(self) -> None:

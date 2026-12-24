@@ -14,8 +14,12 @@ env:
   seed: 42
 
 reward:
+  lambda_leak: 0.0
+  lambda_overflow_personal: 0.0225
+  lambda_overflow_unilateral: 0.075
+  overflow_grace_elixir: 4.0
   lambda_ab_retrigger: 0.04
-  lambda_early_heavy_open: 0.02
+  lambda_early_heavy_open: 0.0
 
 enable_tower_troop_obs: true
 exact_gauge_dropout_p: 0.25
@@ -52,6 +56,15 @@ bc:
     - D_evo_king_discipline
     - F_hog_eq_offense
     - G_mighty_miner_post2025
+    - H_dual_ability_economy
+  bc_targeted_micro_drill_ids:
+    - eq_spell_finish_low_tower
+    - eq_hit_cannon_and_tower
+    - evo_cannon_barrage_defense
+    - barb_barrel_vs_goblin_barrel
+    - mighty_miner_latest_copy_ability_retarget
+    - dual_ability_champion_plus_hero_control
+  bc_targeted_micro_drill_repeats: 3
   bc_anchor_frac: 0.25
 
 exit:
@@ -70,11 +83,12 @@ exit:
   everlight_winner_distill_weight: 1.0
   everlight_winner_max_per_round: 8
   meta_deck_pfsp_enabled: true
-  meta_deck_pfsp_power: 2.0
+  meta_deck_sampling_mode: "stratified_30_40_30"
+  meta_deck_pfsp_power: 1.0
   meta_deck_pfsp_ema_alpha: 0.15
-  meta_deck_pfsp_floor: 0.05
-  eq_buffer_quota: 0.15
-  spell_buffer_quota: 0.30
+  meta_deck_pfsp_floor: 0.25
+  eq_buffer_quota: 0.20
+  spell_buffer_quota: 0.35
   win_sample_weight: 1.5
   relabel_sample_weight: 2.0
   anchor_sample_weight: 1.0
@@ -123,6 +137,8 @@ eval:
   eval_micro_tests: true
   det_eval_wait10_threshold: 0.02
   det_eval_wait10_penalty: 0.15
+  det_eval_wait10_hard_gate: true
+  det_eval_everlight_temp: 0.5
 
 checkpoint_sync:
   sync_backend: hf

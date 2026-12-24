@@ -877,6 +877,25 @@ def _greedy_actions_with_mirror_avg(
     return acts, next_hx.float(), next_hx_mir.float()
 
 
+def _sample_actions_temp(
+    model: DilatedResNetGRU,
+    enc: Any,
+    hx_orig: torch.Tensor,
+    device: torch.device,
+    amp_enabled: bool,
+    temperature: float,
+) -> tuple[np.ndarray, torch.Tensor]:
+    """Sample policy actions at `temperature > 0` for diagnostic eval runs."""
+    with torch.no_grad():
+        with torch.autocast(device_type=device.type, enabled=amp_enabled):
+            dist, _, _, next_hx = model.forward_step(
+                enc.to_torch(device), hx_orig, include_critic_full=False
+            )
+        acts_t, _, _ = model.action_head.sample(dist, temperature=float(temperature))
+        acts = acts_t.cpu().numpy().astype(np.int32)
+    return acts, next_hx.float()
+
+
 def run_fast_det_eval(
     model: DilatedResNetGRU,
     encoder: ObsEncoder,
@@ -905,6 +924,7 @@ def run_fast_det_eval(
     wait10_penalty_threshold: float = 0.02,
     wait10_penalty: float = 0.0,
     raw_everlight_model: DilatedResNetGRU | None = None,
+    everlight_temp_eval: float = 0.0,
     install: str | Path | None = None,
     tables: str | Path | None = None,
 ) -> dict[str, float]:
@@ -960,6 +980,7 @@ def run_fast_det_eval(
     wait10_clean_count = 0
     wait10_clean_total = 0
     wr_el_raw = 0.0
+    wr_el_t05 = 0.0
 
     try:
         with VectorBattle(
@@ -996,6 +1017,7 @@ def run_fast_det_eval(
                 mir_avg_v: bool,
                 track_w10: bool,
                 track_c: bool,
+                temperature: float = 0.0,
             ) -> float:
                 nonlocal wait10_count, wait10_total, wait10_clean_count, wait10_clean_total
                 opp_bind = getattr(opp_pol_v, "bind", None)
@@ -1051,7 +1073,11 @@ def run_fast_det_eval(
                         setup1=st1_list,
                     )
                     hx = eval_m.init_hidden(batch_envs, device)
-                    hx_mir = eval_m.init_hidden(batch_envs, device) if mir_avg_v else None
+                    hx_mir = (
+                        eval_m.init_hidden(batch_envs, device)
+                        if (mir_avg_v and float(temperature) <= 0.0)
+                        else None
+                    )
                     done_ep = np.zeros(batch_envs, dtype=bool)
                     done_ep[n_chunk:] = True
                     tick_in_window = 0
@@ -1138,15 +1164,26 @@ def run_fast_det_eval(
                                     vb.masks[active, cand_seats[active]],
                                     stream_ids=active * 2 + cand_seats[active],
                                 )
-                                acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
-                                    eval_m,
-                                    enc,
-                                    hx[:, active],
-                                    hx_mir[:, active] if hx_mir is not None else None,
-                                    device,
-                                    amp_enabled,
-                                    mir_avg_v,
-                                )
+                                if float(temperature) > 0.0:
+                                    acts, next_hx = _sample_actions_temp(
+                                        eval_m,
+                                        enc,
+                                        hx[:, active],
+                                        device,
+                                        amp_enabled,
+                                        float(temperature),
+                                    )
+                                    next_hx_mir = None
+                                else:
+                                    acts, next_hx, next_hx_mir = _greedy_actions_with_mirror_avg(
+                                        eval_m,
+                                        enc,
+                                        hx[:, active],
+                                        hx_mir[:, active] if hx_mir is not None else None,
+                                        device,
+                                        amp_enabled,
+                                        mir_avg_v,
+                                    )
                                 hx[:, active] = next_hx
                                 if hx_mir is not None and next_hx_mir is not None:
                                     hx_mir[:, active] = next_hx_mir
@@ -1211,17 +1248,28 @@ def run_fast_det_eval(
                                         vb.masks[ch_arr, cand_seats[ch_arr]],
                                         stream_ids=ch_arr * 2 + cand_seats[ch_arr],
                                     )
-                                    acts_ch, next_hx_ch, next_hx_mir_ch = (
-                                        _greedy_actions_with_mirror_avg(
+                                    if float(temperature) > 0.0:
+                                        acts_ch, next_hx_ch = _sample_actions_temp(
                                             eval_m,
                                             enc_ch,
                                             hx[:, ch_arr],
-                                            hx_mir[:, ch_arr] if hx_mir is not None else None,
                                             device,
                                             amp_enabled,
-                                            mir_avg_v,
+                                            float(temperature),
                                         )
-                                    )
+                                        next_hx_mir_ch = None
+                                    else:
+                                        acts_ch, next_hx_ch, next_hx_mir_ch = (
+                                            _greedy_actions_with_mirror_avg(
+                                                eval_m,
+                                                enc_ch,
+                                                hx[:, ch_arr],
+                                                hx_mir[:, ch_arr] if hx_mir is not None else None,
+                                                device,
+                                                amp_enabled,
+                                                mir_avg_v,
+                                            )
+                                        )
                                     hx[:, ch_arr] = next_hx_ch
                                     if hx_mir is not None and next_hx_mir_ch is not None:
                                         hx_mir[:, ch_arr] = next_hx_mir_ch
@@ -1287,6 +1335,28 @@ def run_fast_det_eval(
                     )
                 finally:
                     raw_everlight_model.train(raw_was_training)
+
+            if float(everlight_temp_eval) > 0.0 and el_eps > 0 and everlight_opponent is not None:
+                el_opp_idx = next(
+                    idx for idx, (nm, _, _) in enumerate(opponents) if nm == "everlight"
+                )
+                with torch.random.fork_rng(
+                    devices=[device] if device.type == "cuda" else []
+                ):
+                    torch.manual_seed(int(seed) + 777)
+                    if device.type == "cuda":
+                        torch.cuda.manual_seed_all(int(seed) + 777)
+                    wr_el_t05 = _eval_loop(
+                        model,
+                        el_opp_idx,
+                        "everlight",
+                        everlight_opponent,
+                        el_eps,
+                        mir_avg_v=False,
+                        track_w10=False,
+                        track_c=False,
+                        temperature=float(everlight_temp_eval),
+                    )
     finally:
         teacher_d0.close()
         if teacher_d1 is not None:
@@ -1354,6 +1424,7 @@ def run_fast_det_eval(
         "det_wr_search_d1": wr_d1,
         "det_wr_everlight": wr_el,
         "det_wr_everlight_raw": float(wr_el_raw),
+        "det_wr_everlight_t05": float(wr_el_t05),
         "det_wait10_rate": wait10_rate,
         "det_wait10_count": float(wait10_count),
         "det_wait10_total": float(wait10_total),

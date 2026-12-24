@@ -1736,34 +1736,40 @@ def _ddp_norm_worker(
 
 
 def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
-    """Verify v21 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
+    """Verify v22 Phase 2B YAML fields and per-env HOG_26_EQ / meta-deck autoreset overrides."""
     from sim.crforge_env import CrforgeVecEnv, EnvConfig
     from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
 
     cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
     assert cfg.everlight_sample is True
-    assert cfg.everlight_sample_prob == pytest.approx(0.35)
+    assert cfg.everlight_sample_prob == pytest.approx(0.45)
     assert cfg.init_use_ema is True
     assert cfg.bc_warmstart.enabled is False
     assert cfg.lr == pytest.approx(1.0e-4)
     assert cfg.lr_end == pytest.approx(3.0e-5)
     assert cfg.ema_decay == pytest.approx(0.985)
-    assert cfg.total_updates == 350
+    assert cfg.total_updates == 230
+    assert cfg.critic_warmup_updates == 10
     assert cfg.opponent_curriculum == []
     assert sum(cfg.opponent_mix.values()) == pytest.approx(1.0)
-    assert cfg.opponent_mix["scripted"] == pytest.approx(0.08)
-    assert cfg.opponent_mix["search_d0"] == pytest.approx(0.06)
+    assert cfg.opponent_mix["scripted"] == pytest.approx(0.12)
+    assert cfg.opponent_mix["search_d0"] == pytest.approx(0.08)
     assert cfg.opponent_mix["search_d1"] == pytest.approx(0.02)
-    assert cfg.opponent_mix["everlight"] == pytest.approx(0.54)
+    assert cfg.opponent_mix["everlight"] == pytest.approx(0.48)
     assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.28)
     assert cfg.meta_deck_pfsp_enabled is True
-    assert cfg.meta_deck_pfsp_power == pytest.approx(2.0)
-    assert cfg.bc_kl_coef_start == pytest.approx(0.006)
-    assert cfg.bc_kl_coef_end == pytest.approx(0.001)
+    assert cfg.meta_deck_sampling_mode == "stratified_30_40_30"
+    assert cfg.meta_deck_pfsp_power == pytest.approx(1.0)
+    assert cfg.meta_deck_pfsp_floor == pytest.approx(0.25)
+    assert cfg.bc_kl_coef_start == pytest.approx(0.012)
+    assert cfg.bc_kl_coef_end == pytest.approx(0.003)
+    assert cfg.bc_kl_anneal_updates == 230
+    assert cfg.adaptive_bc_kl_target == pytest.approx(0.20)
     assert cfg.anchor_refresh_interval == 50
-    assert cfg.frozen_bc_kl_coef == pytest.approx(0.0)
-    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.0)
-    assert cfg.anchor_refresh_pin_slot is False
+    assert cfg.anchor_refresh_max_wait10_rate == pytest.approx(0.02)
+    assert cfg.frozen_bc_kl_coef == pytest.approx(0.004)
+    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.004)
+    assert cfg.anchor_refresh_pin_slot is True
     assert cfg.ent_slot_weight == pytest.approx(0.25)
     assert cfg.slot_uniform_kl_coef == pytest.approx(0.005)
     assert cfg.slot_logit_mean_l2_coef == pytest.approx(5.0e-4)
@@ -1789,9 +1795,9 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
     assert cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
     assert cfg.bc_aux_sil_awr_unit_mean is True
-    assert cfg.bc_aux_sil_eq_quota == pytest.approx(0.15)
-    assert cfg.bc_aux_sil_spell_quota == pytest.approx(0.30)
-    assert cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.45)
+    assert cfg.bc_aux_sil_eq_quota == pytest.approx(0.20)
+    assert cfg.bc_aux_sil_spell_quota == pytest.approx(0.35)
+    assert cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.50)
     assert cfg.bc_aux_chunks_path == ""
     assert cfg.bc_aux_targeted_d0_episodes == 16
     assert cfg.bc_aux_targeted_d0_chunks == 16
@@ -1801,36 +1807,45 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_include_spell_micro_drills is True
     assert "H_dual_ability_economy" in cfg.bc_aux_micro_drill_categories
     assert "eq_spell_finish_low_tower" in cfg.bc_aux_targeted_micro_drill_ids
-    assert cfg.bc_aux_targeted_micro_drill_repeats == 2
+    assert "eq_hit_cannon_and_tower" in cfg.bc_aux_targeted_micro_drill_ids
+    assert "evo_cannon_barrage_defense" in cfg.bc_aux_targeted_micro_drill_ids
+    assert cfg.bc_aux_targeted_micro_drill_repeats == 3
+    assert cfg.bc_aux_el_win_episodes == 16
+    assert cfg.bc_aux_el_win_chunks == 16
     assert cfg.bc_aux_el_relabel_interval == 0
     assert cfg.ability_retrigger_min_ticks == 40
     assert cfg.early_heavy_open_max_elixir == pytest.approx(9.5)
+    assert cfg.reward.lambda_leak == pytest.approx(0.0)
+    assert cfg.reward.lambda_overflow_personal == pytest.approx(0.0225)
+    assert cfg.reward.lambda_overflow_unilateral == pytest.approx(0.075)
+    assert cfg.reward.overflow_grace_elixir == pytest.approx(4.0)
     assert cfg.reward.lambda_ab_retrigger == pytest.approx(0.04)
-    assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.025)
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v21.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v21"
+    assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.0)
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v22.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v22"
     assert cfg.force_opening_play is False
     assert cfg.force_opening_play_until_update == 0
-    assert cfg.high_elixir_wait_min_elixir == pytest.approx(9.85)
-    assert cfg.high_elixir_wait_empty_board_min_elixir == pytest.approx(9.90)
+    assert cfg.high_elixir_wait_min_elixir == pytest.approx(9.80)
+    assert cfg.high_elixir_wait_empty_board_min_elixir == pytest.approx(9.85)
     assert cfg.reward.beta_hp == pytest.approx(0.25)
     assert cfg.reward.lambda_high_elixir_wait == pytest.approx(0.018)
     assert cfg.high_elixir_play_margin_coef == pytest.approx(0.04)
-    assert cfg.high_elixir_play_min_elixir == pytest.approx(0.985)
-    assert cfg.high_elixir_empty_board_min_elixir == pytest.approx(0.990)
+    assert cfg.high_elixir_play_min_elixir == pytest.approx(0.980)
+    assert cfg.high_elixir_empty_board_min_elixir == pytest.approx(0.985)
     assert cfg.high_elixir_play_margin == pytest.approx(1.0)
     assert cfg.det_eval_seed == 20_000
     assert cfg.det_eval_everlight_episodes == 24
     assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
     assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
     assert cfg.det_eval_wait10_penalty == pytest.approx(0.15)
-    assert cfg.det_eval_wait10_hard_gate is False
+    assert cfg.det_eval_wait10_hard_gate is True
     assert cfg.det_eval_log_raw_everlight is True
+    assert cfg.det_eval_everlight_temp == pytest.approx(0.5)
     assert cfg.det_eval_on_wall_stop is True
     assert cfg.det_eval_keep_top_k == 3
     assert cfg.best_det_min_micro_rate == pytest.approx(0.0)
     assert cfg.best_el_min_update == 50
-    assert cfg.max_wall_minutes == pytest.approx(690.0)
+    assert cfg.max_wall_minutes == pytest.approx(540.0)  # Temporary 9.0h next-T4-round limit
 
     meta_deck = META_OPPONENT_DECKS[0]
     assert set(meta_deck.cards) != set(HOG_26_EQ.cards)
@@ -3270,25 +3285,26 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
         assert "det_wr_everlight_raw" in det_res
         assert 0.0 <= det_res["det_wait10_rate"] <= 1.0
 
-    # Verify v21 YAML config values
-    v21_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
-    assert v21_cfg.ema_decay == pytest.approx(0.985)
-    assert v21_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
-    assert v21_cfg.bc_aux_coef_end == pytest.approx(0.002)
-    assert v21_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
-    assert v21_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
-    assert v21_cfg.bc_aux_sil_awr_unit_mean is True
-    assert v21_cfg.bc_aux_sil_eq_quota == pytest.approx(0.15)
-    assert v21_cfg.bc_aux_sil_spell_quota == pytest.approx(0.30)
-    assert v21_cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.45)
-    assert v21_cfg.bc_aux_max_chunks == 64
-    assert v21_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
-    assert v21_cfg.det_eval_wait10_hard_gate is False
-    assert v21_cfg.det_eval_log_raw_everlight is True
-    assert v21_cfg.det_eval_on_wall_stop is True
-    assert v21_cfg.max_wall_minutes == pytest.approx(690.0)
-    assert v21_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v21"
-    assert v21_cfg.bc_cache_aux_name == "bc_aux_chunks_v21.pt"
+    # Verify v22 YAML config values
+    v22_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
+    assert v22_cfg.ema_decay == pytest.approx(0.985)
+    assert v22_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
+    assert v22_cfg.bc_aux_coef_end == pytest.approx(0.002)
+    assert v22_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
+    assert v22_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
+    assert v22_cfg.bc_aux_sil_awr_unit_mean is True
+    assert v22_cfg.bc_aux_sil_eq_quota == pytest.approx(0.20)
+    assert v22_cfg.bc_aux_sil_spell_quota == pytest.approx(0.35)
+    assert v22_cfg.bc_aux_sil_spell_wb_quota == pytest.approx(0.50)
+    assert v22_cfg.bc_aux_max_chunks == 80
+    assert v22_cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert v22_cfg.det_eval_wait10_hard_gate is True
+    assert v22_cfg.det_eval_log_raw_everlight is True
+    assert v22_cfg.det_eval_everlight_temp == pytest.approx(0.5)
+    assert v22_cfg.det_eval_on_wall_stop is True
+    assert v22_cfg.max_wall_minutes == pytest.approx(540.0)  # Temporary 9.0h next-T4-round limit
+    assert v22_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v22"
+    assert v22_cfg.bc_cache_aux_name == "bc_aux_chunks_v22.pt"
 
 
 def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: Path) -> None:
@@ -4124,6 +4140,210 @@ def test_v21_eq_sil_ab_retrigger_pfsp_schema_guard_and_self_cycle_probe(
             tables=learner.env.tables_dir,
         )
         assert probe_zero["mean_tv_slot"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_v22_safeguards_two_tier_overflow_stratified_buckets_anchor_gate_and_warmup(
+    tmp_path: Path,
+) -> None:
+    """Verify v22 two-tier overflow, 30/40/30 buckets, anchor gate, warmup, KL leash & T=0.5."""
+    from collections import Counter
+
+    from models.action_heads import ActionDist, FactorizedActionHead
+    from sim.crforge_env import CrforgeVecEnv, EnvConfig
+    from sim.deck_pool import META_OPPONENT_DECKS, sample_meta_deck
+    from training.reward import RewardConfig, RewardShaper
+
+    # 1. Two-tier elixir overflow with 4.0-elixir personal grace + unilateral multiplier
+    env = CrforgeVecEnv(
+        EnvConfig(num_envs=1, threads=1, decision_ticks=10, force_opening_play=False)
+    )
+    try:
+        env.reset_from_pool(seed=55)
+        shaper = RewardShaper(
+            env.schema,
+            1,
+            RewardConfig(
+                beta_hp=0.0,
+                lambda_leak=0.0,
+                lambda_overflow_personal=0.0225,
+                lambda_overflow_unilateral=0.075,
+                overflow_grace_elixir=4.0,
+                lambda_king=0.0,
+                lambda_stall=0.0,
+            ),
+        )
+        shaper.reset(env.observations)
+        zeros_12 = np.zeros((1, 2), dtype=np.float32)
+        dones_f = np.zeros(1, dtype=bool)
+        faults_0 = np.zeros(1, dtype=np.int32)
+        # First 3.5 leaked unilaterally: 0 personal overflow (under 4.0 grace), 3.5 unilateral
+        r1, c1 = shaper.step(
+            env.observations,
+            zeros_12,
+            dones_f,
+            dones_f,
+            faults_0,
+            dones_f,
+            np.asarray([[3.5, 0.0]], dtype=np.float32),
+            unilateral_elixir_leaked=np.asarray([[3.5, 0.0]], dtype=np.float32),
+        )
+        assert float(c1["personal_overflow"][0, 0]) == pytest.approx(0.0)
+        assert float(c1["unilateral_overflow"][0, 0]) == pytest.approx(3.5)
+        assert float(r1[0, 0]) == pytest.approx(-0.075 * 3.5, abs=1e-5)
+
+        # Next 1.5 leaked symmetrically: cumulative crosses 4.0 -> 1.0 post-grace personal, 0 unilat
+        r2, c2 = shaper.step(
+            env.observations,
+            zeros_12,
+            dones_f,
+            dones_f,
+            faults_0,
+            dones_f,
+            np.asarray([[1.5, 1.5]], dtype=np.float32),
+            unilateral_elixir_leaked=zeros_12,
+        )
+        assert float(c2["personal_overflow"][0, 0]) == pytest.approx(1.0)
+        assert float(r2[0, 0]) == pytest.approx(-0.0225 * 1.0, abs=1e-5)
+
+        # Reset clears _cum_leaked back to 0
+        shaper.step(
+            env.observations,
+            zeros_12,
+            np.asarray([True]),
+            dones_f,
+            faults_0,
+            np.asarray([True]),
+            zeros_12,
+        )
+        assert float(shaper._cum_leaked[0, 0]) == pytest.approx(0.0)
+    finally:
+        env.close()
+
+    # 2. Stratified 30/40/30 buckets: maintains anti-forgetting floor while prioritizing hard decks
+    ema = {d.name: 0.90 for d in META_OPPONENT_DECKS}
+    hard_names = [d.name for d in META_OPPONENT_DECKS[:4]]
+    for hn in hard_names:
+        ema[hn] = 0.05
+    rng_b = np.random.default_rng(123)
+    picks = Counter(
+        sample_meta_deck(
+            rng_b, ema, mode="stratified_30_40_30", pfsp_power=1.0, pfsp_floor=0.25
+        ).name
+        for _ in range(500)
+    )
+    easy_share = sum(picks[d.name] for d in META_OPPONENT_DECKS[4:]) / 500.0
+    hard_avg = sum(picks[hn] for hn in hard_names) / len(hard_names)
+    easy_avg = sum(picks[d.name] for d in META_OPPONENT_DECKS[4:]) / (len(META_OPPONENT_DECKS) - 4)
+    assert easy_share >= 0.15
+    assert hard_avg > easy_avg * 2.0
+
+    # 3. Anchor w10_cln gate + critic warmup + adaptive KL leash persistence
+    mcfg = DilatedResNetGRUConfig.smoke()
+    init_ckpt = tmp_path / "init_v22.pt"
+    base_learner_cfg = PPOConfig(
+        out_dir=str(tmp_path / "init_gen"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=16,
+        total_updates=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(base_learner_cfg) as init_l:
+        init_l.save_checkpoint(init_ckpt)
+
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v22_unit"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=16,
+        total_updates=2,
+        critic_warmup_updates=1,
+        num_minibatches=1,
+        update_epochs=1,
+        init_checkpoint=str(init_ckpt),
+        bc_kl_coef_start=0.012,
+        bc_kl_coef_end=0.003,
+        bc_kl_anneal_updates=10,
+        adaptive_bc_kl_target=0.20,
+        adaptive_bc_kl_min_mult=0.5,
+        adaptive_bc_kl_max_mult=4.0,
+        adaptive_bc_kl_step=1.15,
+        anchor_refresh_interval=1,
+        anchor_refresh_ema=0.0,
+        anchor_refresh_min_wr=0.60,
+        anchor_refresh_max_wait10_rate=0.02,
+        det_eval_interval=50,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        learner.prepare_initialization()
+        assert learner.anchor_model is not None
+
+        # 3a. Critic warmup update 1 changes ONLY critic_head.* parameters
+        before_params = {k: v.detach().clone() for k, v in learner.model.named_parameters()}
+        hist1 = learner.train(updates=1)
+        assert len(hist1) == 1
+        assert learner._adaptive_bc_kl_mult == pytest.approx(1.0)
+        critic_changed = False
+        for k, v in learner.model.named_parameters():
+            if k.startswith("critic_head."):
+                if not torch.equal(v.detach(), before_params[k]):
+                    critic_changed = True
+            else:
+                assert torch.equal(v.detach(), before_params[k]), f"Actor/trunk changed: {k}"
+        assert critic_changed
+
+        # 3b. Anchor refresh skips when w10_cln > 0.02 and runs when w10_cln <= 0.02
+        with torch.no_grad():
+            for p in learner.model.parameters():
+                p.add_(0.25)
+        anc_before = {k: v.detach().clone() for k, v in learner.anchor_model.named_parameters()}
+        learner._last_det_mean_wr = 0.85
+        learner._last_det_wait10_clean_rate = 0.50
+        learner._maybe_refresh_anchor(0.90)
+        for k, v in learner.anchor_model.named_parameters():
+            assert torch.equal(v.detach(), anc_before[k])
+
+        learner._last_det_wait10_clean_rate = 0.01
+        learner._maybe_refresh_anchor(0.90)
+        non_pinned_changed = any(
+            not torch.equal(v.detach(), anc_before[k])
+            for k, v in learner.anchor_model.named_parameters()
+            if not k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES)
+        )
+        assert non_pinned_changed
+
+        # 3c. Adaptive KL leash persists across checkpoint save/load
+        learner._adaptive_bc_kl_mult = 2.3
+        ck_p = learner.save_checkpoint(tmp_path / "adapt_ckpt.pt")
+        learner._adaptive_bc_kl_mult = 1.0
+        learner.load_checkpoint(ck_p, load_optimizer=False)
+        assert learner._adaptive_bc_kl_mult == pytest.approx(2.3)
+
+    # 4. Action head temperature sampling (T=0.5 sharper than T=1.0)
+    head = FactorizedActionHead(gru_dim=16, spatial_channels=8, wait_bias=0.0)
+    dist = ActionDist(
+        type_logits=torch.tensor([[0.0, 0.8, -5.0, -5.0]]).expand(256, -1),
+        slot_logits=torch.tensor([[1.0, 0.0, -1.0, -2.0]]).expand(256, -1),
+        tile_logits=torch.zeros((256, 4, 576)),
+        type_mask=torch.tensor([[True, True, False, False]]).expand(256, -1),
+        slot_mask=torch.ones((256, 4), dtype=torch.bool),
+        tile_mask=torch.ones((256, 4, 576), dtype=torch.bool),
+    )
+    torch.manual_seed(99)
+    a_t1, _, _ = head.sample(dist, temperature=1.0)
+    torch.manual_seed(99)
+    a_t05, _, _ = head.sample(dist, temperature=0.5)
+    assert int((a_t05 > 0).sum()) > int((a_t1 > 0).sum())
+
 
 
 

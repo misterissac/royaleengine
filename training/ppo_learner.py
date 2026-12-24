@@ -48,7 +48,7 @@ from sim.action_space import (
     NUM_TILES,
 )
 from sim.crforge_env import CrforgeVecEnv, EnvConfig
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec, sample_meta_deck
 from sim.delay_wrapper import DelayWrapperConfig
 
 from .bc_warmstart import (
@@ -59,6 +59,7 @@ from .bc_warmstart import (
     collect_onpolicy_el_loss_d1_aux_chunks,
     collect_spell_micro_drill_aux_chunks,
     collect_targeted_d1_aux_chunks,
+    collect_win_filtered_everlight_bc_aux_chunks,
     train_bc_warmstart,
 )
 from .bc_warmstart import (
@@ -161,6 +162,7 @@ class PPOConfig:
     mirror_kl_tile_peak_weight: float = 0.15
     use_meta_pool: bool = True
     meta_deck_pfsp_enabled: bool = False
+    meta_deck_sampling_mode: str = "pfsp"
     meta_deck_pfsp_power: float = 2.0
     meta_deck_pfsp_ema_alpha: float = 0.15
     meta_deck_pfsp_floor: float = 0.05
@@ -182,6 +184,10 @@ class PPOConfig:
     bc_kl_coef_start: float = 0.05
     bc_kl_coef_end: float = 0.015
     bc_kl_anneal_updates: int = 400
+    adaptive_bc_kl_target: float = 0.0
+    adaptive_bc_kl_min_mult: float = 0.5
+    adaptive_bc_kl_max_mult: float = 4.0
+    adaptive_bc_kl_step: float = 1.15
     frozen_bc_kl_coef: float = 0.0
     frozen_bc_kl_coef_end: float | None = None
     frozen_bc_kl_anneal_updates: int = 400
@@ -189,6 +195,7 @@ class PPOConfig:
     anchor_refresh_interval: int = 0
     anchor_refresh_ema: float = 0.90
     anchor_refresh_min_wr: float = 0.55
+    anchor_refresh_max_wait10_rate: float = 0.02
     anchor_refresh_pin_slot: bool = True
     bc_aux_coef: float = 0.0
     bc_aux_coef_end: float | None = None
@@ -220,6 +227,8 @@ class PPOConfig:
     )
     bc_aux_targeted_micro_drill_ids: list[str] = field(default_factory=list)
     bc_aux_targeted_micro_drill_repeats: int = 1
+    bc_aux_el_win_episodes: int = 0
+    bc_aux_el_win_chunks: int = 0
     bc_aux_el_relabel_interval: int = 0
     bc_aux_el_relabel_episodes: int = 8
     bc_aux_el_relabel_chunks: int = 24
@@ -257,6 +266,7 @@ class PPOConfig:
     steps_per_rollout: int = 128
     seq_len: int = 32
     total_updates: int = 200
+    critic_warmup_updates: int = 0
     gamma: float = 0.998
     gae_lambda: float = 0.97
     lr: float = 3e-4
@@ -323,6 +333,7 @@ class PPOConfig:
     det_eval_wait10_penalty: float = 0.0
     det_eval_wait10_hard_gate: bool = False
     det_eval_log_raw_everlight: bool = False
+    det_eval_everlight_temp: float = 0.0
     det_eval_on_wall_stop: bool = True
     det_eval_keep_top_k: int = 0
     best_det_min_update: int = 0
@@ -1405,6 +1416,7 @@ class RecurrentPPOLearner:
         self._last_det_wr_search_d1: float = 0.0
         self._last_det_wr_everlight: float = 0.0
         self._last_det_wr_everlight_raw: float = 0.0
+        self._last_det_wr_everlight_t05: float = 0.0
         self._last_det_wait10_rate: float = 0.0
         self._last_det_wait10_clean_rate: float = 0.0
         self._last_det_min_wr: float = 0.0
@@ -1412,6 +1424,7 @@ class RecurrentPPOLearner:
         self._last_det_micro_pass_rate: float = 0.0
         self._last_det_active_cards: float = 0.0
         self._last_det_composite_score: float = 0.0
+        self._adaptive_bc_kl_mult: float = 1.0
         self._bc_aux_chunks: list[dict[str, np.ndarray]] = []
         self._sil_everlight_chunks: deque[dict[str, np.ndarray]] = deque(
             maxlen=max(1, int(config.bc_aux_sil_everlight_max_chunks))
@@ -1736,6 +1749,39 @@ class RecurrentPPOLearner:
                                         ),
                                     )
                                 )
+                            el_win_ep_n = int(self.config.bc_aux_el_win_episodes)
+                            el_win_ch_n = int(self.config.bc_aux_el_win_chunks)
+                            el_win_opp = self._prestarted_everlight or self._opp_callables.get(
+                                "everlight"
+                            )
+                            if el_win_ep_n > 0 and el_win_ch_n > 0 and el_win_opp is not None:
+                                el_win_chunks, el_win_stats = (
+                                    collect_win_filtered_everlight_bc_aux_chunks(
+                                        self.encoder,
+                                        el_win_opp,
+                                        self._fl_catalog,
+                                        num_episodes=el_win_ep_n,
+                                        max_chunks=el_win_ch_n,
+                                        seq_len=int(self.config.seq_len),
+                                        burn_in=int(self.config.bc_aux_burn_in),
+                                        decision_ticks=int(self.config.decision_ticks),
+                                        fast_chain_ticks=int(self.config.fast_chain_ticks),
+                                        max_fast_chain=int(self.config.max_fast_chain),
+                                        level=int(self.config.level),
+                                        tower_level=int(self.config.tower_level),
+                                        threads=max(1, min(4, int(self.config.threads))),
+                                        seed=self.rank_seed + 9201,
+                                        install=self.env.install_dir,
+                                        tables=self.env.tables_dir,
+                                    )
+                                )
+                                print(
+                                    f"[PPO] collected win-filtered Everlight bc_aux: "
+                                    f"wins={el_win_stats['wins']}/{el_win_stats['episodes']} "
+                                    f"chunks={el_win_stats['chunks']}",
+                                    flush=True,
+                                )
+                                targeted_chunks.extend(el_win_chunks)
                             max_ch_cap = int(self.config.bc_aux_max_chunks)
                             if max_ch_cap > 0:
                                 keep_base = max(0, max_ch_cap - len(targeted_chunks))
@@ -2308,22 +2354,16 @@ class RecurrentPPOLearner:
         self._gc_opp_models()
 
     def _sample_meta_opponent_deck(self) -> DeckSpec:
-        """Sample a Meta opponent deck uniformly or via PFSP over EMA win rates."""
+        """Sample a Meta opponent deck uniformly, via PFSP, or via 30/40/30 buckets."""
         if not bool(self.config.meta_deck_pfsp_enabled):
-            return META_OPPONENT_DECKS[int(self.rng.integers(len(META_OPPONENT_DECKS)))]
-        power = float(self.config.meta_deck_pfsp_power)
-        floor = max(1e-4, float(self.config.meta_deck_pfsp_floor))
-        weights = np.asarray(
-            [
-                (1.0 - float(np.clip(self._meta_deck_ema_wr.get(d.name, 0.5), 0.05, 0.95)))
-                ** power
-                + floor
-                for d in META_OPPONENT_DECKS
-            ],
-            dtype=np.float64,
+            return sample_meta_deck(self.rng, None, mode="uniform")
+        return sample_meta_deck(
+            self.rng,
+            self._meta_deck_ema_wr,
+            mode=str(self.config.meta_deck_sampling_mode),
+            pfsp_power=float(self.config.meta_deck_pfsp_power),
+            pfsp_floor=float(self.config.meta_deck_pfsp_floor),
         )
-        weights /= weights.sum()
-        return META_OPPONENT_DECKS[int(self.rng.choice(len(META_OPPONENT_DECKS), p=weights))]
 
     def _sample_pfsp_snap_id(self) -> int:
         if not self._snapshot_pool:
@@ -2377,6 +2417,15 @@ class RecurrentPPOLearner:
         if int(self.config.det_eval_interval) > 0:
             if self._last_det_mean_wr < float(self.config.anchor_refresh_min_wr):
                 return
+            max_w10 = float(self.config.anchor_refresh_max_wait10_rate)
+            if max_w10 >= 0.0 and self._last_det_wait10_clean_rate > max_w10:
+                if self.is_main_process:
+                    print(
+                        f"[ANCHOR_REFRESH_SKIP] upd={self.update_step} "
+                        f"w10_cln={self._last_det_wait10_clean_rate:.3f} > max={max_w10:.3f}",
+                        flush=True,
+                    )
+                return
         elif wr100_scripted < float(self.config.anchor_refresh_min_wr):
             return
         ema = float(np.clip(self.config.anchor_refresh_ema, 0.0, 1.0))
@@ -2400,7 +2449,8 @@ class RecurrentPPOLearner:
         if self.is_main_process:
             print(
                 f"[ANCHOR_REFRESH] upd={self.update_step} ema={ema:.2f} "
-                f"pin_slot={pin_slot} detMean={self._last_det_mean_wr:.2f}",
+                f"pin_slot={pin_slot} detMean={self._last_det_mean_wr:.2f} "
+                f"w10_cln={self._last_det_wait10_clean_rate:.3f}",
                 flush=True,
             )
 
@@ -3392,6 +3442,7 @@ class RecurrentPPOLearner:
             ],
             "next_snap_id": int(self._next_snap_id),
             "meta_deck_ema_wr": dict(self._meta_deck_ema_wr),
+            "adaptive_bc_kl_mult": float(self._adaptive_bc_kl_mult),
         }
         if model_override is not None:
             payload["raw_model_state"] = self.model.state_dict()
@@ -3484,6 +3535,7 @@ class RecurrentPPOLearner:
             for k, v in ckpt["meta_deck_ema_wr"].items():
                 if str(k) in self._meta_deck_ema_wr:
                     self._meta_deck_ema_wr[str(k)] = float(v)
+        self._adaptive_bc_kl_mult = float(ckpt.get("adaptive_bc_kl_mult", 1.0))
         self.update_step = int(ckpt.get("update", 0))
         self.env_steps = int(ckpt.get("env_steps", 0))
         return ckpt
@@ -3551,6 +3603,7 @@ class RecurrentPPOLearner:
         freeze_tile: bool,
         frozen_bc_kl_coef: float | None = None,
         mb_denoms: dict[str, float] | None = None,
+        critic_only: bool = False,
     ) -> dict[str, float | bool]:
         """Run forward/loss/backward on one sequence microbatch to cap peak VRAM."""
         idx_t = torch.from_numpy(micro_idx).to(self.device)
@@ -3869,7 +3922,27 @@ class RecurrentPPOLearner:
         else:
             hi_margin_loss = torch.zeros((), device=self.device, dtype=torch.float32)
 
-        if mb_denoms is not None:
+        if critic_only:
+            w_valid_mb = (
+                float(mb_valid.sum().item()) / max(1.0, float(mb_denoms["valid"]))
+                if mb_denoms is not None
+                else float(loss_weight)
+            )
+            w_pw_mb = (
+                (
+                    float(pw_mask.sum().item()) / max(1.0, float(mb_denoms["pw"]))
+                    if (float(mb_denoms["pw"]) >= 1.0 and pw_active)
+                    else 0.0
+                )
+                if mb_denoms is not None
+                else (float(loss_weight) if pw_active else 0.0)
+            )
+            scaled_loss = (
+                float(self.config.vf_coef) * w_valid_mb * vf_loss
+                + float(self.config.v_obs_coef) * w_valid_mb * v_obs_loss
+                + float(self.config.p_win_coef) * w_pw_mb * p_win_loss
+            )
+        elif mb_denoms is not None:
             w_valid_mb = float(mb_valid.sum().item()) / max(1.0, float(mb_denoms["valid"]))
             w_pw_mb = (
                 float(pw_mask.sum().item()) / max(1.0, float(mb_denoms["pw"]))
@@ -4148,6 +4221,8 @@ class RecurrentPPOLearner:
                     )
             else:
                 bc_kl_coef = 0.0
+            if float(self.config.adaptive_bc_kl_target) > 0.0 and bc_kl_coef > 0.0:
+                bc_kl_coef = float(bc_kl_coef * self._adaptive_bc_kl_mult)
 
             frozen_bc_kl_coef_now = self._current_frozen_bc_kl_coef()
             track_anc = (
@@ -4436,6 +4511,7 @@ class RecurrentPPOLearner:
                     high_elixir_wait=res.high_elixir_wait,
                     ab_retrigger=res.ab_retrigger,
                     early_heavy_open=res.early_heavy_open,
+                    unilateral_elixir_leaked=res.unilateral_elixir_leaked,
                 )
 
                 for s in range(self.num_seats):
@@ -4686,6 +4762,7 @@ class RecurrentPPOLearner:
                         high_elixir_wait=res.high_elixir_wait,
                         ab_retrigger=res.ab_retrigger,
                         early_heavy_open=res.early_heavy_open,
+                        unilateral_elixir_leaked=res.unilateral_elixir_leaked,
                     )
 
                     for s in range(self.num_seats):
@@ -4916,20 +4993,22 @@ class RecurrentPPOLearner:
             h_slots_multi: list[float] = []
             h_tiles: list[float] = []
 
-            freeze_type = False
-            freeze_slot = False
-            freeze_tile = False
+            critic_warmup = self.update_step <= int(self.config.critic_warmup_updates)
+            freeze_type = critic_warmup
+            freeze_slot = critic_warmup
+            freeze_tile = critic_warmup
 
             aux_interval = max(1, int(self.config.bc_aux_interval))
             bc_aux_coef_now = self._current_bc_aux_coef()
             run_bc_aux_upd = (
-                self._has_bc_aux
+                (not critic_warmup)
+                and self._has_bc_aux
                 and bc_aux_coef_now > 0.0
                 and ((self.update_step - 1) % aux_interval == 0)
             )
             mb_stride = max(1, int(self.config.mirror_kl_mb_stride))
             for epoch_idx in range(self.config.update_epochs):
-                if freeze_type and freeze_slot and freeze_tile:
+                if (not critic_warmup) and freeze_type and freeze_slot and freeze_tile:
                     break
                 epoch_mir_kl_enabled = float(self.config.mirror_kl_coef) > 0.0 and (
                     int(self.config.mirror_kl_epochs) <= 0
@@ -5019,6 +5098,7 @@ class RecurrentPPOLearner:
                             freeze_tile=freeze_tile,
                             frozen_bc_kl_coef=frozen_bc_kl_coef_now,
                             mb_denoms=mb_denoms,
+                            critic_only=critic_warmup,
                         )
                         mb_stats["kl_type"] += float(ms["kl_type"])
                         mb_stats["pg_loss"] += float(ms["pg_loss"])
@@ -5070,6 +5150,11 @@ class RecurrentPPOLearner:
                             return _coef * raw_aux
 
                         aux_fn = _aux_loss_fn
+
+                    if critic_warmup:
+                        for pname, param in self.model.named_parameters():
+                            if not pname.startswith("critic_head."):
+                                param.grad = None
 
                     _distributed_amp_finish_step(
                         self.model,
@@ -5130,7 +5215,7 @@ class RecurrentPPOLearner:
                     h_slots_multi.append(mb_stats["h_slot_multi"])
                     h_tiles.append(mb_stats["h_tile"])
 
-                if self.config.target_kl > 0.0:
+                if (not critic_warmup) and self.config.target_kl > 0.0:
                     acc_dtype = torch.float32 if self.device.type == "mps" else torch.float64
                     kl_stats = torch.tensor(
                         [
@@ -5335,6 +5420,21 @@ class RecurrentPPOLearner:
                 p_win_loss_mean = float(np.mean(p_win_losses)) if p_win_losses else 0.0
                 p_win_brier_mean = float(np.mean(p_win_briers)) if p_win_briers else 0.0
 
+            kl_target_adapt = float(self.config.adaptive_bc_kl_target)
+            if (
+                (not critic_warmup)
+                and kl_target_adapt > 0.0
+                and self.anchor_model is not None
+                and bc_kl_coef > 0.0
+            ):
+                min_m = max(1e-3, float(self.config.adaptive_bc_kl_min_mult))
+                max_m = max(min_m, float(self.config.adaptive_bc_kl_max_mult))
+                step_m = max(1.0, float(self.config.adaptive_bc_kl_step))
+                if bc_kl_mean > 1.5 * kl_target_adapt:
+                    self._adaptive_bc_kl_mult = min(max_m, self._adaptive_bc_kl_mult * step_m)
+                elif bc_kl_mean < (kl_target_adapt / 1.5):
+                    self._adaptive_bc_kl_mult = max(min_m, self._adaptive_bc_kl_mult / step_m)
+
             self.env_steps += decisions_collected
             elapsed = time.time() - t_start
             upd_dt = max(1e-6, time.time() - upd_t0)
@@ -5425,6 +5525,7 @@ class RecurrentPPOLearner:
                 "det_wr_search_d1": round(self._last_det_wr_search_d1, 4),
                 "det_wr_everlight": round(self._last_det_wr_everlight, 4),
                 "det_wr_everlight_raw": round(self._last_det_wr_everlight_raw, 4),
+                "det_wr_everlight_t05": round(self._last_det_wr_everlight_t05, 4),
                 "det_wait10_rate": round(self._last_det_wait10_rate, 4),
                 "det_wait10_clean_rate": round(self._last_det_wait10_clean_rate, 4),
                 "det_min_wr": round(self._last_det_min_wr, 4),
@@ -5443,6 +5544,7 @@ class RecurrentPPOLearner:
                 "p_win_brier": round(p_win_brier_mean, 5),
                 "bc_kl": round(bc_kl_mean, 5),
                 "bc_kl_coef": round(bc_kl_coef, 5),
+                "adaptive_bc_kl_mult": round(self._adaptive_bc_kl_mult, 4),
                 "frozen_bc_kl": round(fbc_kl_mean, 5),
                 "frozen_bc_kl_coef": round(frozen_bc_kl_coef_now, 5),
                 "mir_kl": round(mir_kl_mean, 5),
@@ -5540,7 +5642,7 @@ class RecurrentPPOLearner:
             if el_eval_eps > 0
             else None
         )
-        det_payload: list[Any] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False, 0.0]
+        det_payload: list[Any] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False, 0.0, 0.0]
         if self.is_main_process:
             from eval.gauntlet import run_fast_det_eval
 
@@ -5577,6 +5679,7 @@ class RecurrentPPOLearner:
                 wait10_penalty_threshold=float(self.config.det_eval_wait10_penalty_threshold),
                 wait10_penalty=float(self.config.det_eval_wait10_penalty),
                 raw_everlight_model=raw_el_m,
+                everlight_temp_eval=float(self.config.det_eval_everlight_temp),
             )
             cur_key = (
                 float(det_res["det_composite_score"]),
@@ -5678,6 +5781,7 @@ class RecurrentPPOLearner:
                 float(det_res.get("det_wait10_rate", 0.0)),
                 bool(improved),
                 float(det_res.get("det_wait10_clean_rate", 0.0)),
+                float(det_res.get("det_wr_everlight_t05", 0.0)),
             ]
         if self.is_distributed:
             torch_dist.broadcast_object_list(det_payload, src=0)
@@ -5691,6 +5795,7 @@ class RecurrentPPOLearner:
         self._last_det_wr_everlight_raw = float(det_payload[7])
         self._last_det_wait10_rate = float(det_payload[8])
         self._last_det_wait10_clean_rate = float(det_payload[10])
+        self._last_det_wr_everlight_t05 = float(det_payload[11])
         self._last_det_min_wr = min(self._last_det_wr_scripted, self._last_det_wr_search_d0)
         self._last_det_mean_wr = 0.5 * (
             self._last_det_wr_scripted + self._last_det_wr_search_d0
@@ -5714,6 +5819,13 @@ class RecurrentPPOLearner:
                 and self.ema_model is not None
                 else ""
             )
+            el_t05_str = (
+                f" detEL_T0.5={self._last_det_wr_everlight_t05:.2f}"
+                if el_eval_eps > 0
+                and el_eval_opp is not None
+                and float(self.config.det_eval_everlight_temp) > 0.0
+                else ""
+            )
             mic_str = (
                 f" micro={self._last_det_micro_pass_rate:.2f}"
                 if bool(self.config.det_eval_micro_tests)
@@ -5728,7 +5840,7 @@ class RecurrentPPOLearner:
                 f"[DET_EVAL] upd={self.update_step} "
                 f"detS={self._last_det_wr_scripted:.2f} "
                 f"detT={self._last_det_wr_search_d0:.2f}"
-                f"{d1_str}{el_str}{el_raw_str}{mic_str} "
+                f"{d1_str}{el_str}{el_raw_str}{el_t05_str}{mic_str} "
                 f"w10={self._last_det_wait10_rate:.3f}(cln={self._last_det_wait10_clean_rate:.3f}) "
                 f"cards={int(self._last_det_active_cards)}/8 "
                 f"comp={self._last_det_composite_score:.3f} "

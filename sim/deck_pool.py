@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from crforge_env import LadderConfig, SideSetup, VectorBattle
 
 from .jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
@@ -434,6 +435,51 @@ def get_deck_by_name(name: str) -> DeckSpec:
         if deck.name == name:
             return deck
     raise KeyError(f"Unknown deck: {name!r}")
+
+
+def sample_meta_deck(
+    rng: np.random.Generator,
+    deck_ema_wr: Mapping[str, float] | None,
+    *,
+    mode: str = "uniform",
+    pfsp_power: float = 1.0,
+    pfsp_floor: float = 0.25,
+    decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
+) -> DeckSpec:
+    """Sample a Meta opponent deck under `uniform`, `pfsp`, or `stratified_30_40_30`."""
+    if not decks:
+        raise ValueError("decks must be non-empty")
+    mode_norm = str(mode).strip().lower()
+    if mode_norm not in ("uniform", "pfsp", "stratified_30_40_30"):
+        raise ValueError(f"Unknown meta deck sampling mode: {mode!r}")
+    if mode_norm == "uniform" or not deck_ema_wr:
+        return decks[int(rng.integers(len(decks)))]
+
+    wrs = np.asarray(
+        [float(np.clip(deck_ema_wr.get(d.name, 0.5), 0.05, 0.95)) for d in decks],
+        dtype=np.float64,
+    )
+    power = float(pfsp_power)
+    floor = max(1e-4, float(pfsp_floor))
+
+    if mode_norm == "pfsp":
+        weights = (1.0 - wrs) ** power + floor
+        weights /= weights.sum()
+        return decks[int(rng.choice(len(decks), p=weights))]
+
+    # stratified_30_40_30: 30% uniform focus/maintenance, 40% loss-weighted, 30% hard bottom-third
+    u = float(rng.random())
+    if u < 0.30:
+        return decks[int(rng.integers(len(decks)))]
+    if u < 0.70:
+        weights = (1.0 - wrs) ** power + floor
+        weights /= weights.sum()
+        return decks[int(rng.choice(len(decks), p=weights))]
+    k_hard = max(1, len(decks) // 3)
+    tie_noise = rng.random(len(decks)) * 1e-6
+    hard_order = np.argsort(wrs + tie_noise)
+    pick_idx = int(hard_order[int(rng.integers(k_hard))])
+    return decks[pick_idx]
 
 
 def validate_all_decks(

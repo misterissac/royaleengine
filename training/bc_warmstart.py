@@ -19,7 +19,7 @@ import torch.distributed as torch_dist
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
-from features.card_stats import STAT_NAMES, CardStatsTable
+from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
 from features.encoder import ENCODER_VERSION, ObsEncoder, encode_opp_tier
 from features.mirror import mirror_actions_np, mirror_dict_np, mirror_dict_torch
 from models.action_heads import ActionDist
@@ -1155,6 +1155,15 @@ def collect_spell_micro_drill_aux_chunks(
     is_wincon_lut = np.asarray(encoder.card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
     is_ability_lut = np.asarray(encoder.card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
+    vocab_names = getattr(encoder, "vocab_names", None)
+    if vocab_names is None:
+        is_eq_lut = np.zeros(n_vocab, dtype=bool)
+    else:
+        is_eq_lut = np.asarray(
+            [hero_or_evo_base_name(str(n)) == "Earthquake" for n in vocab_names], dtype=bool
+        )
+        if len(is_eq_lut) < n_vocab:
+            is_eq_lut = np.pad(is_eq_lut, (0, n_vocab - len(is_eq_lut)), constant_values=False)
 
     chunks: list[dict[str, np.ndarray]] = []
     with VectorBattle(
@@ -1272,6 +1281,7 @@ def collect_spell_micro_drill_aux_chunks(
             ):
                 continue
             is_spell_play = np.zeros(sl, dtype=bool)
+            is_eq_play = np.zeros(sl, dtype=bool)
             is_bldg_play = np.zeros(sl, dtype=bool)
             is_wincon_play = np.zeros(sl, dtype=bool)
             is_ability_play = np.zeros(sl, dtype=bool)
@@ -1282,6 +1292,7 @@ def collect_spell_micro_drill_aux_chunks(
                 )
                 cids = np.clip(hand_ids_arr[play_idx, slots], 0, n_vocab - 1)
                 is_spell_play[play_idx] = is_spell_lut[cids]
+                is_eq_play[play_idx] = is_eq_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
                 is_wincon_play[play_idx] = is_wincon_lut[cids]
                 is_ability_play[play_idx] = is_ability_lut[cids]
@@ -1293,12 +1304,284 @@ def collect_spell_micro_drill_aux_chunks(
             chunk["dones"] = dones_arr
             chunk["valid"] = valid_arr
             chunk["is_spell_play"] = is_spell_play
+            chunk["is_eq_play"] = is_eq_play
             chunk["is_wincon_bldg_play"] = is_wb_play
             chunk["is_sb_play"] = is_sb_play
             chunk["is_ability_play"] = is_ability_play
             chunk["is_micro_drill"] = np.ones(sl, dtype=bool)
             chunks.append(chunk)
     return chunks
+
+
+def collect_win_filtered_everlight_bc_aux_chunks(
+    encoder: ObsEncoder,
+    everlight_opponent: Any,
+    everlight_catalog: Any | None = None,
+    *,
+    num_episodes: int = 16,
+    max_chunks: int = 16,
+    seq_len: int = 32,
+    burn_in: int = 8,
+    decision_ticks: int = 10,
+    fast_chain_ticks: int = 1,
+    max_fast_chain: int = 3,
+    level: int = 11,
+    tower_level: int = 11,
+    threads: int = 2,
+    seed: int = 40_000,
+    install: str | Path | None = None,
+    tables: str | Path | None = None,
+) -> tuple[list[dict[str, np.ndarray]], dict[str, int]]:
+    """Collect win-filtered Everlight HOG_26_EQ games vs SearchTeacher(d=0) for bc_aux."""
+    from crforge_env import LadderConfig, SideSetup, VectorBattle
+
+    from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+    from teachers.fl_royale_adapter import CrforgeToFirstLightAdapter, FirstLightCatalogIndex
+
+    if int(num_episodes) <= 0 or int(max_chunks) <= 0 or everlight_opponent is None:
+        return [], {"episodes": 0, "wins": 0, "chunks": 0}
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(install, tables)
+    fl_catalog = everlight_catalog or FirstLightCatalogIndex(
+        getattr(everlight_opponent, "firstlight_dir", None)
+    )
+    eps = max(1, int(num_episodes))
+    batch_envs = min(8, eps)
+    use_chain = 0 < int(fast_chain_ticks) < int(decision_ticks)
+    vb_ticks = int(fast_chain_ticks) if use_chain else int(decision_ticks)
+    sub_steps = max(1, int(decision_ticks) // vb_ticks)
+    max_ch = min(max(1, int(max_fast_chain)), sub_steps)
+
+    teacher_d0 = SearchTeacher(depth=0, card_stats=encoder.card_stats, install=inst, tables=tbl)
+    opp_rngs = [np.random.default_rng(int(seed) + 100 + i) for i in range(batch_envs)]
+    winning_episodes: list[dict[str, Any]] = []
+    total_eps = 0
+
+    try:
+        with VectorBattle(
+            batch_envs,
+            min(max(1, int(threads)), batch_envs),
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(
+                decision_ticks=vb_ticks,
+                level=int(level),
+                tower_level=int(tower_level),
+                max_ticks=0,
+            ),
+            jvm_args=default_jvm_args(),
+        ) as vb:
+            vb.set_autoreset(True)
+            teacher_d0.bind(vb)
+            s = vb.schema
+            vocab = vb.vocabulary
+            winner_idx = s.info["winner"]
+            fault_idx = s.info["fault"]
+
+            for start_ep in range(0, eps, batch_envs):
+                n_chunk = min(batch_envs, eps - start_ep)
+                seeds_list: list[int] = []
+                d0_list: list[list[str]] = []
+                d1_list: list[list[str]] = []
+                sl0_list: list[list[int]] = []
+                sl1_list: list[list[int]] = []
+                st0_list: list[SideSetup] = []
+                st1_list: list[SideSetup] = []
+                fl_seats = np.zeros(batch_envs, dtype=np.int32)
+                for i in range(batch_envs):
+                    ep_idx = start_ep + (i if i < n_chunk else 0)
+                    f_seat = ep_idx % 2
+                    fl_seats[i] = f_seat
+                    opp_deck = META_OPPONENT_DECKS[ep_idx % len(META_OPPONENT_DECKS)]
+                    seeds_list.append(int(seed) + ep_idx)
+                    if f_seat == 0:
+                        d0_list.append(list(HOG_26_EQ.cards))
+                        sl0_list.append(list(HOG_26_EQ.slots))
+                        st0_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+                        d1_list.append(list(opp_deck.cards))
+                        sl1_list.append(list(opp_deck.slots))
+                        st1_list.append(SideSetup(towers=opp_deck.tower_troop))
+                    else:
+                        d0_list.append(list(opp_deck.cards))
+                        sl0_list.append(list(opp_deck.slots))
+                        st0_list.append(SideSetup(towers=opp_deck.tower_troop))
+                        d1_list.append(list(HOG_26_EQ.cards))
+                        sl1_list.append(list(HOG_26_EQ.slots))
+                        st1_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+
+                encoder.reset_trackers()
+                vb.reset(
+                    seeds_list,
+                    d0_list,
+                    d1_list,
+                    slots0=sl0_list,
+                    slots1=sl1_list,
+                    setup0=st0_list,
+                    setup1=st1_list,
+                )
+                done_ep = np.zeros(batch_envs, dtype=bool)
+                done_ep[n_chunk:] = True
+                tick_in_window = 0
+                ep_bufs: list[dict[str, Any]] = [
+                    {**{k: [] for k in _ACTOR_OBS_KEYS}, "actions": [], "dones": [], "valid": []}
+                    for _ in range(n_chunk)
+                ]
+                fl_adapters: dict[int, Any] = {}
+                for i in range(n_chunk):
+                    f_seat = int(fl_seats[i])
+                    sid = f"el_win_bc_{i}"
+                    adapter = CrforgeToFirstLightAdapter(
+                        fl_catalog,
+                        s,
+                        vocab,
+                        seat=f_seat,
+                        own_deck=d0_list[i] if f_seat == 0 else d1_list[i],
+                        own_slots=sl0_list[i] if f_seat == 0 else sl1_list[i],
+                        enemy_deck=d1_list[i] if f_seat == 0 else d0_list[i],
+                        enemy_slots=sl1_list[i] if f_seat == 0 else sl0_list[i],
+                        own_tower_troop=st0_list[i].towers if f_seat == 0 else st1_list[i].towers,
+                        enemy_tower_troop=st1_list[i].towers if f_seat == 0 else st0_list[i].towers,
+                        episode_id=f"el_win_bc_{seed}_{start_ep + i}",
+                        seed=int(seed + start_ep + i),
+                    )
+                    fl_adapters[i] = adapter
+                    everlight_opponent.start_session(
+                        sid, adapter, vb.observations[i, f_seat], vb.masks[i, f_seat]
+                    )
+
+                try:
+                    while not bool(done_ep.all()):
+                        active = np.flatnonzero(~done_ep)
+                        full_actions = np.zeros((batch_envs, 2), dtype=np.int32)
+                        if tick_in_window == 0:
+                            fl_items = [
+                                (
+                                    f"el_win_bc_{int(i)}",
+                                    fl_adapters[int(i)],
+                                    vb.observations[int(i), int(fl_seats[int(i)])],
+                                    vb.masks[int(i), int(fl_seats[int(i)])],
+                                )
+                                for i in active
+                            ]
+                            fl_acts = everlight_opponent.step_batch(fl_items, sample=False)
+                            enc = encoder.encode_batch(
+                                vb.observations[active, fl_seats[active]],
+                                vb.masks[active, fl_seats[active]],
+                                stream_ids=active * 2 + fl_seats[active],
+                            )
+                            for k_idx, i in enumerate(active):
+                                env_i = int(i)
+                                f_seat = int(fl_seats[env_i])
+                                o_seat = 1 - f_seat
+                                fl_act = int(fl_acts[k_idx])
+                                full_actions[env_i, f_seat] = fl_act
+                                full_actions[env_i, o_seat] = int(
+                                    teacher_d0(
+                                        vb.observations[env_i, o_seat],
+                                        vb.masks[env_i, o_seat],
+                                        opp_rngs[env_i],
+                                    )
+                                )
+                                buf = ep_bufs[env_i]
+                                for key in _ACTOR_OBS_KEYS:
+                                    arr = np.asarray(getattr(enc, key)[k_idx])
+                                    dt = _COMPACT_DTYPES.get(key)
+                                    buf[key].append(
+                                        arr.astype(dt, copy=True)
+                                        if dt is not None
+                                        else np.array(arr, copy=True)
+                                    )
+                                buf["actions"].append(fl_act)
+                                buf["dones"].append(0.0)
+                                buf["valid"].append(True)
+                        elif use_chain and tick_in_window < max_ch:
+                            pass
+                        vb.step(full_actions)
+                        tick_in_window = (tick_in_window + 1) % sub_steps
+                        for i in active:
+                            if bool(vb.dones[i]):
+                                env_i = int(i)
+                                done_ep[env_i] = True
+                                total_eps += 1
+                                buf = ep_bufs[env_i]
+                                if buf["dones"]:
+                                    buf["dones"][-1] = 1.0
+                                winner = int(vb.infos[env_i, winner_idx])
+                                fault = int(vb.infos[env_i, fault_idx])
+                                if (
+                                    fault == 0
+                                    and winner == int(fl_seats[env_i])
+                                    and len(buf["actions"]) > 0
+                                ):
+                                    winning_episodes.append(
+                                        {
+                                            **{
+                                                key: np.stack(buf[key], axis=0)
+                                                for key in _ACTOR_OBS_KEYS
+                                            },
+                                            "actions": np.asarray(buf["actions"], dtype=np.int64),
+                                            "dones": np.asarray(buf["dones"], dtype=np.float32),
+                                            "valid": np.asarray(buf["valid"], dtype=bool),
+                                        }
+                                    )
+                                everlight_opponent.end_session(f"el_win_bc_{env_i}")
+                finally:
+                    for i in range(n_chunk):
+                        everlight_opponent.end_session(f"el_win_bc_{int(i)}")
+    finally:
+        teacher_d0.close()
+
+    if not winning_episodes:
+        return [], {"episodes": total_eps, "wins": 0, "chunks": 0}
+
+    chunks = extract_bc_aux_chunks(
+        winning_episodes,
+        encoder.card_stats_matrix,
+        seq_len=int(seq_len),
+        max_chunks=int(max_chunks),
+        seed=int(seed) + 29,
+        spell_quota_frac=0.45,
+        wincon_bldg_quota_frac=0.35,
+        ability_quota_frac=0.20,
+        burn_in=int(burn_in),
+    )
+    vocab_names = getattr(encoder, "vocab_names", None)
+    n_vocab = len(encoder.card_stats_matrix)
+    if vocab_names is not None:
+        is_eq_lut = np.asarray(
+            [hero_or_evo_base_name(str(n)) == "Earthquake" for n in vocab_names], dtype=bool
+        )
+        if len(is_eq_lut) < n_vocab:
+            is_eq_lut = np.pad(is_eq_lut, (0, n_vocab - len(is_eq_lut)), constant_values=False)
+    else:
+        is_eq_lut = np.zeros(n_vocab, dtype=bool)
+    for ch in chunks:
+        acts = ch["actions"]
+        v_sl = ch["valid"]
+        p_sl = v_sl & (acts >= ACTION_PLAY_CARD) & (acts < FIRST_ABILITY_ACTION)
+        is_eq_sl = np.zeros(len(acts), dtype=bool)
+        if np.any(p_sl):
+            p_idx = np.flatnonzero(p_sl)
+            slots = np.clip((acts[p_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
+            cids = np.clip(ch["hand_ids"][p_idx, slots], 0, n_vocab - 1)
+            is_eq_sl[p_idx] = is_eq_lut[cids]
+        ch["is_eq_play"] = is_eq_sl
+        ch["is_el_win_bc"] = np.ones(len(acts), dtype=bool)
+    chunks.sort(
+        key=lambda ch: (
+            int(ch["is_eq_play"].sum()),
+            int(ch["is_spell_play"].sum()),
+            int(ch["is_wincon_bldg_play"].sum()),
+        ),
+        reverse=True,
+    )
+    chunks = chunks[: int(max_chunks)]
+    return chunks, {
+        "episodes": total_eps,
+        "wins": len(winning_episodes),
+        "chunks": len(chunks),
+    }
 
 
 def collect_onpolicy_el_loss_d1_aux_chunks(

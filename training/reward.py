@@ -17,6 +17,9 @@ class RewardConfig:
 
     beta_hp: float = 0.20
     lambda_leak: float = 0.005
+    lambda_overflow_personal: float = 0.0
+    lambda_overflow_unilateral: float = 0.0
+    overflow_grace_elixir: float = 0.0
     lambda_king: float = 0.15
     lambda_stall: float = 0.02
     lambda_high_elixir_wait: float = 0.0
@@ -93,6 +96,7 @@ class RewardShaper:
         self._prev_phi = np.zeros((self.num_envs, 2), dtype=np.float32)
         self._prev_en_king_awake = np.zeros((self.num_envs, 2), dtype=bool)
         self._king_penalized = np.zeros((self.num_envs, 2), dtype=bool)
+        self._cum_leaked = np.zeros((self.num_envs, 2), dtype=np.float32)
 
     def set_alpha(self, alpha: float) -> None:
         """Update shaping multiplier `alpha_stage` in `[0.0, 1.0]`."""
@@ -155,6 +159,7 @@ class RewardShaper:
         self._prev_phi = tower_hp_potential(self.schema, obs)
         self._prev_en_king_awake.fill(False)
         self._king_penalized.fill(False)
+        self._cum_leaked.fill(0.0)
 
     def step(
         self,
@@ -169,6 +174,7 @@ class RewardShaper:
         high_elixir_wait: np.ndarray | None = None,
         ab_retrigger: np.ndarray | None = None,
         early_heavy_open: np.ndarray | None = None,
+        unilateral_elixir_leaked: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Compute shaped rewards `(N, 2)` float32 and diagnostic components."""
         cur_phi = tower_hp_potential(self.schema, next_obs)
@@ -210,6 +216,18 @@ class RewardShaper:
         self._king_penalized |= premature_king
 
         leaked = np.where(valid_2, np.asarray(elixir_leaked, dtype=np.float32), 0.0)
+        prev_cum = self._cum_leaked
+        new_cum = prev_cum + leaked
+        grace = max(0.0, float(self.config.overflow_grace_elixir))
+        personal_overflow = (
+            np.maximum(0.0, new_cum - grace) - np.maximum(0.0, prev_cum - grace)
+        ).astype(np.float32)
+        self._cum_leaked = new_cum
+        unilat = (
+            np.where(valid_2, np.asarray(unilateral_elixir_leaked, dtype=np.float32), 0.0)
+            if unilateral_elixir_leaked is not None
+            else np.zeros((self.num_envs, 2), dtype=np.float32)
+        )
         stall = (
             np.where(valid_2, np.asarray(inactivity_stall, dtype=np.float32), 0.0)
             if inactivity_stall is not None
@@ -244,6 +262,8 @@ class RewardShaper:
         shaping = self.alpha_stage * (
             self.config.beta_hp * phi_delta
             - self.config.lambda_leak * leaked
+            - self.config.lambda_overflow_personal * personal_overflow
+            - self.config.lambda_overflow_unilateral * unilat
             - self.config.lambda_king * premature_king.astype(np.float32)
             - self.config.lambda_stall * stall
             - self.config.lambda_high_elixir_wait * hew
@@ -259,11 +279,14 @@ class RewardShaper:
         if np.any(rf):
             self._prev_en_king_awake[rf] = False
             self._king_penalized[rf] = False
+            self._cum_leaked[rf] = 0.0
 
         return total, {
             "phi_delta": phi_delta,
             "premature_king": premature_king,
             "leaked": leaked,
+            "personal_overflow": personal_overflow,
+            "unilateral_overflow": unilat,
             "high_elixir_wait": hew,
             "ab_retrigger": ab_ret,
             "early_heavy_open": eho,

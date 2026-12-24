@@ -357,7 +357,7 @@ class FactorizedActionHead(nn.Module):
         return h_type + 0.15 * h_slot + 0.005 * h_tile
 
     def _sample_core(
-        self, dist: ActionDist
+        self, dist: ActionDist, *, temperature: float = 1.0
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -367,7 +367,20 @@ class FactorizedActionHead(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        lp_type, lp_slot, lp_tile = self._log_probs(dist)
+        t = float(temperature)
+        if t != 1.0:
+            inv_t = 1.0 / max(1e-4, t)
+            scaled_dist = ActionDist(
+                type_logits=dist.type_logits * inv_t,
+                slot_logits=dist.slot_logits * inv_t,
+                tile_logits=dist.tile_logits * inv_t,
+                type_mask=dist.type_mask,
+                slot_mask=dist.slot_mask,
+                tile_mask=dist.tile_mask,
+            )
+            lp_type, lp_slot, lp_tile = self._log_probs(scaled_dist)
+        else:
+            lp_type, lp_slot, lp_tile = self._log_probs(dist)
         bsz = lp_type.shape[0]
         b_idx = torch.arange(bsz, device=lp_type.device)
 
@@ -408,9 +421,13 @@ class FactorizedActionHead(nn.Module):
         lp_tl_ch = torch.where(is_play, chosen_tile_lp[b_idx, tile], torch.zeros_like(lp_t_ch))
         return raw_action, lp_t_ch, lp_s_ch, lp_tl_ch, lp_type, lp_slot, lp_tile
 
-    def sample(self, dist: ActionDist) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def sample(
+        self, dist: ActionDist, *, temperature: float = 1.0
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample legal flat actions `(B,)` and return `(actions, log_probs, entropy)`."""
-        raw_action, lp_t, lp_s, lp_tl, lp_type, lp_slot, lp_tile = self._sample_core(dist)
+        raw_action, lp_t, lp_s, lp_tl, lp_type, lp_slot, lp_tile = self._sample_core(
+            dist, temperature=temperature
+        )
         entropy = self.hierarchical_entropy(lp_type, lp_slot, lp_tile, dist)
         return raw_action, lp_t + lp_s + lp_tl, entropy
 

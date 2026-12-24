@@ -36,7 +36,13 @@ from sim.action_space import (
     HAND_SLOTS,
     NUM_TILES,
 )
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, SUPPORTED_TOWER_TROOPS, DeckSpec
+from sim.deck_pool import (
+    HOG_26_EQ,
+    META_OPPONENT_DECKS,
+    SUPPORTED_TOWER_TROOPS,
+    DeckSpec,
+    sample_meta_deck,
+)
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 from training.reward import RewardConfig, RewardShaper, tower_hp_potential
 
@@ -99,6 +105,8 @@ class TPUExitConfig:
             "G_mighty_miner_post2025",
         ]
     )
+    bc_targeted_micro_drill_ids: list[str] = field(default_factory=list)
+    bc_targeted_micro_drill_repeats: int = 1
     bc_anchor_frac: float = 0.25
 
     # ExIt Loop
@@ -117,6 +125,7 @@ class TPUExitConfig:
     everlight_winner_distill_weight: float = 1.0
     everlight_winner_max_per_round: int = 8
     meta_deck_pfsp_enabled: bool = True
+    meta_deck_sampling_mode: str = "pfsp"
     meta_deck_pfsp_power: float = 2.0
     meta_deck_pfsp_ema_alpha: float = 0.15
     meta_deck_pfsp_floor: float = 0.05
@@ -173,6 +182,8 @@ class TPUExitConfig:
     eval_micro_tests: bool = True
     det_eval_wait10_threshold: float = 0.02
     det_eval_wait10_penalty: float = 0.15
+    det_eval_wait10_hard_gate: bool = True
+    det_eval_everlight_temp: float = 0.0
     sync_backend: str = "local"
     sync_local_dir: str = "runs/local_remote"
     sync_hf_repo_id: str = ""
@@ -218,20 +229,19 @@ def _sample_deck_and_tower(
 ) -> DeckSpec:
     if (not force_meta_only) and float(rng.random()) < float(cfg.hog26_prob):
         base = HOG_26_EQ
-    elif use_pfsp and deck_ema_wr:
-        power = float(cfg.meta_deck_pfsp_power)
-        floor = max(1e-4, float(cfg.meta_deck_pfsp_floor))
-        weights = np.asarray(
-            [
-                (1.0 - float(np.clip(deck_ema_wr.get(d.name, 0.5), 0.05, 0.95))) ** power + floor
-                for d in META_OPPONENT_DECKS
-            ],
-            dtype=np.float64,
-        )
-        weights /= weights.sum()
-        base = META_OPPONENT_DECKS[int(rng.choice(len(META_OPPONENT_DECKS), p=weights))]
     else:
-        base = META_OPPONENT_DECKS[int(rng.integers(len(META_OPPONENT_DECKS)))]
+        mode = (
+            str(cfg.meta_deck_sampling_mode)
+            if (use_pfsp and bool(cfg.meta_deck_pfsp_enabled))
+            else "uniform"
+        )
+        base = sample_meta_deck(
+            rng,
+            deck_ema_wr,
+            mode=mode,
+            pfsp_power=float(cfg.meta_deck_pfsp_power),
+            pfsp_floor=float(cfg.meta_deck_pfsp_floor),
+        )
     probs = np.asarray(
         [max(0.0, float(cfg.tower_troop_probs.get(t, 0.0))) for t in SUPPORTED_TOWER_TROOPS],
         dtype=np.float64,
@@ -809,12 +819,15 @@ def _collect_and_relabel_episodes(
     ab_slots = min(s.ability_slots, len(ab_cmd_idx))
     elixir_idx = int(s.header["elixir"][0])
     elixir_scale = float(s.scales.get("elixir_scale", 10_000))
+    full_bar_ms_idx = int(s.header["full_bar_ms"][0])
+    play_open_idx = int(s.header["play_open_in_ticks"][0])
     own_l_idx, own_r_idx = int(s.header["own_left_hp"][0]), int(s.header["own_right_hp"][0])
     tick_idx = int(s.header["tick"][0])
     winner_idx = int(s.info["winner"])
     fault_idx = int(s.info["fault"])
     trunc_idx = int(s.info["truncated"])
     dt_ticks = int(cfg.fast_chain_ticks) if use_chain else int(cfg.decision_ticks)
+    dt_ms_step = float(dt_ticks * s.scales.get("ms_per_tick", 50))
 
     names = [k for k, v in opp_mix.items() if float(v) > 0.0]
     probs = np.asarray([float(opp_mix[k]) for k in names], dtype=np.float64)
@@ -971,6 +984,11 @@ def _collect_and_relabel_episodes(
 
         last_ab_tick = np.full((batch_envs, 2, 2), -10_000, dtype=np.int32)
         last_ab_unit = np.full((batch_envs, 2, 2), -1, dtype=np.int32)
+        prev_elixir = vb.observations[:, :, elixir_idx].astype(np.float32) / elixir_scale
+        prev_full_bar_ms = np.maximum(
+            1.0, vb.observations[:, :, full_bar_ms_idx].astype(np.float32)
+        )
+        prev_play_open = vb.observations[:, :, play_open_idx].astype(np.int32)
 
         last_nw = np.zeros(batch_envs, dtype=bool)
         chain_cnt = np.zeros(batch_envs, dtype=np.int32)
@@ -1250,6 +1268,36 @@ def _collect_and_relabel_episodes(
 
                     vb.actions[:] = full_a
                     vb.step()
+                    cur_elixir = (
+                        vb.observations[:, :, elixir_idx].astype(np.float32) / elixir_scale
+                    )
+                    expected_regen = (10.0 * dt_ms_step) / np.maximum(1.0, prev_full_bar_ms)
+                    valid_step_2 = (~done_ep)[:, None] & (~vb.dones[:, None])
+                    can_leak = (
+                        valid_step_2
+                        & (prev_play_open == 0)
+                        & (prev_elixir >= 9.95)
+                        & (cur_elixir >= 9.99)
+                        & (cur_elixir >= prev_elixir)
+                    )
+                    elix_leaked = np.where(
+                        can_leak,
+                        np.minimum(
+                            expected_regen,
+                            np.maximum(0.0, prev_elixir + expected_regen - 10.0),
+                        ),
+                        0.0,
+                    ).astype(np.float32)
+                    unilat_leaked = np.where(
+                        can_leak & (~can_leak[:, ::-1]),
+                        elix_leaked,
+                        0.0,
+                    ).astype(np.float32)
+                    prev_elixir = cur_elixir
+                    prev_full_bar_ms = np.maximum(
+                        1.0, vb.observations[:, :, full_bar_ms_idx].astype(np.float32)
+                    )
+                    prev_play_open = vb.observations[:, :, play_open_idx].astype(np.int32)
                     shaped, _ = shaper.step(
                         vb.observations,
                         vb.rewards,
@@ -1257,9 +1305,10 @@ def _collect_and_relabel_episodes(
                         vb.infos[:, trunc_idx].astype(bool),
                         vb.infos[:, fault_idx].astype(np.int32),
                         np.zeros(batch_envs, dtype=bool),
-                        np.zeros((batch_envs, 2), dtype=np.float32),
+                        elix_leaked,
                         np.zeros((batch_envs, 2), dtype=bool),
                         ab_retrigger=ab_ret_arr,
+                        unilateral_elixir_leaked=unilat_leaked,
                     )
                     for i in active:
                         ei = int(i)
@@ -1817,12 +1866,14 @@ def run_tpu_exit_training(
                     if bc_chunks
                     else {}
                 )
-                if cfg.bc_micro_drill_categories:
+                if cfg.bc_micro_drill_categories or cfg.bc_targeted_micro_drill_ids:
                     drills = collect_spell_micro_drill_aux_chunks(
                         encoder,
                         seq_len=cfg.seq_len,
                         burn_in=cfg.burn_in,
                         drill_categories=cfg.bc_micro_drill_categories,
+                        targeted_drill_ids=cfg.bc_targeted_micro_drill_ids,
+                        targeted_drill_repeats=cfg.bc_targeted_micro_drill_repeats,
                         install=inst,
                         tables=tbl,
                         seed=int(cfg.seed) + 2025,
@@ -1898,13 +1949,8 @@ def run_tpu_exit_training(
                     ema_decay=float(cfg.ema_decay),
                 )
 
-            snap_states.append(
-                {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
-            )
-            if len(snap_states) > 6:
-                snap_states = snap_states[-6:]
-
             eval_stats: dict[str, float] = {}
+            wait10_ok = True
             if (r_idx % max(1, int(cfg.eval_interval)) == 0) or (r_idx == int(cfg.total_rounds)):
                 eval_stats = run_fast_det_eval(
                     student,
@@ -1930,17 +1976,26 @@ def run_tpu_exit_training(
                     eval_micro_tests=bool(cfg.eval_micro_tests),
                     wait10_penalty_threshold=float(cfg.det_eval_wait10_threshold),
                     wait10_penalty=float(cfg.det_eval_wait10_penalty),
+                    everlight_temp_eval=float(cfg.det_eval_everlight_temp),
                     install=inst,
                     tables=tbl,
                 )
-                if float(eval_stats.get("det_composite_score", -1e9)) > best_det_score:
+                wait10_ok = (not bool(cfg.det_eval_wait10_hard_gate)) or (
+                    float(eval_stats.get("det_wait10_clean_rate", 0.0))
+                    <= float(cfg.det_eval_wait10_threshold)
+                )
+                if (
+                    wait10_ok
+                    and float(eval_stats.get("det_composite_score", -1e9)) > best_det_score
+                ):
                     best_det_score = float(eval_stats["det_composite_score"])
                     ck = torch.load(latest_pt, map_location="cpu", weights_only=False)
                     ck["best_det_score"] = best_det_score
                     torch.save(ck, out_path / "best_det.pt")
                     torch.save(ck, latest_pt)
                 if (
-                    fl_opp is not None
+                    wait10_ok
+                    and fl_opp is not None
                     and float(eval_stats.get("det_wr_everlight", -1.0)) > best_el_wr
                 ):
                     best_el_wr = float(eval_stats["det_wr_everlight"])
@@ -1948,6 +2003,13 @@ def run_tpu_exit_training(
                     ck["best_el_wr"] = best_el_wr
                     torch.save(ck, out_path / "best_el.pt")
                     torch.save(ck, latest_pt)
+
+            if wait10_ok or not snap_states:
+                snap_states.append(
+                    {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
+                )
+                if len(snap_states) > 6:
+                    snap_states = snap_states[-6:]
 
             row = {
                 "round": r_idx,
@@ -1959,6 +2021,11 @@ def run_tpu_exit_training(
             }
             with metrics_jsonl.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
+            el_t05_str = (
+                f" EL_T0.5={eval_stats.get('det_wr_everlight_t05', 0.0):.3f}"
+                if float(cfg.det_eval_everlight_temp) > 0.0 and fl_opp is not None
+                else ""
+            )
             print(
                 f"[TPU-ExIt r={r_idx}/{cfg.total_rounds}] "
                 f"loss={train_metrics.get('loss', 0.0):.4f} "
@@ -1966,7 +2033,7 @@ def run_tpu_exit_training(
                 f"relab={int(col_stats.get('relabeled_steps', 0))} "
                 f"S={eval_stats.get('det_wr_scripted', 0.0):.3f} "
                 f"D0={eval_stats.get('det_wr_search_d0', 0.0):.3f} "
-                f"EL={eval_stats.get('det_wr_everlight', 0.0):.3f} "
+                f"EL={eval_stats.get('det_wr_everlight', 0.0):.3f}{el_t05_str} "
                 f"w10={eval_stats.get('det_wait10_rate', 0.0):.3f}"
                 f"(cln={eval_stats.get('det_wait10_clean_rate', 0.0):.3f}) "
                 f"mic={eval_stats.get('det_micro_pass_rate', 0.0):.3f} ({row['round_s']:.1f}s)",

@@ -109,11 +109,23 @@ def test_tpu_exit_yaml_and_stratified_eq_buffer_and_pfsp() -> None:
     assert cfg.everlight_winner_distill_weight == pytest.approx(1.0)
     assert cfg.everlight_winner_max_per_round == 8
     assert cfg.meta_deck_pfsp_enabled is True
-    assert cfg.eq_buffer_quota == pytest.approx(0.15)
-    assert cfg.spell_buffer_quota == pytest.approx(0.30)
+    assert cfg.meta_deck_sampling_mode == "stratified_30_40_30"
+    assert cfg.meta_deck_pfsp_power == pytest.approx(1.0)
+    assert cfg.meta_deck_pfsp_floor == pytest.approx(0.25)
+    assert cfg.eq_buffer_quota == pytest.approx(0.20)
+    assert cfg.spell_buffer_quota == pytest.approx(0.35)
     assert cfg.eq_weight == pytest.approx(2.5)
+    assert cfg.det_eval_wait10_hard_gate is True
+    assert cfg.det_eval_everlight_temp == pytest.approx(0.5)
+    assert "H_dual_ability_economy" in cfg.bc_micro_drill_categories
+    assert "eq_spell_finish_low_tower" in cfg.bc_targeted_micro_drill_ids
+    assert cfg.bc_targeted_micro_drill_repeats == 3
+    assert cfg.reward.lambda_leak == pytest.approx(0.0)
+    assert cfg.reward.lambda_overflow_personal == pytest.approx(0.0225)
+    assert cfg.reward.lambda_overflow_unilateral == pytest.approx(0.075)
+    assert cfg.reward.overflow_grace_elixir == pytest.approx(4.0)
     assert cfg.reward.lambda_ab_retrigger == pytest.approx(0.04)
-    assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.02)
+    assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.0)
     assert cfg.sync_prefix == "royaleengine/phase3_tpu_v31_exit_v2"
 
     # Stratified buffer trim preserves EQ and spell chunks over newer non-spell chunks
@@ -147,13 +159,18 @@ def test_tpu_exit_yaml_and_stratified_eq_buffer_and_pfsp() -> None:
     )
     assert kept == [] and dropped == 1
 
-    # PFSP focuses on weak Meta decks
+    # PFSP focuses on weak Meta decks; 30/40/30 keeps anti-forgetting floor on beaten decks
     ema = {d.name: 0.90 for d in META_OPPONENT_DECKS}
     target_deck = META_OPPONENT_DECKS[0].name
     ema[target_deck] = 0.05
     rng = np.random.default_rng(7)
     picks = [
         _sample_deck_and_tower(cfg, rng, deck_ema_wr=ema, use_pfsp=True, force_meta_only=True).name
-        for _ in range(200)
+        for _ in range(300)
     ]
-    assert picks.count(target_deck) > picks.count(META_OPPONENT_DECKS[1].name) * 3
+    assert picks.count(target_deck) > (
+        sum(picks.count(d.name) for d in META_OPPONENT_DECKS[1:])
+        / float(len(META_OPPONENT_DECKS) - 1)
+    ) * 1.8
+    easy_picks = sum(picks.count(d.name) for d in META_OPPONENT_DECKS[1:])
+    assert easy_picks >= 150
