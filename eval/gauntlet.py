@@ -331,6 +331,7 @@ class PolicyWrapper:
         device: str = "cpu",
         deterministic: bool = True,
         mirror_average: bool = True,
+        tables_dir: str | Path | None = None,
     ) -> PolicyWrapper:
         return cls(
             "torch",
@@ -338,6 +339,7 @@ class PolicyWrapper:
             device=device,
             deterministic=deterministic,
             mirror_average=mirror_average,
+            tables_dir=tables_dir,
         )
 
     @classmethod
@@ -1373,6 +1375,7 @@ def run_fast_det_eval(
                 device=str(device),
                 deterministic=True,
                 mirror_average=mirror_average,
+                tables_dir=tbl,
             )
             micro_res = suite.run(pol_micro)
             micro_pass_rate = float(micro_res.pass_rate)

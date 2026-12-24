@@ -174,3 +174,103 @@ def test_tpu_exit_yaml_and_stratified_eq_buffer_and_pfsp() -> None:
     ) * 1.8
     easy_picks = sum(picks.count(d.name) for d in META_OPPONENT_DECKS[1:])
     assert easy_picks >= 150
+
+
+def test_tpu_kaggle_notebook_and_script_sync() -> None:
+    """Verify TPU notebook matches train_tpu_exit.py, installs tqdm, and probes XLA cleanly."""
+    py_path = Path("scripts/kaggle_tpu_kernel/train_tpu_exit.py")
+    nb_path = Path("scripts/kaggle_tpu_kernel/royaleengine_tpu_v31_exit.ipynb")
+    py_text = py_path.read_text(encoding="utf-8")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    nb_text = "".join(nb["cells"][0]["source"])
+    assert nb_text == py_text
+    assert '("tqdm", "tqdm")' in py_text
+    assert "\n        import torch_xla" not in py_text
+
+
+def test_tpu_exit_everlight_prestart_and_micro_eval_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """End-to-end TPU ExIt smoke with Everlight pre-JVM start, FIRSTLIGHT_DIR, & micro eval."""
+    from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT, DEFAULT_FIRSTLIGHT_DIR
+
+    tables_261210 = Path("~/.crforge/tables/17.456.261210").expanduser()
+    if not tables_261210.is_dir():
+        pytest.skip("17.456.261210 tables not available locally")
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        pytest.skip("Everlight checkpoint not present locally")
+
+    # Simulate Kaggle mounted FIRSTLIGHT_DIR layout at a custom path
+    fl_mount = tmp_path / "kaggle_firstlight_mount"
+    fl_mount.mkdir(parents=True)
+    (fl_mount / "native_runner").symlink_to(
+        DEFAULT_FIRSTLIGHT_DIR / "native_runner", target_is_directory=True
+    )
+    (fl_mount / "checkpoints").symlink_to(
+        DEFAULT_FIRSTLIGHT_DIR / "checkpoints", target_is_directory=True
+    )
+
+    monkeypatch.setenv("CRFORGE_TABLES", str(tables_261210))
+    monkeypatch.setenv("FIRSTLIGHT_DIR", str(fl_mount))
+    monkeypatch.setenv(
+        "EVERLIGHT_CHECKPOINT",
+        str(fl_mount / "checkpoints" / "Everlight" / "v15-general-il100-kl5e-2-v80.pt"),
+    )
+
+    small_cfg = DilatedResNetGRUConfig.smoke()
+    small_cfg.use_tower_troop_obs = True
+    small_cfg.z2_equivariant = True
+    small_cfg.wait_bias = 0.0
+    cfg = TPUExitConfig(
+        num_envs=2,
+        threads=1,
+        max_ticks=600,
+        tables=str(tables_261210),
+        enable_tower_troop_obs=True,
+        exact_gauge_dropout_p=0.25,
+        gauge_mask_dropout_p=0.10,
+        model=small_cfg,
+        bc_episodes=2,
+        bc_epochs=1,
+        bc_micro_drill_categories=["B_barb_barrel"],
+        total_rounds=1,
+        exit_episodes_per_round=2,
+        exit_epochs=1,
+        seq_len=16,
+        burn_in=4,
+        relabel_max_per_episode=2,
+        relabel_horizon_ticks=10,
+        relabel_max_candidates=2,
+        use_everlight=True,
+        exit_opp_mix={"everlight": 1.0},
+        use_tpu=False,
+        batch_seqs=2,
+        eval_interval=1,
+        eval_episodes_per_opponent=2,
+        eval_d1_episodes=0,
+        eval_everlight_episodes=2,
+        eval_micro_tests=True,
+        det_eval_everlight_temp=0.5,
+        sync_backend="local",
+        sync_local_dir=str(tmp_path / "sync"),
+        sync_interval_minutes=1.0,
+    )
+
+    out_dir = tmp_path / "exit_everlight_run"
+    latest_pt = run_tpu_exit_training(cfg, out_dir, resume=False)
+    captured = capsys.readouterr().out
+    assert "[TPU-ExIt] pre-started Everlight batch server" in captured
+    assert str(fl_mount.resolve()) in captured
+    assert latest_pt.is_file()
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["train_loss"] == row["train_loss"]
+        assert 0.0 <= row["det_wr_everlight"] <= 1.0
+        assert 0.0 <= row["det_wr_everlight_t05"] <= 1.0
+        assert 0.0 <= row["det_micro_pass_rate"] <= 1.0

@@ -413,9 +413,9 @@ def test_everlight_batched_multisession_smoke(
 
 
 def test_catalog_index_loads_uncompressed_kaggle_json_layout(
-    tmp_path: Path, fl_catalog: FirstLightCatalogIndex
+    tmp_path: Path, fl_catalog: FirstLightCatalogIndex, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Kaggle auto-decompresses `.json.gz` dataset members to `.json`; verify parity."""
+    """Kaggle auto-decompresses `.json.gz` dataset members to `.json` and honors FIRSTLIGHT_DIR."""
     src_comp = DEFAULT_FIRSTLIGHT_DIR / "native_runner" / "data" / "competitive"
     dst_comp = tmp_path / "native_runner" / "data" / "competitive"
     dst_comp.mkdir(parents=True)
@@ -432,6 +432,16 @@ def test_catalog_index_loads_uncompressed_kaggle_json_layout(
     assert kaggle_catalog.abilities_by_id.keys() == fl_catalog.abilities_by_id.keys()
     assert kaggle_catalog.proj_global_by_name == fl_catalog.proj_global_by_name
 
+    monkeypatch.setenv("FIRSTLIGHT_DIR", str(tmp_path))
+    env_catalog_default = FirstLightCatalogIndex()
+    env_catalog_none = FirstLightCatalogIndex(None)
+    assert env_catalog_default.root == tmp_path.resolve()
+    assert env_catalog_none.root == tmp_path.resolve()
+    assert env_catalog_default.cards_by_id.keys() == fl_catalog.cards_by_id.keys()
+
+    with pytest.raises(FileNotFoundError):
+        FirstLightCatalogIndex(tmp_path / "missing_firstlight_dir")
+
 
 def test_clean_firstlight_env_and_posix_spawn_ping(
     monkeypatch: pytest.MonkeyPatch,
@@ -445,6 +455,11 @@ def test_clean_firstlight_env_and_posix_spawn_ping(
     monkeypatch.setenv("NCCL_IB_DISABLE", "1")
     monkeypatch.setenv("TORCHELASTIC_MAX_RESTARTS", "0")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setenv("PJRT_DEVICE", "TPU")
+    monkeypatch.setenv("XRT_TPU_CONFIG", "localservice;0;localhost:51011")
+    monkeypatch.setenv("TPU_NAME", "local")
+    monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false")
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_enable_async_collective_fusion=true")
 
     cpu_env = _build_clean_firstlight_env(DEFAULT_FIRSTLIGHT_DIR, device="cpu")
     for leaked in (
@@ -455,6 +470,11 @@ def test_clean_firstlight_env_and_posix_spawn_ping(
         "MASTER_PORT",
         "NCCL_IB_DISABLE",
         "TORCHELASTIC_MAX_RESTARTS",
+        "PJRT_DEVICE",
+        "XRT_TPU_CONFIG",
+        "TPU_NAME",
+        "XLA_FLAGS",
+        "LIBTPU_INIT_ARGS",
     ):
         assert leaked not in cpu_env
     assert cpu_env["PYTHONPATH"] == str(DEFAULT_FIRSTLIGHT_DIR)

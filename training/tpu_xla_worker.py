@@ -265,8 +265,9 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
 
         device = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
         world_size = xr.world_size() if xr is not None else xm.xrt_world_size()
+        global_rank = xr.global_ordinal() if xr is not None else xm.get_ordinal()
         is_master = (
-            (xr.global_ordinal() == 0)
+            (global_rank == 0)
             if xr is not None
             else xm.is_master_ordinal(local=False)
         )
@@ -279,10 +280,11 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         else:
             device = torch.device("cpu")
         world_size = 1
+        global_rank = rank
         is_master = True
         use_bf16 = False
 
-    torch.manual_seed(int(flags["seed"]) + rank)
+    torch.manual_seed(int(flags["seed"]) + global_rank)
     ckpt_in = torch.load(flags["ckpt_in"], map_location="cpu", weights_only=False)
     mcfg = DilatedResNetGRUConfig.from_checkpoint(
         ckpt_in["model_config"], ckpt_in["model_state"]
@@ -300,7 +302,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         sampler = torch.utils.data.distributed.DistributedSampler(
             dataset,
             num_replicas=world_size,
-            rank=rank,
+            rank=global_rank,
             shuffle=True,
             drop_last=True,
         )

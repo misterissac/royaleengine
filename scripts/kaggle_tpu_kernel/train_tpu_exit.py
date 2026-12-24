@@ -179,6 +179,7 @@ def _ensure_tpu_light_deps(workdir: Path) -> None:
         ("dotenv", "python-dotenv"),
         ("einops", "einops"),
         ("orjson", "orjson"),
+        ("tqdm", "tqdm"),
     ):
         if importlib.util.find_spec(mod) is None:
             missing.append(pkg)
@@ -227,17 +228,23 @@ def main() -> int:
     _ensure_tpu_light_deps(workdir)
 
     os.environ.setdefault("PJRT_DEVICE", "TPU")
-    try:
-        import torch_xla  # type: ignore[import-not-found]
-        import torch_xla.runtime as xr  # type: ignore[import-not-found]
-
-        print(
-            f"Detected PyTorch-XLA {getattr(torch_xla, '__version__', '?')}, "
-            f"PJRT_DEVICE={os.environ.get('PJRT_DEVICE')}, xr.device_type={xr.device_type()}",
-            flush=True,
-        )
-    except Exception as exc:
-        print(f"Warning checking torch_xla in driver process: {exc}", flush=True)
+    probe_code = (
+        "import os, torch_xla, torch_xla.runtime as xr; "
+        "print(f\"Detected PyTorch-XLA {getattr(torch_xla, '__version__', '?')}, "
+        "PJRT_DEVICE={os.environ.get('PJRT_DEVICE')}, xr.device_type={xr.device_type()}\")"
+    )
+    probe_proc = subprocess.run(
+        [os.path.abspath(sys.executable), "-c", probe_code],
+        env={**os.environ, "PJRT_DEVICE": os.environ.get("PJRT_DEVICE", "TPU")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe_proc.returncode == 0 and probe_proc.stdout.strip():
+        print(probe_proc.stdout.strip(), flush=True)
+    else:
+        err_msg = (probe_proc.stderr or probe_proc.stdout or f"rc={probe_proc.returncode}").strip()
+        print(f"Warning checking torch_xla in probe subprocess: {err_msg}", flush=True)
 
     import yaml
 

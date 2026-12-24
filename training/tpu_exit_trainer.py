@@ -1553,88 +1553,77 @@ def run_tpu_exit_training(
     # 1. Pre-start FirstLight Everlight opponent BEFORE JPype JVM init!
     fl_opp = None
     fl_cat = None
+    vb = None
+    teacher_d0 = None
+    teacher_d1 = None
+    scratch_vb = None
     if cfg.use_everlight:
         from teachers.fl_royale_adapter import (
             FirstLightBatchedPolicyOpponent,
             FirstLightCatalogIndex,
+            resolve_firstlight_paths,
         )
 
-        fl_opp = FirstLightBatchedPolicyOpponent(device="cpu", sample=False)
-        fl_cat = FirstLightCatalogIndex()
-
-    # 2. Initialize JVM / tables AFTER Everlight worker spawn
-    ensure_java_home()
-    inst, _ = resolve_crforge_paths(cfg.install, None)
-    tbl = _resolve_tables_path(cfg.tables)
-
-    syncer: CheckpointSyncer | None = None
-    if cfg.sync_interval_minutes > 0 and (
-        cfg.sync_backend == "local" or cfg.sync_hf_repo_id or cfg.sync_r2_bucket
-    ):
-        backend = build_backend(
-            cfg.sync_backend,
-            local_dir=cfg.sync_local_dir,
-            hf_repo_id=cfg.sync_hf_repo_id or None,
-            r2_bucket=cfg.sync_r2_bucket or None,
-            prefix=cfg.sync_prefix,
+        fl_dir, fl_ckpt = resolve_firstlight_paths()
+        fl_cat = FirstLightCatalogIndex(fl_dir)
+        fl_opp = FirstLightBatchedPolicyOpponent(
+            checkpoint=fl_ckpt,
+            firstlight_dir=fl_dir,
+            device="cpu",
+            sample=False,
         )
-        syncer = CheckpointSyncer(
-            backend,
-            keep_top_k=cfg.keep_top_k,
-            milestone_interval=cfg.milestone_interval,
-            primary_metric="det_wr_everlight",
+        fl_opp.start_process(wait_ready=True)
+        print(
+            f"[TPU-ExIt] pre-started Everlight batch server "
+            f"(device=cpu, ckpt={fl_ckpt.name}, dir={fl_dir}) before JVM init",
+            flush=True,
         )
 
-    from crforge_env import LadderConfig, ScriptedBot, VectorBattle
+    try:
+        # 2. Initialize JVM / tables AFTER Everlight worker spawn
+        ensure_java_home()
+        inst, _ = resolve_crforge_paths(cfg.install, None)
+        tbl = _resolve_tables_path(cfg.tables)
 
-    from eval.gauntlet import run_fast_det_eval
-    from sim.crforge_snapshot import default_arena
-    from teachers.search_teacher import SearchTeacher
-    from training.bc_warmstart import collect_spell_micro_drill_aux_chunks
+        syncer: CheckpointSyncer | None = None
+        if cfg.sync_interval_minutes > 0 and (
+            cfg.sync_backend == "local" or cfg.sync_hf_repo_id or cfg.sync_r2_bucket
+        ):
+            backend = build_backend(
+                cfg.sync_backend,
+                local_dir=cfg.sync_local_dir,
+                hf_repo_id=cfg.sync_hf_repo_id or None,
+                r2_bucket=cfg.sync_r2_bucket or None,
+                prefix=cfg.sync_prefix,
+            )
+            syncer = CheckpointSyncer(
+                backend,
+                keep_top_k=cfg.keep_top_k,
+                milestone_interval=cfg.milestone_interval,
+                primary_metric="det_wr_everlight",
+            )
 
-    stats_tbl = CardStatsTable(tbl)
-    arena_name = default_arena(tbl)
-    vb_ticks = (
-        int(cfg.fast_chain_ticks)
-        if 0 < int(cfg.fast_chain_ticks) < int(cfg.decision_ticks)
-        else int(cfg.decision_ticks)
-    )
-    vb = VectorBattle(
-        int(cfg.num_envs),
-        int(cfg.threads),
-        install=inst,
-        tables=tbl,
-        config=LadderConfig(
-            decision_ticks=vb_ticks,
-            level=int(cfg.level),
-            tower_level=int(cfg.tower_level),
-            max_ticks=0 if cfg.max_ticks is None else int(cfg.max_ticks),
-            arena=arena_name,
-        ),
-        jvm_args=default_jvm_args(cfg.jvm_heap),
-    )
-    vb.set_autoreset(False)
+        from crforge_env import LadderConfig, ScriptedBot, VectorBattle
 
-    teacher_d0 = SearchTeacher(depth=0, card_stats=stats_tbl, install=inst, tables=tbl).bind(vb)
-    teacher_d1 = SearchTeacher(
-        depth=1,
-        horizon_ticks=int(cfg.bc_horizon_ticks),
-        max_candidates=6,
-        card_stats=stats_tbl,
-        install=inst,
-        tables=tbl,
-    ).bind(vb)
-    scripted_bot = ScriptedBot().bind(vb)
-    scratch_vb = None
-    if str(cfg.relabel_mode).strip().lower() == "neural_lookahead":
-        scratch_cap = min(64, max(int(cfg.num_envs), int(cfg.relabel_max_candidates) * 4))
-        scratch_vb = VectorBattle(
-            scratch_cap,
-            min(4, int(cfg.threads)),
+        from eval.gauntlet import run_fast_det_eval
+        from sim.crforge_snapshot import default_arena
+        from teachers.search_teacher import SearchTeacher
+        from training.bc_warmstart import collect_spell_micro_drill_aux_chunks
+
+        stats_tbl = CardStatsTable(tbl)
+        arena_name = default_arena(tbl)
+        vb_ticks = (
+            int(cfg.fast_chain_ticks)
+            if 0 < int(cfg.fast_chain_ticks) < int(cfg.decision_ticks)
+            else int(cfg.decision_ticks)
+        )
+        vb = VectorBattle(
+            int(cfg.num_envs),
+            int(cfg.threads),
             install=inst,
             tables=tbl,
             config=LadderConfig(
-                decision_ticks=int(cfg.decision_ticks),
+                decision_ticks=vb_ticks,
                 level=int(cfg.level),
                 tower_level=int(cfg.tower_level),
                 max_ticks=0 if cfg.max_ticks is None else int(cfg.max_ticks),
@@ -1642,16 +1631,44 @@ def run_tpu_exit_training(
             ),
             jvm_args=default_jvm_args(cfg.jvm_heap),
         )
-        scratch_vb.set_autoreset(False)
-        scratch_vb.reset(
-            list(range(1, scratch_cap + 1)),
-            list(HOG_26_EQ.cards),
-            list(HOG_26_EQ.cards),
-            slots0=list(HOG_26_EQ.slots),
-            slots1=list(HOG_26_EQ.slots),
-        )
+        vb.set_autoreset(False)
 
-    try:
+        teacher_d0 = SearchTeacher(
+            depth=0, card_stats=stats_tbl, install=inst, tables=tbl
+        ).bind(vb)
+        teacher_d1 = SearchTeacher(
+            depth=1,
+            horizon_ticks=int(cfg.bc_horizon_ticks),
+            max_candidates=6,
+            card_stats=stats_tbl,
+            install=inst,
+            tables=tbl,
+        ).bind(vb)
+        scripted_bot = ScriptedBot().bind(vb)
+        if str(cfg.relabel_mode).strip().lower() == "neural_lookahead":
+            scratch_cap = min(64, max(int(cfg.num_envs), int(cfg.relabel_max_candidates) * 4))
+            scratch_vb = VectorBattle(
+                scratch_cap,
+                min(4, int(cfg.threads)),
+                install=inst,
+                tables=tbl,
+                config=LadderConfig(
+                    decision_ticks=int(cfg.decision_ticks),
+                    level=int(cfg.level),
+                    tower_level=int(cfg.tower_level),
+                    max_ticks=0 if cfg.max_ticks is None else int(cfg.max_ticks),
+                    arena=arena_name,
+                ),
+                jvm_args=default_jvm_args(cfg.jvm_heap),
+            )
+            scratch_vb.set_autoreset(False)
+            scratch_vb.reset(
+                list(range(1, scratch_cap + 1)),
+                list(HOG_26_EQ.cards),
+                list(HOG_26_EQ.cards),
+                slots0=list(HOG_26_EQ.slots),
+                slots1=list(HOG_26_EQ.slots),
+            )
         encoder = ObsEncoder(
             vb.schema,
             vb.vocabulary,
@@ -1754,7 +1771,7 @@ def run_tpu_exit_training(
             ckpt_out = out_path / f"round_{r_idx:03d}_out.pt"
             torch.save(_pack_shard(shard_chunks), shard_path)
             cmd = [
-                sys.executable,
+                os.path.abspath(sys.executable),
                 "-u",
                 "-m",
                 "training.tpu_xla_worker",
@@ -1811,7 +1828,11 @@ def run_tpu_exit_training(
                 "--seed",
                 str(int(cfg.seed) + r_idx * 97),
             ]
-            subprocess.run(cmd, check=True)
+            worker_env = os.environ.copy()
+            if cfg.use_tpu:
+                worker_env.setdefault("PJRT_DEVICE", "TPU")
+            # close_fds=False keeps CPython 3.12 on posix_spawn (no os.fork inside live JVM).
+            subprocess.run(cmd, env=worker_env, close_fds=False, check=True)
             out_ck = torch.load(ckpt_out, map_location="cpu", weights_only=False)
             out_ck["round"] = int(r_idx)
             out_ck["best_det_score"] = best_det_score
@@ -2042,11 +2063,14 @@ def run_tpu_exit_training(
             _sync_artifacts_hf(syncer, r_idx, out_path, row)
             gc.collect()
     finally:
-        teacher_d0.close()
-        teacher_d1.close()
+        if teacher_d0 is not None:
+            teacher_d0.close()
+        if teacher_d1 is not None:
+            teacher_d1.close()
         if scratch_vb is not None:
             scratch_vb.close()
-        vb.close()
+        if vb is not None:
+            vb.close()
         if fl_opp is not None:
             fl_opp.close()
 

@@ -196,8 +196,11 @@ class FirstLightAbilityMeta:
 class FirstLightCatalogIndex:
     """Loads FirstLight_CR's static JSON tables without importing FirstLight_CR Python code."""
 
-    def __init__(self, firstlight_dir: str | Path = DEFAULT_FIRSTLIGHT_DIR) -> None:
-        self.root = Path(firstlight_dir).expanduser().resolve()
+    def __init__(self, firstlight_dir: str | Path | None = None) -> None:
+        if firstlight_dir is None:
+            self.root, _ = resolve_firstlight_paths()
+        else:
+            self.root = Path(firstlight_dir).expanduser().resolve()
         comp = self.root / "native_runner" / "data" / "competitive"
         if not comp.is_dir():
             raise FileNotFoundError(f"FirstLight_CR competitive data directory not found: {comp}")
@@ -935,19 +938,27 @@ _DDP_ENV_PREFIXES = (
     "GLOO_",
     "C10D_",
 )
+_TPU_EXACT_ENV_KEYS = frozenset({"PJRT_DEVICE"})
+_TPU_ENV_PREFIXES = ("XRT_", "TPU_", "XLA_", "LIBTPU_")
 
 
 def _build_clean_firstlight_env(firstlight_dir: Path, *, device: str) -> dict[str, str]:
-    """Return a subprocess environment free of DDP/NCCL/TorchElastic variables."""
+    """Return a subprocess environment free of DDP/NCCL/TorchElastic (and CPU TPU) variables."""
+    is_cpu = str(device).strip().lower() == "cpu"
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in _DDP_EXACT_ENV_KEYS and not k.startswith(_DDP_ENV_PREFIXES)
+        if k not in _DDP_EXACT_ENV_KEYS
+        and not k.startswith(_DDP_ENV_PREFIXES)
+        and (
+            not is_cpu
+            or (k not in _TPU_EXACT_ENV_KEYS and not k.startswith(_TPU_ENV_PREFIXES))
+        )
     }
     env["PYTHONPATH"] = str(firstlight_dir)
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
-    if str(device).strip().lower() == "cpu":
+    if is_cpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
     return env
 
@@ -988,15 +999,26 @@ class FirstLightPolicyOpponent:
 
     def __init__(
         self,
-        checkpoint: str | Path = DEFAULT_EVERLIGHT_CHECKPOINT,
+        checkpoint: str | Path | None = None,
         *,
-        firstlight_dir: str | Path = DEFAULT_FIRSTLIGHT_DIR,
+        firstlight_dir: str | Path | None = None,
         python_executable: str | Path | None = None,
         device: str = "cpu",
         sample: bool = False,
     ) -> None:
-        self.checkpoint = Path(checkpoint).expanduser().resolve()
-        self.firstlight_dir = Path(firstlight_dir).expanduser().resolve()
+        if checkpoint is None or firstlight_dir is None:
+            fl_root, ckpt_path = resolve_firstlight_paths(firstlight_dir, checkpoint)
+            self.checkpoint = (
+                Path(checkpoint).expanduser().resolve() if checkpoint is not None else ckpt_path
+            )
+            self.firstlight_dir = (
+                Path(firstlight_dir).expanduser().resolve()
+                if firstlight_dir is not None
+                else fl_root
+            )
+        else:
+            self.checkpoint = Path(checkpoint).expanduser().resolve()
+            self.firstlight_dir = Path(firstlight_dir).expanduser().resolve()
         self.python_executable = _resolve_python_executable(python_executable)
         self.device = device
         self.sample = sample
