@@ -44,6 +44,7 @@ from sim.deck_pool import (
     sample_meta_deck,
 )
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+from training.bc_warmstart import actions_legal_mask
 from training.reward import RewardConfig, RewardShaper, tower_hp_potential
 
 
@@ -182,6 +183,8 @@ class TPUExitConfig:
     eval_micro_tests: bool = True
     det_eval_wait10_threshold: float = 0.02
     det_eval_wait10_penalty: float = 0.15
+    det_eval_wait10_min_clean_samples: int = 20
+    det_eval_wait10_uncond_threshold: float = 0.005
     det_eval_wait10_hard_gate: bool = True
     det_eval_everlight_temp: float = 0.0
     sync_backend: str = "local"
@@ -433,6 +436,15 @@ def _episode_to_chunks(
 
         acts_sl = _pad1d(acts_ep[t0:t1], 0, np.int64)
         valid_sl = _pad1d(val_sl, False, bool)
+        if "type_mask" in chunk and "slot_mask" in chunk and "tile_mask" in chunk:
+            legal_sl = actions_legal_mask(
+                acts_sl,
+                chunk["type_mask"],
+                chunk["slot_mask"],
+                chunk["tile_mask"],
+            )
+            valid_sl = valid_sl & legal_sl
+            acts_sl = np.where(legal_sl, acts_sl, ACTION_WAIT)
         dones_sl = _pad1d(done_arr[t0:t1], 1.0, np.float32)
         rets_sl = _pad1d(returns[t0:t1], 0.0, np.float32)
         out_sl = _pad1d(outcomes_ep[t0:t1], 0.5, np.float32)
@@ -801,6 +813,7 @@ def _collect_and_relabel_episodes(
     """Collect multi-deck + multi-tower-troop episodes & ExIt relabel losing Everlight states."""
     from crforge_env import SideSetup
 
+    from eval.gauntlet import has_hand_pending_wakeup
     from sim.crforge_snapshot import SnapshotManager
 
     rng = np.random.default_rng(int(seed))
@@ -817,6 +830,7 @@ def _collect_and_relabel_episodes(
     ab_unit_idx = np.asarray(s.header["ability_unit"], dtype=np.int64)
     ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
     ab_slots = min(s.ability_slots, len(ab_cmd_idx))
+    hand_pending_idx = np.asarray(s.header["hand_pending"], dtype=np.int64)
     elixir_idx = int(s.header["elixir"][0])
     elixir_scale = float(s.scales.get("elixir_scale", 10_000))
     full_bar_ms_idx = int(s.header["full_bar_ms"][0])
@@ -992,6 +1006,7 @@ def _collect_and_relabel_episodes(
 
         last_nw = np.zeros(batch_envs, dtype=bool)
         chain_cnt = np.zeros(batch_envs, dtype=np.int32)
+        prev_hand_pending = np.zeros((batch_envs, HAND_SLOTS), dtype=bool)
         prev_towers = [
             float(
                 vb.observations[i, int(own_seats[i]), own_l_idx]
@@ -1011,28 +1026,42 @@ def _collect_and_relabel_episodes(
                     active = np.flatnonzero(~done_ep)
                     full_a = np.zeros((batch_envs, 2), dtype=np.int32)
 
+                    wake_by_pending: set[int] = set()
                     if sub == 0:
                         chain_cnt[active] = 0
                         last_nw[active] = False
+                        for i in active:
+                            prev_hand_pending[i] = (
+                                vb.observations[i, int(own_seats[i]), hand_pending_idx] > 0
+                            )
                         act_mask = np.ones(len(active), dtype=bool)
                     elif use_chain:
-                        keep = [
-                            bool(
+                        keep: list[bool] = []
+                        for i in active:
+                            c_seat = int(own_seats[i])
+                            cur_hp = vb.observations[i, c_seat, hand_pending_idx] > 0
+                            pending_wake = chain_cnt[i] < max_ch and has_hand_pending_wakeup(
+                                prev_hand_pending[i], cur_hp, vb.masks[i, c_seat]
+                            )
+                            chain_wake = (
                                 last_nw[i]
                                 and chain_cnt[i] < max_ch
                                 and _has_non_pending_fast_chain(
-                                    vb.observations[i, int(own_seats[i])],
-                                    vb.masks[i, int(own_seats[i])],
+                                    vb.observations[i, c_seat],
+                                    vb.masks[i, c_seat],
                                     ab_cmd_idx,
                                     ab_slots,
                                 )
                             )
-                            for i in active
-                        ]
-                        act_mask = np.asarray(keep, dtype=bool)
-                        for idx_k, i in enumerate(active):
-                            if not act_mask[idx_k]:
+                            prev_hand_pending[i] = cur_hp
+                            if pending_wake or chain_wake:
+                                keep.append(True)
+                                if pending_wake:
+                                    wake_by_pending.add(int(i))
+                            else:
+                                keep.append(False)
                                 last_nw[i] = False
+                        act_mask = np.asarray(keep, dtype=bool)
                     else:
                         act_mask = np.zeros(len(active), dtype=bool)
 
@@ -1243,9 +1272,11 @@ def _collect_and_relabel_episodes(
                             open_step[ei] = len(ep_acts[ei]) - 1
                             if act_i != ACTION_WAIT:
                                 last_nw[ei] = True
-                                chain_cnt[ei] = 1
+                                chain_cnt[ei] += 1
                             else:
                                 last_nw[ei] = False
+                                if ei in wake_by_pending:
+                                    chain_cnt[ei] += 1
 
                     ab_ret_arr = np.zeros((batch_envs, 2), dtype=np.float32)
                     for ei in active:
@@ -1329,6 +1360,8 @@ def _collect_and_relabel_episodes(
                                 opp_ep_dones[ei][o_idx] = 1.0
                             done_ep[ei] = True
                             last_nw[ei] = False
+                            chain_cnt[ei] = 0
+                            prev_hand_pending[ei] = False
                             if fl_opp is not None and opp_kinds[ei] == "everlight":
                                 fl_opp.end_session(f"exit_{ei}")
         finally:
@@ -1997,13 +2030,14 @@ def run_tpu_exit_training(
                     eval_micro_tests=bool(cfg.eval_micro_tests),
                     wait10_penalty_threshold=float(cfg.det_eval_wait10_threshold),
                     wait10_penalty=float(cfg.det_eval_wait10_penalty),
+                    wait10_min_clean_samples=int(cfg.det_eval_wait10_min_clean_samples),
+                    wait10_unconditional_threshold=float(cfg.det_eval_wait10_uncond_threshold),
                     everlight_temp_eval=float(cfg.det_eval_everlight_temp),
                     install=inst,
                     tables=tbl,
                 )
                 wait10_ok = (not bool(cfg.det_eval_wait10_hard_gate)) or (
-                    float(eval_stats.get("det_wait10_clean_rate", 0.0))
-                    <= float(cfg.det_eval_wait10_threshold)
+                    not bool(eval_stats.get("det_wait10_triggered", 0.0) > 0.5)
                 )
                 if (
                     wait10_ok
@@ -2056,7 +2090,9 @@ def run_tpu_exit_training(
                 f"D0={eval_stats.get('det_wr_search_d0', 0.0):.3f} "
                 f"EL={eval_stats.get('det_wr_everlight', 0.0):.3f}{el_t05_str} "
                 f"w10={eval_stats.get('det_wait10_rate', 0.0):.3f}"
-                f"(cln={eval_stats.get('det_wait10_clean_rate', 0.0):.3f}) "
+                f"(cln={eval_stats.get('det_wait10_clean_rate', 0.0):.3f}="
+                f"{int(eval_stats.get('det_wait10_clean_count', 0))}/"
+                f"{int(eval_stats.get('det_wait10_clean_total', 0))}) "
                 f"mic={eval_stats.get('det_micro_pass_rate', 0.0):.3f} ({row['round_s']:.1f}s)",
                 flush=True,
             )

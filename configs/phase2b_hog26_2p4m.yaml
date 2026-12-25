@@ -1,4 +1,4 @@
-# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v22) for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v23) for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
@@ -42,23 +42,24 @@ frozen_bc_checkpoint: ""
 snapshot_seed_checkpoints: []
 bc_kl_coef_start: 0.012
 bc_kl_coef_end: 0.003
-bc_kl_anneal_updates: 230
-adaptive_bc_kl_target: 0.20
+bc_kl_anneal_updates: 290
+adaptive_bc_kl_target: 0.28
+adaptive_bc_kl_band: 0.04
 adaptive_bc_kl_min_mult: 0.5
-adaptive_bc_kl_max_mult: 4.0
+adaptive_bc_kl_max_mult: 2.0
 adaptive_bc_kl_step: 1.15
 frozen_bc_kl_coef: 0.004
-frozen_bc_kl_coef_end: 0.004
-frozen_bc_kl_anneal_updates: 230
+frozen_bc_kl_coef_end: 0.001
+frozen_bc_kl_anneal_updates: 290
 anchor_kl_slot_weight: 1.5
 anchor_refresh_interval: 50
-anchor_refresh_ema: 0.90
+anchor_refresh_ema: 0.80
 anchor_refresh_min_wr: 0.60
 anchor_refresh_max_wait10_rate: 0.02
-anchor_refresh_pin_slot: true
+anchor_refresh_pin_slot: false
 bc_aux_coef: 0.005
 bc_aux_coef_end: 0.002
-bc_aux_anneal_updates: 230
+bc_aux_anneal_updates: 290
 bc_aux_interval: 2
 bc_aux_all_epochs: false
 bc_aux_max_chunks: 80
@@ -74,6 +75,7 @@ bc_aux_type_high_elixir_only: true
 bc_aux_type_min_elixir: 0.90
 bc_aux_tile_weight: 0.10
 bc_aux_burn_in: 8
+bc_aux_drill_min_frac: 0.25
 bc_aux_chunks_path: ""
 bc_aux_targeted_d0_episodes: 16
 bc_aux_targeted_d0_chunks: 16
@@ -89,6 +91,7 @@ bc_aux_micro_drill_categories:
   - "G_mighty_miner_post2025"
   - "H_dual_ability_economy"
 bc_aux_targeted_micro_drill_ids:
+  - "anti_eq_high_cannon_vs_hog_eq"
   - "eq_spell_finish_low_tower"
   - "eq_hit_cannon_and_tower"
   - "evo_cannon_barrage_defense"
@@ -96,9 +99,9 @@ bc_aux_targeted_micro_drill_ids:
   - "mighty_miner_latest_copy_ability_retarget"
   - "dual_ability_champion_plus_hero_control"
 bc_aux_targeted_micro_drill_repeats: 3
-bc_aux_el_win_episodes: 16
-bc_aux_el_win_chunks: 16
-bc_aux_el_relabel_interval: 0
+bc_aux_el_win_episodes: 0
+bc_aux_el_win_chunks: 0
+bc_aux_el_relabel_interval: 50
 bc_aux_el_relabel_episodes: 8
 bc_aux_el_relabel_chunks: 24
 bc_aux_el_relabel_horizon_ticks: 30
@@ -208,7 +211,7 @@ reward:
 ppo:
   steps_per_rollout: 192
   seq_len: 32
-  total_updates: 230
+  total_updates: 290
   critic_warmup_updates: 10
   gamma: 0.998
   gae_lambda: 0.97
@@ -258,7 +261,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v22"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v23"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -274,6 +277,8 @@ checkpoint_sync:
   det_eval_micro_penalty: 0.10
   det_eval_wait10_penalty_threshold: 0.02
   det_eval_wait10_penalty: 0.15
+  det_eval_wait10_min_clean_samples: 20
+  det_eval_wait10_uncond_threshold: 0.005
   det_eval_wait10_hard_gate: true
   det_eval_log_raw_everlight: true
   det_eval_everlight_temp: 0.5
@@ -282,7 +287,7 @@ checkpoint_sync:
   best_det_min_update: 50
   best_det_min_micro_rate: 0.0
   best_el_min_update: 50
-  max_wall_minutes: 540.0  # Temporary 9.0h wall limit for next T4 round only (usual: 690.0)
+  max_wall_minutes: 690.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v22.pt"
-  milestone_updates: [100, 200, 230]
+  bc_cache_aux_name: "bc_aux_chunks_v23.pt"
+  milestone_updates: [100, 200, 290]

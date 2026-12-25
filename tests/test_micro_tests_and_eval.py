@@ -47,6 +47,91 @@ def test_all_28_micro_tests_deterministic_and_discriminating() -> None:
     assert wait_res.passed == 0, [o.drill_id for o in wait_res.outcomes if o.passed]
 
 
+def test_anti_eq_high_cannon_drill_geometry_and_push_requirement() -> None:
+    """Anti-EQ drill requires high anti-EQ Cannon (7, 13) + push unit (15, 13) vs EQ (6, 22)."""
+    from eval.micro_tests import _find_card_slot, _nearest_open_tile
+    from sim.action_space import ACTION_WAIT
+
+    suite = MicroTestSuite()
+    spec = next(d for d in suite.drills if d.drill_id == "anti_eq_high_cannon_vs_hog_eq")
+
+    # 1. Reference policy: Cannon (7, 13) + Skeletons push (15, 13) passes (only EQ chip <= 200)
+    ref_out = suite.run(use_reference=True, drill_ids=[spec.drill_id]).outcomes[0]
+    assert ref_out.passed, ref_out.reason
+    assert ref_out.metrics["own_loss"] <= 200
+
+    def _run_seq(plays: list[tuple[str, tuple[int, int]]]):
+        with VectorBattle(
+            1,
+            1,
+            install=suite.install_dir,
+            tables=suite.tables_dir,
+            config=LadderConfig(decision_ticks=5, max_ticks=6000, arena=suite.arena),
+            jvm_args=default_jvm_args(),
+        ) as vb:
+            name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
+            state = {"i": 0}
+
+            def _pol(obs: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> int:
+                idx = state["i"]
+                if idx < len(plays):
+                    cname, ctile = plays[idx]
+                    sl = _find_card_slot(obs, vb.schema, name_to_id[cname])
+                    if sl is not None:
+                        act = _nearest_open_tile(mask, vb.schema, sl, ctile[0], ctile[1])
+                        if act is not None:
+                            state["i"] = idx + 1
+                            return act
+                return ACTION_WAIT
+
+            return suite._run_one(vb, spec, _pol, np.random.default_rng(1))
+
+    # 2. Standard center Cannon (9, 10) and old (8, 12) get clipped by EQ (6, 22) and fail
+    assert not _run_seq([("Cannon", (9, 10))]).passed
+    assert not _run_seq([("Cannon", (8, 12))]).passed
+
+    # 3. Anti-EQ Cannon (7, 13) alone without push fails to pull RoyalHogs
+    alone_out = _run_seq([("Cannon", (7, 13))])
+    assert not alone_out.passed
+    assert alone_out.metrics["own_loss"] > 200
+
+    # 4. Alternative push unit ElectroSpirit (15, 13) also pulls RoyalHogs into Cannon (7, 13)
+    from dataclasses import replace
+
+    es_spec = replace(
+        spec,
+        drill_id="anti_eq_high_cannon_vs_hog_eq_es_push",
+        required_own_cards=("Cannon", "ElectroSpirit"),
+    )
+    with VectorBattle(
+        1,
+        1,
+        install=suite.install_dir,
+        tables=suite.tables_dir,
+        config=LadderConfig(decision_ticks=5, max_ticks=6000, arena=suite.arena),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
+        es_plays = [("Cannon", (7, 13)), ("ElectroSpirit", (15, 13))]
+        st_es = {"i": 0}
+
+        def _es_pol(obs: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> int:
+            idx = st_es["i"]
+            if idx < len(es_plays):
+                cname, ctile = es_plays[idx]
+                sl = _find_card_slot(obs, vb.schema, name_to_id[cname])
+                if sl is not None:
+                    act = _nearest_open_tile(mask, vb.schema, sl, ctile[0], ctile[1])
+                    if act is not None:
+                        st_es["i"] = idx + 1
+                        return act
+            return ACTION_WAIT
+
+        es_out = suite._run_one(vb, es_spec, _es_pol, np.random.default_rng(1))
+        assert es_out.passed, es_out.reason
+        assert es_out.metrics["own_loss"] <= 200
+
+
 def test_replay_export_gauntlet_and_oci_daemon_end_to_end(tmp_path, crforge_paths) -> None:
     inst, tbl = crforge_paths
     train_dir = tmp_path / "train"

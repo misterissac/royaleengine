@@ -20,7 +20,14 @@ from torch.nn import functional as fn
 from features.mirror import mirror_actions_torch, mirror_dict_torch
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
-from sim.action_space import ACTION_PLAY_CARD, FIRST_ABILITY_ACTION
+from sim.action_space import (
+    ACTION_ABILITY_0,
+    ACTION_ABILITY_1,
+    ACTION_PLAY_CARD,
+    FIRST_ABILITY_ACTION,
+    HAND_SLOTS,
+    NUM_TILES,
+)
 
 _ACTOR_SHARD_KEYS: tuple[str, ...] = (
     "grid_base",
@@ -157,8 +164,30 @@ def _compute_supervised_batch_loss(
 
     _, lp_t, lp_s, lp_tl, _, _, _ = model.action_head.evaluate_actions_parts(dist_f, acts_flat)
 
-    is_play = valid_flat & (acts_flat >= ACTION_PLAY_CARD) & (acts_flat < FIRST_ABILITY_ACTION)
-    policy_valid = valid_flat & (dist_f.type_mask.sum(dim=-1) > 1)
+    is_play_raw = (acts_flat >= ACTION_PLAY_CARD) & (acts_flat < FIRST_ABILITY_ACTION)
+    is_ab0 = acts_flat == FIRST_ABILITY_ACTION
+    is_ab1 = acts_flat == (FIRST_ABILITY_ACTION + 1)
+    a_type = torch.where(
+        is_ab0,
+        torch.full_like(acts_flat, ACTION_ABILITY_0),
+        torch.where(
+            is_ab1,
+            torch.full_like(acts_flat, ACTION_ABILITY_1),
+            torch.where(is_play_raw, torch.full_like(acts_flat, ACTION_PLAY_CARD), 0),
+        ),
+    )
+    rel_idx = (acts_flat - ACTION_PLAY_CARD).clamp(min=0, max=HAND_SLOTS * NUM_TILES - 1)
+    a_slot = rel_idx // NUM_TILES
+    a_tile = rel_idx % NUM_TILES
+    type_legal = dist_f.type_mask.gather(-1, a_type.unsqueeze(-1)).squeeze(-1)
+    slot_legal = dist_f.slot_mask.gather(-1, a_slot.unsqueeze(-1)).squeeze(-1)
+    slot_tile_mask = dist_f.tile_mask.gather(
+        1, a_slot.view(-1, 1, 1).expand(-1, 1, NUM_TILES)
+    ).squeeze(1)
+    tile_legal = slot_tile_mask.gather(-1, a_tile.unsqueeze(-1)).squeeze(-1)
+
+    is_play = valid_flat & is_play_raw & type_legal & slot_legal & tile_legal
+    policy_valid = valid_flat & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
     pos_w = torch.where(
         is_play,
         torch.full_like(valid_f, float(type_play_pos_weight)),

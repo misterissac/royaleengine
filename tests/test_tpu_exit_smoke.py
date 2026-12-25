@@ -118,8 +118,11 @@ def test_tpu_exit_yaml_and_stratified_eq_buffer_and_pfsp() -> None:
     assert cfg.det_eval_wait10_hard_gate is True
     assert cfg.det_eval_everlight_temp == pytest.approx(0.5)
     assert "H_dual_ability_economy" in cfg.bc_micro_drill_categories
+    assert "anti_eq_high_cannon_vs_hog_eq" in cfg.bc_targeted_micro_drill_ids
     assert "eq_spell_finish_low_tower" in cfg.bc_targeted_micro_drill_ids
     assert cfg.bc_targeted_micro_drill_repeats == 3
+    assert cfg.det_eval_wait10_min_clean_samples == 20
+    assert cfg.det_eval_wait10_uncond_threshold == pytest.approx(0.005)
     assert cfg.reward.lambda_leak == pytest.approx(0.0)
     assert cfg.reward.lambda_overflow_personal == pytest.approx(0.0225)
     assert cfg.reward.lambda_overflow_unilateral == pytest.approx(0.075)

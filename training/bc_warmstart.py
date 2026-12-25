@@ -25,6 +25,8 @@ from features.mirror import mirror_actions_np, mirror_dict_np, mirror_dict_torch
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
 from sim.action_space import (
+    ACTION_ABILITY_0,
+    ACTION_ABILITY_1,
     ACTION_PLAY_CARD,
     ACTION_WAIT,
     ARENA_COLS,
@@ -65,6 +67,76 @@ _ENCODER_KEYS: tuple[str, ...] = (
     "priv_ability_ids",
 )
 _ACTOR_OBS_KEYS: tuple[str, ...] = tuple(k for k in _ENCODER_KEYS if not k.startswith("priv_"))
+
+
+def is_action_legal_for_factorized_masks(
+    act: int,
+    type_mask: np.ndarray,
+    slot_mask: np.ndarray,
+    tile_mask: np.ndarray,
+) -> bool:
+    """Return True iff `act` is permitted by `(type_mask, slot_mask, tile_mask)`."""
+    a = int(act)
+    if a == ACTION_WAIT:
+        return bool(type_mask[ACTION_WAIT])
+    if ACTION_PLAY_CARD <= a < FIRST_ABILITY_ACTION:
+        slot, tile = divmod(a - ACTION_PLAY_CARD, NUM_TILES)
+        return (
+            0 <= slot < HAND_SLOTS
+            and 0 <= tile < NUM_TILES
+            and bool(type_mask[ACTION_PLAY_CARD])
+            and bool(slot_mask[slot])
+            and bool(tile_mask[slot, tile])
+        )
+    if a == FIRST_ABILITY_ACTION:
+        return bool(type_mask[ACTION_ABILITY_0])
+    if a == FIRST_ABILITY_ACTION + 1:
+        return bool(type_mask[ACTION_ABILITY_1])
+    return False
+
+
+def actions_legal_mask(
+    acts: np.ndarray,
+    type_mask: np.ndarray,
+    slot_mask: np.ndarray,
+    tile_mask: np.ndarray,
+) -> np.ndarray:
+    """Vectorized legality check for flat actions against factorized action masks."""
+    acts_arr = np.asarray(acts, dtype=np.int64)
+    tm = np.asarray(type_mask, dtype=bool)
+    sm = np.asarray(slot_mask, dtype=bool)
+    tlm = np.asarray(tile_mask, dtype=bool)
+    legal = np.zeros(acts_arr.shape, dtype=bool)
+
+    wait_m = acts_arr == ACTION_WAIT
+    if np.any(wait_m):
+        legal[wait_m] = tm[..., ACTION_WAIT][wait_m]
+
+    ab0_m = acts_arr == FIRST_ABILITY_ACTION
+    if np.any(ab0_m):
+        legal[ab0_m] = tm[..., ACTION_ABILITY_0][ab0_m]
+
+    ab1_m = acts_arr == (FIRST_ABILITY_ACTION + 1)
+    if np.any(ab1_m):
+        legal[ab1_m] = tm[..., ACTION_ABILITY_1][ab1_m]
+
+    play_m = (acts_arr >= ACTION_PLAY_CARD) & (acts_arr < FIRST_ABILITY_ACTION)
+    if np.any(play_m):
+        rel = acts_arr[play_m] - ACTION_PLAY_CARD
+        slots = rel // NUM_TILES
+        tiles = rel % NUM_TILES
+        in_range = (slots >= 0) & (slots < HAND_SLOTS) & (tiles >= 0) & (tiles < NUM_TILES)
+        play_ok = np.zeros_like(rel, dtype=bool)
+        if np.any(in_range):
+            tm_play = tm[..., ACTION_PLAY_CARD][play_m][in_range]
+            sm_sub = sm[play_m][in_range]
+            tlm_sub = tlm[play_m][in_range]
+            idx_r = np.arange(int(in_range.sum()), dtype=np.int64)
+            sl_r = slots[in_range]
+            tl_r = tiles[in_range]
+            play_ok[in_range] = tm_play & sm_sub[idx_r, sl_r] & tlm_sub[idx_r, sl_r, tl_r]
+        legal[play_m] = play_ok
+    return legal
 
 
 def masked_centered_logit_mse(
@@ -881,10 +953,19 @@ def extract_bc_aux_chunks(
         ep_len = len(acts_ep)
         for t0 in range(0, ep_len, sl):
             t1 = min(ep_len, t0 + sl)
-            valid_sl = valid_ep[t0:t1]
+            valid_sl = np.asarray(valid_ep[t0:t1], dtype=bool)
+            acts_sl = np.asarray(acts_ep[t0:t1], dtype=np.int64)
+            if "type_mask" in ep and "slot_mask" in ep and "tile_mask" in ep:
+                legal_sl = actions_legal_mask(
+                    acts_sl,
+                    ep["type_mask"][t0:t1],
+                    ep["slot_mask"][t0:t1],
+                    ep["tile_mask"][t0:t1],
+                )
+                valid_sl = valid_sl & legal_sl
+                acts_sl = np.where(legal_sl, acts_sl, ACTION_WAIT)
             if not np.any(valid_sl[eff_burn_in:]):
                 continue
-            acts_sl = acts_ep[t0:t1]
             is_play_sl = valid_sl & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
             is_spell_play = np.zeros(len(acts_sl), dtype=bool)
             is_bldg_play = np.zeros(len(acts_sl), dtype=bool)
@@ -996,11 +1077,22 @@ def extract_bc_aux_chunks(
                 arr[cur_len:, ..., 0] = True
             chunk[k] = arr
         acts_arr = np.zeros(sl, dtype=np.int64)
-        acts_arr[:cur_len] = ep["actions"][t0:t1]
+        raw_acts_sl = np.asarray(ep["actions"][t0:t1], dtype=np.int64)
+        raw_valid_sl = np.asarray(ep["valid"][t0:t1], dtype=bool)
+        if "type_mask" in ep and "slot_mask" in ep and "tile_mask" in ep:
+            legal_mask_sl = actions_legal_mask(
+                raw_acts_sl,
+                ep["type_mask"][t0:t1],
+                ep["slot_mask"][t0:t1],
+                ep["tile_mask"][t0:t1],
+            )
+            raw_acts_sl = np.where(legal_mask_sl, raw_acts_sl, ACTION_WAIT)
+            raw_valid_sl = raw_valid_sl & legal_mask_sl
+        acts_arr[:cur_len] = raw_acts_sl
         dones_arr = np.ones(sl, dtype=np.float32)
         dones_arr[:cur_len] = ep["dones"][t0:t1]
         valid_arr = np.zeros(sl, dtype=bool)
-        valid_arr[:cur_len] = ep["valid"][t0:t1]
+        valid_arr[:cur_len] = raw_valid_sl
         spell_arr = np.zeros(sl, dtype=bool)
         spell_arr[:cur_len] = is_spell_sl
         wb_arr = np.zeros(sl, dtype=bool)
@@ -1246,9 +1338,15 @@ def collect_spell_micro_drill_aux_chunks(
                     chunk[k][t] = np.asarray(src, dtype=dt)
 
                 a0 = int(ref_pol(cur_obs, cur_mask, rng))
-                acts_arr[t] = a0
+                is_legal = is_action_legal_for_factorized_masks(
+                    a0,
+                    enc_step.type_mask[0],
+                    enc_step.slot_mask[0],
+                    enc_step.tile_mask[0],
+                )
+                acts_arr[t] = a0 if is_legal else ACTION_WAIT
                 dones_arr[t] = 0.0
-                valid_arr[t] = True
+                valid_arr[t] = is_legal
                 last_t = t
 
                 a1 = ACTION_WAIT
@@ -1492,9 +1590,15 @@ def collect_win_filtered_everlight_bc_aux_chunks(
                                         if dt is not None
                                         else np.array(arr, copy=True)
                                     )
-                                buf["actions"].append(fl_act)
+                                is_legal = is_action_legal_for_factorized_masks(
+                                    fl_act,
+                                    enc.type_mask[k_idx],
+                                    enc.slot_mask[k_idx],
+                                    enc.tile_mask[k_idx],
+                                )
+                                buf["actions"].append(fl_act if is_legal else ACTION_WAIT)
                                 buf["dones"].append(0.0)
-                                buf["valid"].append(True)
+                                buf["valid"].append(is_legal)
                         elif use_chain and tick_in_window < max_ch:
                             pass
                         vb.step(full_actions)

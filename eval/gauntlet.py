@@ -240,6 +240,24 @@ def _has_non_pending_fast_chain(
     return False
 
 
+def has_hand_pending_wakeup(
+    prev_pending: np.ndarray,
+    cur_pending: np.ndarray,
+    mask: np.ndarray,
+) -> bool:
+    """Return True if any hand slot transitioned `pending 1 -> 0` and is now legally playable."""
+    cleared = np.asarray(prev_pending, dtype=bool) & (~np.asarray(cur_pending, dtype=bool))
+    if not np.any(cleared):
+        return False
+    for sl in np.flatnonzero(cleared):
+        s_i = int(sl)
+        if 0 <= s_i < HAND_SLOTS and bool(
+            mask[1 + s_i * NUM_TILES : 1 + (s_i + 1) * NUM_TILES].any()
+        ):
+            return True
+    return False
+
+
 class PolicyWrapper:
     """Unified `policy(obs, mask, rng) -> int` wrapper for PyTorch, ONNX, and callable bots."""
 
@@ -718,6 +736,7 @@ def run_gauntlet(
         s = vb.schema
         ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
         ab_slots = min(s.ability_slots, len(ab_cmd_idx))
+        hand_pending_idx = np.asarray(s.header["hand_pending"], dtype=np.int64)
         cand_bind = getattr(candidate, "bind", None)
         if callable(cand_bind):
             cand_bind(vb)
@@ -764,11 +783,15 @@ def run_gauntlet(
                 tick_in_window = 0
                 cand_chain_count = 0
                 cand_last_non_wait = False
+                prev_hand_pending = np.zeros(HAND_SLOTS, dtype=bool)
                 while not vb.dones[0]:
                     opp_seat = 1 - cand_seat
                     if tick_in_window == 0:
                         cand_chain_count = 0
                         cand_last_non_wait = False
+                        prev_hand_pending = (
+                            vb.observations[0, cand_seat, hand_pending_idx] > 0
+                        )
                         a_opp = int(
                             opp_pol(vb.observations[0, opp_seat], vb.masks[0, opp_seat], rng1)
                         )
@@ -780,7 +803,15 @@ def run_gauntlet(
                             cand_chain_count = 1
                     else:
                         a_opp = ACTION_WAIT
-                        if (
+                        cur_hp = vb.observations[0, cand_seat, hand_pending_idx] > 0
+                        pending_wake = (
+                            use_chain
+                            and cand_chain_count < max_ch
+                            and has_hand_pending_wakeup(
+                                prev_hand_pending, cur_hp, vb.masks[0, cand_seat]
+                            )
+                        )
+                        chain_wake = (
                             use_chain
                             and cand_last_non_wait
                             and cand_chain_count < max_ch
@@ -790,7 +821,9 @@ def run_gauntlet(
                                 ab_cmd_idx,
                                 ab_slots,
                             )
-                        ):
+                        )
+                        prev_hand_pending = cur_hp
+                        if pending_wake or chain_wake:
                             a_cand = int(
                                 candidate(
                                     vb.observations[0, cand_seat], vb.masks[0, cand_seat], rng0
@@ -798,8 +831,11 @@ def run_gauntlet(
                             )
                             if a_cand != ACTION_WAIT:
                                 cand_chain_count += 1
+                                cand_last_non_wait = True
                             else:
                                 cand_last_non_wait = False
+                                if pending_wake:
+                                    cand_chain_count += 1
                         else:
                             a_cand = ACTION_WAIT
                             cand_last_non_wait = False
@@ -925,6 +961,8 @@ def run_fast_det_eval(
     micro_penalty: float = 0.0,
     wait10_penalty_threshold: float = 0.02,
     wait10_penalty: float = 0.0,
+    wait10_min_clean_samples: int = 20,
+    wait10_unconditional_threshold: float = 0.005,
     raw_everlight_model: DilatedResNetGRU | None = None,
     everlight_temp_eval: float = 0.0,
     install: str | Path | None = None,
@@ -981,6 +1019,7 @@ def run_fast_det_eval(
     wait10_total = 0
     wait10_clean_count = 0
     wait10_clean_total = 0
+    eval_decision_steps = 0
     wr_el_raw = 0.0
     wr_el_t05 = 0.0
 
@@ -1003,6 +1042,7 @@ def run_fast_det_eval(
             ab_cmd_idx = np.asarray(s.header["ability_command_ticks"], dtype=np.int64)
             ab_slots = min(s.ability_slots, len(ab_cmd_idx))
             hand_card_idx = np.asarray(s.header["hand_card"], dtype=np.int64)
+            hand_pending_idx = np.asarray(s.header["hand_pending"], dtype=np.int64)
             elixir_idx = s.header["elixir"][0]
             elixir_scale = float(s.scales.get("elixir_scale", 10_000))
             pending_count_idx = s.header["pending_count"][0]
@@ -1022,6 +1062,7 @@ def run_fast_det_eval(
                 temperature: float = 0.0,
             ) -> float:
                 nonlocal wait10_count, wait10_total, wait10_clean_count, wait10_clean_total
+                nonlocal eval_decision_steps
                 opp_bind = getattr(opp_pol_v, "bind", None)
                 if callable(opp_bind):
                     opp_bind(vb)
@@ -1085,6 +1126,7 @@ def run_fast_det_eval(
                     tick_in_window = 0
                     cand_chain_cnt = np.zeros(batch_envs, dtype=np.int32)
                     cand_last_nw = np.zeros(batch_envs, dtype=bool)
+                    prev_hand_pending = np.zeros((batch_envs, HAND_SLOTS), dtype=bool)
 
                     fl_adapters: dict[int, Any] = {}
                     if is_el:
@@ -1193,7 +1235,11 @@ def run_fast_det_eval(
                                     act_i = int(acts[k_idx])
                                     c_seat = int(cand_seats[i])
                                     full_actions[i, c_seat] = act_i
+                                    prev_hand_pending[i] = (
+                                        vb.observations[i, c_seat, hand_pending_idx] > 0
+                                    )
                                     if track_w10:
+                                        eval_decision_steps += 1
                                         elx_v = (
                                             float(vb.observations[i, c_seat, elixir_idx])
                                             / elixir_scale
@@ -1227,10 +1273,21 @@ def run_fast_det_eval(
                                         cand_chain_cnt[i] = 1
                             else:
                                 chain_list: list[int] = []
+                                wake_by_pending: set[int] = set()
                                 if use_chain:
                                     for i in active:
                                         c_seat = int(cand_seats[i])
-                                        if (
+                                        cur_hp = (
+                                            vb.observations[i, c_seat, hand_pending_idx] > 0
+                                        )
+                                        pending_wake = cand_chain_cnt[i] < max_ch and (
+                                            has_hand_pending_wakeup(
+                                                prev_hand_pending[i],
+                                                cur_hp,
+                                                vb.masks[i, c_seat],
+                                            )
+                                        )
+                                        chain_wake = (
                                             cand_last_nw[i]
                                             and cand_chain_cnt[i] < max_ch
                                             and _has_non_pending_fast_chain(
@@ -1239,8 +1296,12 @@ def run_fast_det_eval(
                                                 ab_cmd_idx,
                                                 ab_slots,
                                             )
-                                        ):
+                                        )
+                                        prev_hand_pending[i] = cur_hp
+                                        if pending_wake or chain_wake:
                                             chain_list.append(int(i))
+                                            if pending_wake:
+                                                wake_by_pending.add(int(i))
                                         else:
                                             cand_last_nw[i] = False
                                 if chain_list:
@@ -1288,14 +1349,20 @@ def run_fast_det_eval(
                                                     hog_card_counts[cname] += 1
                                         if act_i != ACTION_WAIT:
                                             cand_chain_cnt[i] += 1
+                                            cand_last_nw[i] = True
                                         else:
                                             cand_last_nw[i] = False
+                                            if int(i) in wake_by_pending:
+                                                cand_chain_cnt[i] += 1
 
                             vb.step(full_actions)
                             tick_in_window = (tick_in_window + 1) % sub_steps
                             for i in active:
                                 if bool(vb.dones[i]):
                                     done_ep[i] = True
+                                    cand_last_nw[i] = False
+                                    cand_chain_cnt[i] = 0
+                                    prev_hand_pending[i] = False
                                     if int(vb.infos[i, winner_idx]) == int(cand_seats[i]):
                                         wins_v += 1
                                     if is_el:
@@ -1414,11 +1481,19 @@ def run_fast_det_eval(
         if wait10_clean_total > 0
         else 0.0
     )
-    if (
-        float(wait10_penalty) > 0.0
-        and wait10_clean_total > 0
-        and wait10_clean_rate > float(wait10_penalty_threshold)
-    ):
+    wait10_uncond_rate = (
+        float(wait10_clean_count) / float(max(1, eval_decision_steps))
+        if eval_decision_steps > 0
+        else 0.0
+    )
+    min_cln_n = max(1, int(wait10_min_clean_samples))
+    uncond_thr = float(wait10_unconditional_threshold)
+    wait10_triggered = (
+        wait10_clean_total >= min_cln_n and wait10_clean_rate > float(wait10_penalty_threshold)
+    ) or (
+        uncond_thr > 0.0 and eval_decision_steps > 0 and wait10_uncond_rate > uncond_thr
+    )
+    if float(wait10_penalty) > 0.0 and wait10_triggered:
         composite_score -= float(wait10_penalty)
 
     return {
@@ -1434,6 +1509,9 @@ def run_fast_det_eval(
         "det_wait10_clean_rate": wait10_clean_rate,
         "det_wait10_clean_count": float(wait10_clean_count),
         "det_wait10_clean_total": float(wait10_clean_total),
+        "det_eval_decision_steps": float(eval_decision_steps),
+        "det_wait10_uncond_rate": wait10_uncond_rate,
+        "det_wait10_triggered": 1.0 if wait10_triggered else 0.0,
         "det_min_wr": min(wr_s, wr_t),
         "det_mean_wr": 0.5 * (wr_s + wr_t),
         "det_micro_pass_rate": micro_pass_rate,

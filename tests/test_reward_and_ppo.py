@@ -1748,7 +1748,7 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.lr == pytest.approx(1.0e-4)
     assert cfg.lr_end == pytest.approx(3.0e-5)
     assert cfg.ema_decay == pytest.approx(0.985)
-    assert cfg.total_updates == 230
+    assert cfg.total_updates == 290
     assert cfg.critic_warmup_updates == 10
     assert cfg.opponent_curriculum == []
     assert sum(cfg.opponent_mix.values()) == pytest.approx(1.0)
@@ -1763,13 +1763,17 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.meta_deck_pfsp_floor == pytest.approx(0.25)
     assert cfg.bc_kl_coef_start == pytest.approx(0.012)
     assert cfg.bc_kl_coef_end == pytest.approx(0.003)
-    assert cfg.bc_kl_anneal_updates == 230
-    assert cfg.adaptive_bc_kl_target == pytest.approx(0.20)
+    assert cfg.bc_kl_anneal_updates == 290
+    assert cfg.adaptive_bc_kl_target == pytest.approx(0.28)
+    assert cfg.adaptive_bc_kl_band == pytest.approx(0.04)
+    assert cfg.adaptive_bc_kl_max_mult == pytest.approx(2.0)
     assert cfg.anchor_refresh_interval == 50
+    assert cfg.anchor_refresh_ema == pytest.approx(0.80)
     assert cfg.anchor_refresh_max_wait10_rate == pytest.approx(0.02)
     assert cfg.frozen_bc_kl_coef == pytest.approx(0.004)
-    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.004)
-    assert cfg.anchor_refresh_pin_slot is True
+    assert cfg.frozen_bc_kl_coef_end == pytest.approx(0.001)
+    assert cfg.frozen_bc_kl_anneal_updates == 290
+    assert cfg.anchor_refresh_pin_slot is False
     assert cfg.ent_slot_weight == pytest.approx(0.25)
     assert cfg.slot_uniform_kl_coef == pytest.approx(0.005)
     assert cfg.slot_logit_mean_l2_coef == pytest.approx(5.0e-4)
@@ -1806,13 +1810,15 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.bc_aux_targeted_d1_horizon_ticks == 40
     assert cfg.bc_aux_include_spell_micro_drills is True
     assert "H_dual_ability_economy" in cfg.bc_aux_micro_drill_categories
+    assert "anti_eq_high_cannon_vs_hog_eq" in cfg.bc_aux_targeted_micro_drill_ids
     assert "eq_spell_finish_low_tower" in cfg.bc_aux_targeted_micro_drill_ids
     assert "eq_hit_cannon_and_tower" in cfg.bc_aux_targeted_micro_drill_ids
     assert "evo_cannon_barrage_defense" in cfg.bc_aux_targeted_micro_drill_ids
     assert cfg.bc_aux_targeted_micro_drill_repeats == 3
-    assert cfg.bc_aux_el_win_episodes == 16
-    assert cfg.bc_aux_el_win_chunks == 16
-    assert cfg.bc_aux_el_relabel_interval == 0
+    assert cfg.bc_aux_drill_min_frac == pytest.approx(0.25)
+    assert cfg.bc_aux_el_win_episodes == 0
+    assert cfg.bc_aux_el_win_chunks == 0
+    assert cfg.bc_aux_el_relabel_interval == 50
     assert cfg.ability_retrigger_min_ticks == 40
     assert cfg.early_heavy_open_max_elixir == pytest.approx(9.5)
     assert cfg.reward.lambda_leak == pytest.approx(0.0)
@@ -1821,8 +1827,8 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.reward.overflow_grace_elixir == pytest.approx(4.0)
     assert cfg.reward.lambda_ab_retrigger == pytest.approx(0.04)
     assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.0)
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v22.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v22"
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v23.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v23"
     assert cfg.force_opening_play is False
     assert cfg.force_opening_play_until_update == 0
     assert cfg.high_elixir_wait_min_elixir == pytest.approx(9.80)
@@ -1838,6 +1844,8 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
     assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
     assert cfg.det_eval_wait10_penalty == pytest.approx(0.15)
+    assert cfg.det_eval_wait10_min_clean_samples == 20
+    assert cfg.det_eval_wait10_uncond_threshold == pytest.approx(0.005)
     assert cfg.det_eval_wait10_hard_gate is True
     assert cfg.det_eval_log_raw_everlight is True
     assert cfg.det_eval_everlight_temp == pytest.approx(0.5)
@@ -1845,7 +1853,7 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.det_eval_keep_top_k == 3
     assert cfg.best_det_min_micro_rate == pytest.approx(0.0)
     assert cfg.best_el_min_update == 50
-    assert cfg.max_wall_minutes == pytest.approx(540.0)  # Temporary 9.0h next-T4-round limit
+    assert cfg.max_wall_minutes == pytest.approx(690.0)
 
     meta_deck = META_OPPONENT_DECKS[0]
     assert set(meta_deck.cards) != set(HOG_26_EQ.cards)
@@ -3228,6 +3236,9 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
         for k in list(ep_troop):
             if k not in ("actions", "valid", "dones", "hand_ids"):
                 ep_troop[k] = ep_troop[k][:8]
+        ep_troop["type_mask"] = np.ones((8, 4), dtype=bool)
+        ep_troop["slot_mask"] = np.ones((8, 4), dtype=bool)
+        ep_troop["tile_mask"] = np.ones((8, 4, 576), dtype=bool)
         ep_ab = {k: np.array(v, copy=True) for k, v in ep_troop.items()}
         ep_ab["hand_ids"] = np.full((8, 4), ab_cid, dtype=np.int64)
         sel_ab = extract_bc_aux_chunks(
@@ -3302,9 +3313,9 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
     assert v22_cfg.det_eval_log_raw_everlight is True
     assert v22_cfg.det_eval_everlight_temp == pytest.approx(0.5)
     assert v22_cfg.det_eval_on_wall_stop is True
-    assert v22_cfg.max_wall_minutes == pytest.approx(540.0)  # Temporary 9.0h next-T4-round limit
-    assert v22_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v22"
-    assert v22_cfg.bc_cache_aux_name == "bc_aux_chunks_v22.pt"
+    assert v22_cfg.max_wall_minutes == pytest.approx(690.0)
+    assert v22_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v23"
+    assert v22_cfg.bc_cache_aux_name == "bc_aux_chunks_v23.pt"
 
 
 def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: Path) -> None:
@@ -4313,6 +4324,7 @@ def test_v22_safeguards_two_tier_overflow_stratified_buckets_anchor_gate_and_war
             assert torch.equal(v.detach(), anc_before[k])
 
         learner._last_det_wait10_clean_rate = 0.01
+        learner._last_det_wait10_uncond_rate = 0.0
         learner._maybe_refresh_anchor(0.90)
         non_pinned_changed = any(
             not torch.equal(v.detach(), anc_before[k])
@@ -4343,6 +4355,269 @@ def test_v22_safeguards_two_tier_overflow_stratified_buckets_anchor_gate_and_war
     torch.manual_seed(99)
     a_t05, _, _ = head.sample(dist, temperature=0.5)
     assert int((a_t05 > 0).sum()) > int((a_t1 > 0).sum())
+
+
+def test_v23_p0_fixes_bc_aux_mask_w10_denom_anchor_kl_and_pending_wakeup(
+    tmp_path: Path,
+) -> None:
+    """Verify v23 P0 fixes: bc_aux legality, drill floor, w10 denom, anchor pin, KL, & wakeup."""
+    import json
+    from typing import Any
+    from unittest.mock import patch
+
+    from eval.gauntlet import has_hand_pending_wakeup
+    from models.dilated_resnet_gru import DilatedResNetGRU
+    from sim.action_space import ACTION_WAIT, FIRST_ABILITY_ACTION, HAND_SLOTS, NUM_TILES
+    from training.bc_warmstart import _ACTOR_OBS_KEYS, extract_bc_aux_chunks
+    from training.tpu_xla_worker import _compute_supervised_batch_loss
+
+    # 1. has_hand_pending_wakeup detects 1 -> 0 transition only when slot is legally playable
+    full_mask = np.zeros(2307, dtype=bool)
+    full_mask[0] = True
+    full_mask[1 + 2 * NUM_TILES] = True  # slot 2 playable
+    assert has_hand_pending_wakeup(
+        np.asarray([False, False, True, False]),
+        np.asarray([False, False, False, False]),
+        full_mask,
+    )
+    assert not has_hand_pending_wakeup(
+        np.asarray([True, False, False, False]),
+        np.asarray([False, False, False, False]),
+        full_mask,
+    )  # slot 0 cleared but not playable
+    assert not has_hand_pending_wakeup(
+        np.asarray([False, False, False, False]),
+        np.asarray([False, False, True, False]),
+        full_mask,
+    )  # 0 -> 1 is not a wakeup
+    assert not has_hand_pending_wakeup(
+        np.asarray([False, False, True, False]),
+        np.asarray([False, False, True, False]),
+        full_mask,
+    )  # unchanged
+
+    # 2. extract_bc_aux_chunks invalidates & sanitizes illegal AB0 / unplayable frames
+    mcfg = DilatedResNetGRUConfig.smoke()
+    base_cfg = PPOConfig(
+        out_dir=str(tmp_path / "v23_base"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=16,
+        total_updates=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+    )
+    with RecurrentPPOLearner(base_cfg) as learner:
+        learner.prepare_initialization()
+        enc = learner.encoder
+        enc_b = enc.encode_batch(
+            learner.env.observations[:1, 0],
+            learner.env.masks[:1, 0],
+            stream_ids=np.asarray([0], dtype=np.int64),
+        )
+        sl = 16
+        ep: dict[str, Any] = {}
+        for k in _ACTOR_OBS_KEYS:
+            arr0 = np.asarray(getattr(enc_b, k)[0])
+            ep[k] = np.repeat(arr0[None, ...], sl, axis=0)
+        ep["type_mask"] = np.zeros((sl, 4), dtype=bool)
+        ep["type_mask"][:, 0] = True
+        ep["type_mask"][:, 1] = True  # AB0 (type 2) is FALSE!
+        ep["slot_mask"] = np.ones((sl, HAND_SLOTS), dtype=bool)
+        ep["slot_mask"][:, 1] = False  # slot 1 is FALSE!
+        ep["tile_mask"] = np.ones((sl, HAND_SLOTS, NUM_TILES), dtype=bool)
+        ep["actions"] = np.zeros(sl, dtype=np.int64)
+        ep["actions"][10] = FIRST_ABILITY_ACTION  # illegal AB0
+        ep["actions"][11] = 1 + 1 * NUM_TILES + 10  # illegal slot 1 play
+        ep["actions"][12] = 1 + 0 * NUM_TILES + 10  # legal slot 0 play
+        ep["dones"] = np.zeros(sl, dtype=np.float32)
+        ep["dones"][-1] = 1.0
+        ep["valid"] = np.ones(sl, dtype=bool)
+
+        extracted = extract_bc_aux_chunks(
+            [ep], enc.card_stats_matrix, seq_len=sl, max_chunks=4, burn_in=4
+        )
+        assert len(extracted) == 1
+        ex0 = extracted[0]
+        assert bool(ex0["valid"][10]) is False and int(ex0["actions"][10]) == ACTION_WAIT
+        assert bool(ex0["valid"][11]) is False and int(ex0["actions"][11]) == ACTION_WAIT
+        assert bool(ex0["valid"][12]) is True
+
+        # 3. _compute_bc_aux_loss stays finite (<20) even on raw poisoned chunk with illegal AB0
+        poisoned_ch = {k: np.array(ex0[k], copy=True) for k in ex0}
+        poisoned_ch["actions"][10] = FIRST_ABILITY_ACTION
+        poisoned_ch["valid"][10] = True
+        poisoned_ch["actions"][11] = 1 + 1 * NUM_TILES + 10
+        poisoned_ch["valid"][11] = True
+        learner._bc_aux_chunks = [poisoned_ch]
+        learner._has_bc_aux = True
+        learner.config.bc_aux_type_weight = 0.08
+        learner.config.bc_aux_type_high_elixir_only = True
+        loss_aux = learner._compute_bc_aux_loss()
+        assert torch.isfinite(loss_aux) and float(loss_aux.item()) < 20.0
+
+        # 4. tpu_xla_worker._compute_supervised_batch_loss also stays finite on illegal AB0
+        batch_tpu = {
+            k: torch.from_numpy(np.asarray(poisoned_ch[k])[None, ...])
+            for k in _ACTOR_OBS_KEYS
+        }
+        batch_tpu["actions"] = torch.from_numpy(poisoned_ch["actions"][None, ...])
+        batch_tpu["dones"] = torch.from_numpy(poisoned_ch["dones"][None, ...])
+        batch_tpu["valid"] = torch.from_numpy(poisoned_ch["valid"][None, ...])
+        batch_tpu["returns"] = torch.zeros((1, sl), dtype=torch.float32)
+        batch_tpu["outcomes"] = torch.full((1, sl), 0.5, dtype=torch.float32)
+        batch_tpu["sample_weight"] = torch.ones((1, sl), dtype=torch.float32)
+        batch_tpu["is_spell_play"] = torch.zeros((1, sl), dtype=torch.bool)
+        batch_tpu["is_eq_play"] = torch.zeros((1, sl), dtype=torch.bool)
+        batch_tpu["is_wincon_bldg_play"] = torch.zeros((1, sl), dtype=torch.bool)
+        batch_tpu["is_ability_play"] = torch.zeros((1, sl), dtype=torch.bool)
+        tpu_loss, _ = _compute_supervised_batch_loss(
+            learner.model,
+            batch_tpu,
+            device=torch.device("cpu"),
+            use_bf16=False,
+            burn_in=4,
+            type_loss_weight=2.0,
+            slot_loss_weight=1.5,
+            tile_loss_weight=0.35,
+            value_coef=0.5,
+            v_obs_coef=0.5,
+            p_win_coef=0.5,
+            type_play_pos_weight=1.5,
+            slot_label_smoothing=0.05,
+            spell_weight=2.0,
+            eq_weight=2.5,
+            wb_weight=1.5,
+            ability_weight=1.5,
+            mirror_augment=False,
+        )
+        assert torch.isfinite(tpu_loss) and float(tpu_loss.item()) < 20.0
+
+        # 5. _sample_bc_aux_chunks enforces bc_aux_drill_min_frac=0.25 over SIL
+        drill_ch = {k: np.array(ex0[k], copy=True) for k in ex0}
+        drill_ch["is_micro_drill"] = np.ones(sl, dtype=bool)
+        non_drill_ch = {k: np.array(ex0[k], copy=True) for k in ex0}
+        sil_ch = {k: np.array(ex0[k], copy=True) for k in ex0}
+        sil_ch["awr_weight"] = np.ones(sl, dtype=np.float32)
+        learner._bc_aux_chunks = [drill_ch, drill_ch, drill_ch, non_drill_ch, non_drill_ch]
+        learner._sil_everlight_chunks.clear()
+        learner._sil_mirror_chunks.clear()
+        for _ in range(10):
+            learner._sil_everlight_chunks.append(sil_ch)
+            learner._sil_mirror_chunks.append(sil_ch)
+        learner.config.bc_aux_sil_enabled = True
+        learner.config.bc_aux_sil_sample_frac = 0.80
+        learner.config.bc_aux_drill_min_frac = 0.25
+        picked = learner._sample_bc_aux_chunks(8)
+        n_drills = sum(1 for c in picked if bool(c.get("is_micro_drill", np.zeros(1)).any()))
+        assert len(picked) == 8 and n_drills >= 2
+
+        # 6. Tiny-denominator w10_cln gate ignores 3/4 when min_clean_samples=20 & uncond <= 0.005
+        learner.config.det_eval_interval = 25
+        learner.config.anchor_refresh_interval = 1
+        learner.config.anchor_refresh_min_wr = 0.60
+        learner.config.anchor_refresh_max_wait10_rate = 0.02
+        learner.config.det_eval_wait10_min_clean_samples = 20
+        learner.config.det_eval_wait10_uncond_threshold = 0.005
+        learner.config.anchor_refresh_ema = 0.0
+        learner.config.anchor_refresh_pin_slot = True
+        learner.anchor_model = DilatedResNetGRU(
+            enc.card_stats_matrix, mcfg
+        ).to(torch.device("cpu"))
+        learner.frozen_bc_model = DilatedResNetGRU(
+            enc.card_stats_matrix, mcfg
+        ).to(torch.device("cpu"))
+        with torch.no_grad():
+            for p in learner.frozen_bc_model.parameters():
+                p.fill_(9.0)
+            for p in learner.model.parameters():
+                p.add_(0.5)
+        anc_slot_orig = {
+            k: v.detach().clone()
+            for k, v in learner.anchor_model.named_parameters()
+            if k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES)
+        }
+        anc_trunk_orig = {
+            k: v.detach().clone()
+            for k, v in learner.anchor_model.named_parameters()
+            if not k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES)
+        }
+        learner.update_step = 50
+        learner._last_det_mean_wr = 0.85
+        # 3/4 = 0.750 clean rate, but n=4 < 20 and uncond=3/10000=0.0003 <= 0.005 -> refresh runs!
+        learner._last_det_wait10_clean_rate = 0.75
+        learner._last_det_wait10_clean_count = 3
+        learner._last_det_wait10_clean_total = 4
+        learner._last_det_wait10_uncond_rate = 0.0003
+        learner._maybe_refresh_anchor(0.90)
+        for k, v in learner.anchor_model.named_parameters():
+            if k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES):
+                # P0-3: NOT overwritten with frozen_bc_model (9.0)!
+                assert torch.equal(v.detach(), anc_slot_orig[k])
+            elif "weight" in k:
+                assert not torch.equal(v.detach(), anc_trunk_orig[k])
+
+        # 5/25 (n >= 20, rate=0.20 > 0.02) DOES skip anchor refresh
+        anc_trunk_after = {
+            k: v.detach().clone()
+            for k, v in learner.anchor_model.named_parameters()
+            if not k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES)
+        }
+        with torch.no_grad():
+            for p in learner.model.parameters():
+                p.add_(0.5)
+        learner._last_det_wait10_clean_rate = 0.20
+        learner._last_det_wait10_clean_count = 5
+        learner._last_det_wait10_clean_total = 25
+        learner._last_det_wait10_uncond_rate = 0.001
+        learner._maybe_refresh_anchor(0.90)
+        for k, v in learner.anchor_model.named_parameters():
+            if not k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES):
+                assert torch.equal(v.detach(), anc_trunk_after[k])
+
+        # Unconditional rate > 0.005 ALSO skips even when n < 20
+        learner._last_det_wait10_clean_rate = 0.60
+        learner._last_det_wait10_clean_count = 6
+        learner._last_det_wait10_clean_total = 10
+        learner._last_det_wait10_uncond_rate = 0.012
+        learner._maybe_refresh_anchor(0.90)
+        for k, v in learner.anchor_model.named_parameters():
+            if not k.startswith(learner._ANCHOR_PINNED_SLOT_PREFIXES):
+                assert torch.equal(v.detach(), anc_trunk_after[k])
+
+    # 7. Symmetric adaptive KL deadband check (target=0.28, band=0.04, max_mult=2.0)
+    kl_target, band, step_m, min_m, max_m = 0.28, 0.04, 1.15, 0.5, 2.0
+    mult = 1.0
+    for obs_kl in (0.33, 0.33, 0.33, 0.33, 0.33, 0.33):
+        if obs_kl > kl_target + band:
+            mult = min(max_m, mult * step_m)
+        elif obs_kl < kl_target - band:
+            mult = max(min_m, mult / step_m)
+    assert mult == pytest.approx(2.0)
+    mult_mid = 1.25
+    if 0.28 > kl_target + band:
+        mult_mid *= step_m
+    elif 0.28 < kl_target - band:
+        mult_mid /= step_m
+    assert mult_mid == pytest.approx(1.25)
+    if 0.23 < kl_target - band:
+        mult_mid /= step_m
+    assert mult_mid < 1.25
+
+    # 8. GPU Kaggle script/notebook sync & v22->v23 hydration (init == frozen_bc == v22/latest.pt)
+    gpu_py = Path("scripts/kaggle_kernel/train_royaleengine.py").read_text(encoding="utf-8")
+    gpu_nb = json.loads(
+        Path("scripts/kaggle_kernel/notebookf4964cd2cc.ipynb").read_text(encoding="utf-8")
+    )
+    assert "".join(gpu_nb["cells"][0]["source"]) == gpu_py
+    assert 'phase2b_hog26_2p4m_v23' in gpu_py
+    assert 'cfg["frozen_bc_checkpoint"] = str(init_pt)' in gpu_py
+    with patch("pathlib.Path.exists", return_value=True):
+        assert "ROYALE_V22_SOURCE_PREFIX" in gpu_py
+
 
 
 

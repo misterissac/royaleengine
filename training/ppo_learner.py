@@ -21,6 +21,7 @@ import yaml
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
+from eval.gauntlet import has_hand_pending_wakeup
 from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
 from features.encoder import (
     ENCODER_VERSION,
@@ -39,6 +40,8 @@ from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
 from sim.action_space import (
+    ACTION_ABILITY_0,
+    ACTION_ABILITY_1,
     ACTION_PLAY_CARD,
     ACTION_WAIT,
     ARENA_COLS,
@@ -185,6 +188,7 @@ class PPOConfig:
     bc_kl_coef_end: float = 0.015
     bc_kl_anneal_updates: int = 400
     adaptive_bc_kl_target: float = 0.0
+    adaptive_bc_kl_band: float = 0.04
     adaptive_bc_kl_min_mult: float = 0.5
     adaptive_bc_kl_max_mult: float = 4.0
     adaptive_bc_kl_step: float = 1.15
@@ -215,6 +219,7 @@ class PPOConfig:
     bc_aux_type_min_elixir: float = 0.90
     bc_aux_tile_weight: float = 0.2
     bc_aux_burn_in: int = 8
+    bc_aux_drill_min_frac: float = 0.0
     bc_aux_chunks_path: str = ""
     bc_aux_targeted_d0_episodes: int = 0
     bc_aux_targeted_d0_chunks: int = 0
@@ -331,6 +336,8 @@ class PPOConfig:
     det_eval_micro_penalty: float = 0.0
     det_eval_wait10_penalty_threshold: float = 0.02
     det_eval_wait10_penalty: float = 0.0
+    det_eval_wait10_min_clean_samples: int = 20
+    det_eval_wait10_uncond_threshold: float = 0.005
     det_eval_wait10_hard_gate: bool = False
     det_eval_log_raw_everlight: bool = False
     det_eval_everlight_temp: float = 0.0
@@ -1418,7 +1425,13 @@ class RecurrentPPOLearner:
         self._last_det_wr_everlight_raw: float = 0.0
         self._last_det_wr_everlight_t05: float = 0.0
         self._last_det_wait10_rate: float = 0.0
+        self._last_det_wait10_count: int = 0
+        self._last_det_wait10_total: int = 0
         self._last_det_wait10_clean_rate: float = 0.0
+        self._last_det_wait10_clean_count: int = 0
+        self._last_det_wait10_clean_total: int = -1
+        self._last_det_wait10_uncond_rate: float = 0.0
+        self._last_det_wait10_triggered: bool = False
         self._last_det_min_wr: float = 0.0
         self._last_det_mean_wr: float = 0.0
         self._last_det_micro_pass_rate: float = 0.0
@@ -2418,23 +2431,33 @@ class RecurrentPPOLearner:
             if self._last_det_mean_wr < float(self.config.anchor_refresh_min_wr):
                 return
             max_w10 = float(self.config.anchor_refresh_max_wait10_rate)
-            if max_w10 >= 0.0 and self._last_det_wait10_clean_rate > max_w10:
-                if self.is_main_process:
-                    print(
-                        f"[ANCHOR_REFRESH_SKIP] upd={self.update_step} "
-                        f"w10_cln={self._last_det_wait10_clean_rate:.3f} > max={max_w10:.3f}",
-                        flush=True,
+            if max_w10 >= 0.0:
+                if self._last_det_wait10_clean_total < 0:
+                    w10_fail = self._last_det_wait10_clean_rate > max_w10
+                else:
+                    min_n = max(1, int(self.config.det_eval_wait10_min_clean_samples))
+                    unc_thr = float(self.config.det_eval_wait10_uncond_threshold)
+                    w10_fail = (
+                        self._last_det_wait10_clean_total >= min_n
+                        and self._last_det_wait10_clean_rate > max_w10
+                    ) or (
+                        unc_thr > 0.0 and self._last_det_wait10_uncond_rate > unc_thr
                     )
-                return
+                if w10_fail:
+                    if self.is_main_process:
+                        print(
+                            f"[ANCHOR_REFRESH_SKIP] upd={self.update_step} "
+                            f"w10_cln={self._last_det_wait10_clean_rate:.3f}"
+                            f"({self._last_det_wait10_clean_count}/"
+                            f"{max(0, self._last_det_wait10_clean_total)}) "
+                            f"unc={self._last_det_wait10_uncond_rate:.4f} > max={max_w10:.3f}",
+                            flush=True,
+                        )
+                    return
         elif wr100_scripted < float(self.config.anchor_refresh_min_wr):
             return
         ema = float(np.clip(self.config.anchor_refresh_ema, 0.0, 1.0))
         pin_slot = bool(self.config.anchor_refresh_pin_slot)
-        frozen_params = (
-            dict(self.frozen_bc_model.named_parameters())
-            if pin_slot and self.frozen_bc_model is not None
-            else None
-        )
         with torch.no_grad():
             for (name, p_anc), (_, p_cur) in zip(
                 self.anchor_model.named_parameters(),
@@ -2442,8 +2465,6 @@ class RecurrentPPOLearner:
                 strict=True,
             ):
                 if pin_slot and name.startswith(self._ANCHOR_PINNED_SLOT_PREFIXES):
-                    if frozen_params is not None and name in frozen_params:
-                        p_anc.data.copy_(frozen_params[name].data)
                     continue
                 p_anc.data.mul_(ema).add_((1.0 - ema) * p_cur.data)
         if self.is_main_process:
@@ -2958,19 +2979,60 @@ class RecurrentPPOLearner:
         self._refresh_el_relabel_bc_aux(save_and_sync=True)
 
     def _sample_bc_aux_chunks(self, b_aux: int) -> list[dict[str, np.ndarray]]:
-        """Sample up to `b_aux` chunks across static `d1` and online SIL pools."""
+        """Sample up to `b_aux` chunks across static `d1`/drill and online SIL pools."""
         static_pool = self._bc_aux_chunks
-        if not bool(self.config.bc_aux_sil_enabled) or (
-            not self._sil_everlight_chunks and not self._sil_mirror_chunks
-        ):
-            chosen = self.rng.choice(len(static_pool), size=b_aux, replace=False)
-            return [static_pool[int(ci)] for ci in chosen]
+        drill_min_frac = float(np.clip(self.config.bc_aux_drill_min_frac, 0.0, 1.0))
+        drill_pool = [
+            ch
+            for ch in static_pool
+            if "is_micro_drill" in ch and bool(np.asarray(ch["is_micro_drill"]).any())
+        ]
+        non_drill_static = (
+            [
+                ch
+                for ch in static_pool
+                if not ("is_micro_drill" in ch and bool(np.asarray(ch["is_micro_drill"]).any()))
+            ]
+            if drill_min_frac > 0.0 and drill_pool
+            else static_pool
+        )
+
+        sampled: list[dict[str, np.ndarray]] = []
+        unused_drill: list[dict[str, np.ndarray]] = []
+        if drill_min_frac > 0.0 and drill_pool:
+            n_drill = min(len(drill_pool), max(1, int(math.ceil(drill_min_frac * float(b_aux)))))
+            d_idxs = self.rng.choice(len(drill_pool), size=n_drill, replace=False)
+            d_set = {int(ci) for ci in d_idxs}
+            sampled.extend(drill_pool[int(ci)] for ci in d_idxs)
+            unused_drill = [drill_pool[i] for i in range(len(drill_pool)) if i not in d_set]
+
+        rem_budget = max(0, int(b_aux) - len(sampled))
+        if rem_budget <= 0:
+            return sampled
+
+        use_sil = bool(self.config.bc_aux_sil_enabled) and (
+            bool(self._sil_everlight_chunks) or bool(self._sil_mirror_chunks)
+        )
+        if not use_sil:
+            take_s = min(rem_budget, len(non_drill_static))
+            if take_s > 0:
+                chosen = self.rng.choice(len(non_drill_static), size=take_s, replace=False)
+                sampled.extend(non_drill_static[int(ci)] for ci in chosen)
+            if len(sampled) < b_aux and unused_drill:
+                take_u = min(b_aux - len(sampled), len(unused_drill))
+                u_idxs = self.rng.choice(len(unused_drill), size=take_u, replace=False)
+                sampled.extend(unused_drill[int(ci)] for ci in u_idxs)
+            return sampled
 
         el_pool = list(self._sil_everlight_chunks)
         mir_pool = list(self._sil_mirror_chunks)
         sil_frac = float(np.clip(self.config.bc_aux_sil_sample_frac, 0.0, 1.0))
-        n_sil_target = b_aux if not static_pool else int(round(sil_frac * float(b_aux)))
-        n_sil_target = max(0, min(b_aux, n_sil_target))
+        n_sil_target = (
+            rem_budget
+            if not non_drill_static
+            else min(rem_budget, int(round(sil_frac * float(b_aux))))
+        )
+        n_sil_target = max(0, min(rem_budget, n_sil_target))
 
         el_frac = float(np.clip(self.config.bc_aux_sil_everlight_frac, 0.0, 1.0))
         if el_pool and mir_pool:
@@ -2985,8 +3047,8 @@ class RecurrentPPOLearner:
             n_el = 0
             n_mir = min(len(mir_pool), n_sil_target)
 
-        n_static = min(len(static_pool), b_aux - (n_el + n_mir))
-        rem = b_aux - (n_el + n_mir + n_static)
+        n_static = min(len(non_drill_static), rem_budget - (n_el + n_mir))
+        rem = rem_budget - (n_el + n_mir + n_static)
         if rem > 0 and n_el < len(el_pool):
             add = min(rem, len(el_pool) - n_el)
             n_el += add
@@ -2995,18 +3057,17 @@ class RecurrentPPOLearner:
             add = min(rem, len(mir_pool) - n_mir)
             n_mir += add
             rem -= add
-        if rem > 0 and n_static < len(static_pool):
-            add = min(rem, len(static_pool) - n_static)
+        if rem > 0 and n_static < len(non_drill_static):
+            add = min(rem, len(non_drill_static) - n_static)
             n_static += add
 
         sil_eq_quota = float(np.clip(self.config.bc_aux_sil_eq_quota, 0.0, 1.0))
         sil_spell_quota = float(np.clip(self.config.bc_aux_sil_spell_quota, 0.0, 1.0))
         sil_prio_quota = float(np.clip(self.config.bc_aux_sil_spell_wb_quota, 0.0, 1.0))
-        sampled: list[dict[str, np.ndarray]] = []
         for pool, cnt, is_sil_pool in (
             (el_pool, n_el, True),
             (mir_pool, n_mir, True),
-            (static_pool, n_static, False),
+            (non_drill_static, n_static, False),
         ):
             if cnt > 0 and pool:
                 if is_sil_pool and (
@@ -3117,6 +3178,10 @@ class RecurrentPPOLearner:
                 else:
                     idxs = self.rng.choice(len(pool), size=cnt, replace=False)
                     sampled.extend(pool[int(ci)] for ci in idxs)
+        if len(sampled) < b_aux and unused_drill:
+            take_u = min(b_aux - len(sampled), len(unused_drill))
+            u_idxs = self.rng.choice(len(unused_drill), size=take_u, replace=False)
+            sampled.extend(unused_drill[int(ci)] for ci in u_idxs)
         return sampled
 
     def _compute_bc_aux_loss(self) -> torch.Tensor:
@@ -3256,14 +3321,36 @@ class RecurrentPPOLearner:
                 torch.full_like(lp_t, float(self.config.bc_aux_sb_weight)),
                 torch.ones_like(lp_t),
             )
-        is_play = aux_valid & (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
-        is_ab_act = aux_valid & (aux_acts >= FIRST_ABILITY_ACTION)
+        is_play_raw = (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
+        is_ab0_raw = aux_acts == FIRST_ABILITY_ACTION
+        is_ab1_raw = aux_acts == (FIRST_ABILITY_ACTION + 1)
+        a_type = torch.where(
+            is_ab0_raw,
+            torch.full_like(aux_acts, ACTION_ABILITY_0),
+            torch.where(
+                is_ab1_raw,
+                torch.full_like(aux_acts, ACTION_ABILITY_1),
+                torch.where(is_play_raw, torch.full_like(aux_acts, ACTION_PLAY_CARD), 0),
+            ),
+        )
+        rel_idx = (aux_acts - ACTION_PLAY_CARD).clamp(min=0, max=HAND_SLOTS * NUM_TILES - 1)
+        a_slot = rel_idx // NUM_TILES
+        a_tile = rel_idx % NUM_TILES
+        type_legal = dist_f.type_mask.gather(-1, a_type.unsqueeze(-1)).squeeze(-1)
+        slot_legal = dist_f.slot_mask.gather(-1, a_slot.unsqueeze(-1)).squeeze(-1)
+        slot_tile_mask = dist_f.tile_mask.gather(
+            1, a_slot.view(-1, 1, 1).expand(-1, 1, NUM_TILES)
+        ).squeeze(1)
+        tile_legal = slot_tile_mask.gather(-1, a_tile.unsqueeze(-1)).squeeze(-1)
+
+        is_play = aux_valid & is_play_raw & type_legal & slot_legal & tile_legal
+        is_ab_act = aux_valid & (is_ab0_raw | is_ab1_raw) & type_legal
         if bool(self.config.bc_aux_sil_awr_unit_mean):
             sil_play = is_play & aux_is_sil & (aux_awr > 0.0)
             if bool(sil_play.any()):
                 sil_mean = aux_awr[sil_play].mean().clamp_min(1e-6)
                 aux_awr = torch.where(sil_play, aux_awr / sil_mean, aux_awr)
-        policy_valid = aux_valid & (dist_f.type_mask.sum(dim=-1) > 1)
+        policy_valid = aux_valid & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
         type_w = float(self.config.bc_aux_type_weight)
         if type_w > 0.0 and bool(policy_valid.any()):
             if bool(self.config.bc_aux_type_high_elixir_only):
@@ -4048,6 +4135,7 @@ class RecurrentPPOLearner:
         max_chain = min(max(1, int(self.config.max_fast_chain)), sub_steps)
         ab_cmd_idx = np.asarray(self.env.schema.header["ability_command_ticks"], dtype=np.int64)
         ab_slots = min(self.env.schema.ability_slots, len(ab_cmd_idx))
+        hand_pending_idx = np.asarray(self.env.schema.header["hand_pending"], dtype=np.int64)
         recent_wins: deque[float] = deque(maxlen=100)
         recent_wins_by_opp: dict[str, deque[float]] = {
             k: deque(maxlen=100)
@@ -4255,11 +4343,15 @@ class RecurrentPPOLearner:
                 open_idx = np.full(self.num_seats, -1, dtype=np.int32)
                 last_non_wait = np.zeros(self.num_seats, dtype=bool)
                 window_closed = np.zeros(self.num_seats, dtype=bool)
+                chain_cnt = np.zeros(self.num_seats, dtype=np.int32)
 
                 # Sub-step k = 0: query learner across all seats + fixed-cadence opponent
                 obs_all = self.env.observations
                 masks_all = self.env.masks
                 valid_env = ~self.env.resetting
+                prev_hand_pending = obs_all[self.env_indices, self.seat_indices][
+                    :, hand_pending_idx
+                ] > 0
                 enc_batch = self._select_batch_encode_subset(obs_all, masks_all, delay_feat, None)
                 t_batch = enc_batch.to_torch(self.device)
                 hx_before_np = self.hx.squeeze(0).detach().cpu().numpy()
@@ -4534,6 +4626,8 @@ class RecurrentPPOLearner:
                     if done_i:
                         window_closed[s] = True
                         last_non_wait[s] = False
+                        prev_hand_pending[s] = False
+                        chain_cnt[s] = 0
                         winner_i = int(res.infos[env_i, winner_idx])
                         ep_out = (
                             1.0
@@ -4543,6 +4637,11 @@ class RecurrentPPOLearner:
                         self.storage.mark_episode_outcome(s, open_idx[s], ep_out, trunc_i)
                     else:
                         last_non_wait[s] = (acts_np[s] != ACTION_WAIT) and (not forced)
+                        if last_non_wait[s]:
+                            chain_cnt[s] = 1
+                    if res.reset_flags[env_i]:
+                        prev_hand_pending[s] = False
+                        chain_cnt[s] = 0
 
                 fl_opp_end = (
                     self._opp_callables.get("everlight")
@@ -4593,29 +4692,45 @@ class RecurrentPPOLearner:
                             ep_truncs += 1
                             _record_opp_outcome(int(i), 0.0)
 
-                # Sub-steps k = 1 .. sub_steps - 1: fast-chain 50 ms card sequencing
-                for k in range(1, sub_steps):
+                # Sub-steps k = 1 .. sub_steps - 1: fast-chain 50 ms & hand_pending wakeup
+                use_chain = 0 < vb_ticks < macro_ticks
+                for _k in range(1, sub_steps):
                     full_actions = np.zeros((self.env.num_envs, 2), dtype=np.int32)
-                    if k < max_chain and np.any(last_non_wait):
+                    wake_by_pending: set[int] = set()
+                    if use_chain:
                         obs_sub = self.env.observations
                         masks_sub = self.env.masks
                         resetting_now = self.env.resetting
                         active_list: list[int] = []
-                        for s in np.flatnonzero(last_non_wait & (~window_closed)):
+                        for s in np.flatnonzero(~window_closed):
                             env_i = int(self.env_indices[s])
                             seat_i = int(self.seat_indices[s])
                             if resetting_now[env_i]:
+                                prev_hand_pending[s] = False
+                                chain_cnt[s] = 0
                                 continue
-                            has_play = bool(
-                                masks_sub[env_i, seat_i, 1:FIRST_ABILITY_ACTION].any()
+                            cur_hp = obs_sub[env_i, seat_i, hand_pending_idx] > 0
+                            pending_wake = (chain_cnt[s] < max_chain) and has_hand_pending_wakeup(
+                                prev_hand_pending[s], cur_hp, masks_sub[env_i, seat_i]
                             )
-                            has_ab = any(
-                                bool(masks_sub[env_i, seat_i, FIRST_ABILITY_ACTION + ab_k])
-                                and int(obs_sub[env_i, seat_i, ab_cmd_idx[ab_k]]) <= 0
-                                for ab_k in range(ab_slots)
-                            )
-                            if has_play or has_ab:
+                            chain_wake = False
+                            if last_non_wait[s] and chain_cnt[s] < max_chain:
+                                has_play = bool(
+                                    masks_sub[env_i, seat_i, 1:FIRST_ABILITY_ACTION].any()
+                                )
+                                has_ab = any(
+                                    bool(masks_sub[env_i, seat_i, FIRST_ABILITY_ACTION + ab_k])
+                                    and int(obs_sub[env_i, seat_i, ab_cmd_idx[ab_k]]) <= 0
+                                    for ab_k in range(ab_slots)
+                                )
+                                chain_wake = has_play or has_ab
+                            prev_hand_pending[s] = cur_hp
+                            if pending_wake or chain_wake:
                                 active_list.append(int(s))
+                                if pending_wake:
+                                    wake_by_pending.add(int(s))
+                            else:
+                                last_non_wait[s] = False
                         active_s = np.asarray(active_list, dtype=np.int64)
                     else:
                         active_s = np.empty(0, dtype=np.int64)
@@ -4746,6 +4861,9 @@ class RecurrentPPOLearner:
                             if act_j != ACTION_WAIT:
                                 chain_plays += 1
                                 next_non_wait[s] = True
+                                chain_cnt[s] += 1
+                            elif int(s) in wake_by_pending:
+                                chain_cnt[s] += 1
                     last_non_wait = next_non_wait
 
                     res = self.env.step(full_actions)
@@ -4769,6 +4887,8 @@ class RecurrentPPOLearner:
                         env_i = int(self.env_indices[s])
                         seat_i = int(self.seat_indices[s])
                         if res.reset_flags[env_i]:
+                            prev_hand_pending[s] = False
+                            chain_cnt[s] = 0
                             self.hx[:, s].zero_()
                             if track_anc and self.anchor_hx is not None:
                                 self.anchor_hx[:, s].zero_()
@@ -4793,6 +4913,8 @@ class RecurrentPPOLearner:
                         if done_i:
                             window_closed[s] = True
                             last_non_wait[s] = False
+                            prev_hand_pending[s] = False
+                            chain_cnt[s] = 0
                             winner_i = int(res.infos[env_i, winner_idx])
                             ep_out = (
                                 1.0
@@ -5430,9 +5552,16 @@ class RecurrentPPOLearner:
                 min_m = max(1e-3, float(self.config.adaptive_bc_kl_min_mult))
                 max_m = max(min_m, float(self.config.adaptive_bc_kl_max_mult))
                 step_m = max(1.0, float(self.config.adaptive_bc_kl_step))
-                if bc_kl_mean > 1.5 * kl_target_adapt:
+                band = float(self.config.adaptive_bc_kl_band)
+                hi_thr = (kl_target_adapt + band) if band > 0.0 else (1.5 * kl_target_adapt)
+                lo_thr = (
+                    max(0.0, kl_target_adapt - band)
+                    if band > 0.0
+                    else (kl_target_adapt / 1.5)
+                )
+                if bc_kl_mean > hi_thr:
                     self._adaptive_bc_kl_mult = min(max_m, self._adaptive_bc_kl_mult * step_m)
-                elif bc_kl_mean < (kl_target_adapt / 1.5):
+                elif bc_kl_mean < lo_thr:
                     self._adaptive_bc_kl_mult = max(min_m, self._adaptive_bc_kl_mult / step_m)
 
             self.env_steps += decisions_collected
@@ -5528,6 +5657,9 @@ class RecurrentPPOLearner:
                 "det_wr_everlight_t05": round(self._last_det_wr_everlight_t05, 4),
                 "det_wait10_rate": round(self._last_det_wait10_rate, 4),
                 "det_wait10_clean_rate": round(self._last_det_wait10_clean_rate, 4),
+                "det_wait10_clean_count": float(self._last_det_wait10_clean_count),
+                "det_wait10_clean_total": float(max(0, self._last_det_wait10_clean_total)),
+                "det_wait10_uncond_rate": round(self._last_det_wait10_uncond_rate, 5),
                 "det_min_wr": round(self._last_det_min_wr, 4),
                 "det_micro_pass_rate": round(self._last_det_micro_pass_rate, 4),
                 "det_active_cards": float(self._last_det_active_cards),
@@ -5642,7 +5774,26 @@ class RecurrentPPOLearner:
             if el_eval_eps > 0
             else None
         )
-        det_payload: list[Any] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False, 0.0, 0.0]
+        det_payload: list[Any] = [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            False,
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            0.0,
+            False,
+        ]
         if self.is_main_process:
             from eval.gauntlet import run_fast_det_eval
 
@@ -5678,6 +5829,10 @@ class RecurrentPPOLearner:
                 micro_penalty=float(self.config.det_eval_micro_penalty),
                 wait10_penalty_threshold=float(self.config.det_eval_wait10_penalty_threshold),
                 wait10_penalty=float(self.config.det_eval_wait10_penalty),
+                wait10_min_clean_samples=int(self.config.det_eval_wait10_min_clean_samples),
+                wait10_unconditional_threshold=float(
+                    self.config.det_eval_wait10_uncond_threshold
+                ),
                 raw_everlight_model=raw_el_m,
                 everlight_temp_eval=float(self.config.det_eval_everlight_temp),
             )
@@ -5689,13 +5844,11 @@ class RecurrentPPOLearner:
                 float(det_res["det_micro_pass_rate"])
                 >= float(self.config.best_det_min_micro_rate)
             )
+            wait10_triggered = bool(det_res.get("det_wait10_triggered", 0.0) > 0.5)
             wait10_ok = (
                 (not bool(self.config.det_eval_wait10_hard_gate))
                 or (float(self.config.det_eval_wait10_penalty) <= 0.0)
-                or (
-                    float(det_res.get("det_wait10_clean_rate", 0.0))
-                    <= float(self.config.det_eval_wait10_penalty_threshold)
-                )
+                or (not wait10_triggered)
             )
             eligible_best = (
                 (self.update_step >= int(self.config.best_det_min_update))
@@ -5782,6 +5935,12 @@ class RecurrentPPOLearner:
                 bool(improved),
                 float(det_res.get("det_wait10_clean_rate", 0.0)),
                 float(det_res.get("det_wr_everlight_t05", 0.0)),
+                int(det_res.get("det_wait10_count", 0.0)),
+                int(det_res.get("det_wait10_total", 0.0)),
+                int(det_res.get("det_wait10_clean_count", 0.0)),
+                int(det_res.get("det_wait10_clean_total", 0.0)),
+                float(det_res.get("det_wait10_uncond_rate", 0.0)),
+                bool(wait10_triggered),
             ]
         if self.is_distributed:
             torch_dist.broadcast_object_list(det_payload, src=0)
@@ -5796,6 +5955,12 @@ class RecurrentPPOLearner:
         self._last_det_wait10_rate = float(det_payload[8])
         self._last_det_wait10_clean_rate = float(det_payload[10])
         self._last_det_wr_everlight_t05 = float(det_payload[11])
+        self._last_det_wait10_count = int(det_payload[12])
+        self._last_det_wait10_total = int(det_payload[13])
+        self._last_det_wait10_clean_count = int(det_payload[14])
+        self._last_det_wait10_clean_total = int(det_payload[15])
+        self._last_det_wait10_uncond_rate = float(det_payload[16])
+        self._last_det_wait10_triggered = bool(det_payload[17])
         self._last_det_min_wr = min(self._last_det_wr_scripted, self._last_det_wr_search_d0)
         self._last_det_mean_wr = 0.5 * (
             self._last_det_wr_scripted + self._last_det_wr_search_d0
@@ -5841,7 +6006,12 @@ class RecurrentPPOLearner:
                 f"detS={self._last_det_wr_scripted:.2f} "
                 f"detT={self._last_det_wr_search_d0:.2f}"
                 f"{d1_str}{el_str}{el_raw_str}{el_t05_str}{mic_str} "
-                f"w10={self._last_det_wait10_rate:.3f}(cln={self._last_det_wait10_clean_rate:.3f}) "
+                f"w10={self._last_det_wait10_rate:.3f}"
+                f"({self._last_det_wait10_count}/{self._last_det_wait10_total},"
+                f"cln={self._last_det_wait10_clean_rate:.3f}="
+                f"{self._last_det_wait10_clean_count}/"
+                f"{max(0, self._last_det_wait10_clean_total)},"
+                f"unc={self._last_det_wait10_uncond_rate:.4f}) "
                 f"cards={int(self._last_det_active_cards)}/8 "
                 f"comp={self._last_det_composite_score:.3f} "
                 f"bestComp={self._best_det_key[0]:.3f}{best_el_str}",

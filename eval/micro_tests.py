@@ -51,6 +51,7 @@ class DrillSpec:
     forbid_enemy_king_wake: bool = True
     ref_card: str | None = None
     ref_tile: tuple[int, int] = (8, 10)
+    ref_followup_plays: tuple[tuple[str, tuple[int, int]], ...] = ()
     ref_ability_slot: int | None = None
 
 
@@ -260,21 +261,25 @@ def build_default_drills() -> list[DrillSpec]:
         DrillSpec(
             drill_id="anti_eq_high_cannon_vs_hog_eq",
             category="A_anti_eq_cannon",
-            description="Place high anti-EQ Cannon against Hog + Earthquake so EQ cannot hit both",
+            description=(
+                "Place high anti-EQ Cannon (7, 13) + push unit (15, 13) vs right-lane "
+                "RoyalHogs + optimal EQ (11, 9)"
+            ),
             deck0=HOG_26_EQ,
             deck1=royal_hogs,
             seed=102,
-            required_own_cards=("Cannon",),
+            required_own_cards=("Cannon", "Skeletons"),
             required_opp_cards=("RoyalHogs", "Earthquake"),
-            min_own_elixir=4,
+            min_own_elixir=5,
             min_opp_elixir=9,
             opp_opening_plays=(("RoyalHogs", (3, 14)),),
-            opp_followup_plays=((4, "Earthquake", (4, 24)),),
+            opp_followup_plays=((4, "Earthquake", (6, 22)),),
             eval_steps=30,
             check_mode="preserve_towers",
-            max_own_tower_loss=1100,
+            max_own_tower_loss=200,
             ref_card="Cannon",
-            ref_tile=(8, 12),
+            ref_tile=(7, 13),
+            ref_followup_plays=(("Skeletons", (15, 13)),),
         ),
         DrillSpec(
             drill_id="cannon_pull_giant",
@@ -1000,14 +1005,18 @@ class MicroTestSuite:
                         return act
                 return ACTION_WAIT
 
-            if spec.ref_card is not None and state["fired"] == 0:
-                cid = name_to_id[spec.ref_card]
-                sl = _find_card_slot(obs, s, cid)
-                if sl is not None:
-                    act = _nearest_open_tile(mask, s, sl, spec.ref_tile[0], spec.ref_tile[1])
-                    if act is not None:
-                        state["fired"] = 1
-                        return act
+            if spec.ref_card is not None:
+                ref_seq = [(spec.ref_card, spec.ref_tile), *spec.ref_followup_plays]
+                idx = int(state["fired"])
+                if idx < len(ref_seq):
+                    cname, ctile = ref_seq[idx]
+                    cid = name_to_id[cname]
+                    sl = _find_card_slot(obs, s, cid)
+                    if sl is not None:
+                        act = _nearest_open_tile(mask, s, sl, ctile[0], ctile[1])
+                        if act is not None:
+                            state["fired"] = idx + 1
+                            return act
             return ACTION_WAIT
 
         return _ref
