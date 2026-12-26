@@ -445,6 +445,7 @@ def sample_meta_deck(
     pfsp_power: float = 1.0,
     pfsp_floor: float = 0.25,
     deck_weight_multipliers: Mapping[str, float] | None = None,
+    focus_min_wr: float = 0.0,
     decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
 ) -> DeckSpec:
     """Sample a Meta opponent deck under `uniform`, `pfsp`, or `stratified_30_40_30`."""
@@ -456,20 +457,24 @@ def sample_meta_deck(
     if mode_norm == "uniform" or not deck_ema_wr:
         return decks[int(rng.integers(len(decks)))]
 
-    wrs = np.asarray(
-        [float(np.clip(deck_ema_wr.get(d.name, 0.5), 0.05, 0.95)) for d in decks],
+    raw_wrs = np.asarray(
+        [float(deck_ema_wr.get(d.name, 0.5)) for d in decks],
         dtype=np.float64,
     )
+    wrs = np.clip(raw_wrs, 0.05, 0.95)
     power = float(pfsp_power)
     floor = max(1e-4, float(pfsp_floor))
-    mults = (
-        np.asarray(
-            [max(0.05, float(deck_weight_multipliers.get(d.name, 1.0))) for d in decks],
-            dtype=np.float64,
-        )
-        if deck_weight_multipliers
-        else np.ones(len(decks), dtype=np.float64)
-    )
+    min_focus_wr = max(0.0, float(focus_min_wr))
+    if deck_weight_multipliers:
+        mult_list: list[float] = []
+        for idx, d in enumerate(decks):
+            m_val = max(0.05, float(deck_weight_multipliers.get(d.name, 1.0)))
+            if min_focus_wr > 0.0 and m_val > 1.0 and raw_wrs[idx] <= min_focus_wr:
+                m_val = 1.0
+            mult_list.append(m_val)
+        mults = np.asarray(mult_list, dtype=np.float64)
+    else:
+        mults = np.ones(len(decks), dtype=np.float64)
 
     if mode_norm == "pfsp":
         weights = ((1.0 - wrs) ** power + floor) * mults
@@ -486,7 +491,10 @@ def sample_meta_deck(
         return decks[int(rng.choice(len(decks), p=weights))]
     k_hard = max(1, len(decks) // 3)
     tie_noise = rng.random(len(decks)) * 1e-6
-    hard_order = np.argsort(wrs + tie_noise)
+    if min_focus_wr > 0.0:
+        hard_order = np.lexsort((wrs + tie_noise, raw_wrs <= min_focus_wr))
+    else:
+        hard_order = np.argsort(wrs + tie_noise)
     pick_idx = int(hard_order[int(rng.integers(k_hard))])
     return decks[pick_idx]
 

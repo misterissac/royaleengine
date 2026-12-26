@@ -1,14 +1,14 @@
-# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v24) for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v25) for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
 opponent: "mixed"
 opponent_mix:
   random: 0.01
-  scripted: 0.06
-  search_d0: 0.05
-  search_d1: 0.03
-  everlight: 0.60
+  scripted: 0.10
+  search_d0: 0.07
+  search_d1: 0.05
+  everlight: 0.52
   self_snapshot: 0.25
 opponent_curriculum: []
 random_cap_wr_threshold: 0.95
@@ -17,29 +17,30 @@ snapshot_interval_updates: 25
 max_snapshots: 12
 mirror_prob: 0.0
 mirror_augment: true
-mirror_kl_coef: 0.12
+mirror_kl_coef: 0.20
 mirror_kl_tile_weight: 0.35
 mirror_kl_tile_mode: "logit_mse"
 mirror_kl_epochs: 0
 mirror_kl_mb_stride: 1
-mirror_kl_tile_peak_weight: 0.15
+mirror_kl_tile_peak_weight: 0.30
 use_meta_pool: true
 meta_deck_pfsp_enabled: true
 meta_deck_sampling_mode: "stratified_30_40_30"
 meta_deck_pfsp_power: 1.0
 meta_deck_pfsp_ema_alpha: 0.15
-meta_deck_pfsp_floor: 0.25
+meta_deck_pfsp_floor: 0.35
 meta_deck_pfsp_everlight_only: true
 meta_deck_focus_weights:
   balloon_cycle: 1.5
   lavaloon: 1.5
   3m_pump_bait: 1.5
   goblin_giant_sparky: 1.5
+meta_deck_focus_min_wr: 0.10
 search_d1_max_candidates: 4
 search_d1_horizon_ticks: 10
 everlight_device: "auto"
 everlight_sample: true
-everlight_sample_prob: 0.45
+everlight_sample_prob: 0.65
 everlight_checkpoint: ""
 everlight_dir: ""
 init_checkpoint: ""
@@ -64,7 +65,7 @@ anchor_refresh_min_wr: 0.60
 anchor_refresh_max_wait10_rate: 0.02
 anchor_refresh_pin_slot: false
 bc_aux_coef: 0.012
-bc_aux_coef_end: 0.005
+bc_aux_coef_end: 0.008
 bc_aux_anneal_updates: 290
 bc_aux_interval: 1
 bc_aux_all_epochs: true
@@ -75,7 +76,7 @@ bc_aux_sb_cap: 0.65
 bc_aux_spell_quota: 0.40
 bc_aux_wb_quota: 0.20
 bc_aux_spell_weight: 3.0
-bc_aux_eq_weight: 4.5
+bc_aux_eq_weight: 5.5
 bc_aux_wb_weight: 1.5
 bc_aux_type_weight: 0.35
 bc_aux_type_high_elixir_only: true
@@ -84,7 +85,10 @@ bc_aux_tile_weight: 0.10
 bc_aux_burn_in: 8
 bc_aux_drill_min_frac: 0.40
 bc_aux_separate_drill_norm: true
-bc_aux_drill_ab_type_weight: 2.0
+bc_aux_drill_ab_type_weight: 3.0
+bc_aux_drill_tile_weight: 0.50
+bc_aux_drill_paired_mirror: true
+bc_aux_drill_mirror_kl_weight: 1.0
 bc_aux_chunks_path: ""
 bc_aux_targeted_d0_episodes: 16
 bc_aux_targeted_d0_chunks: 16
@@ -226,8 +230,8 @@ ppo:
   critic_warmup_updates: 10
   gamma: 0.998
   gae_lambda: 0.97
-  lr: 1.0e-4
-  lr_end: 3.0e-5
+  lr: 8.0e-5
+  lr_end: 2.5e-5
   lr_schedule: "cosine"
   ema_decay: 0.985
   tile_prior_lr_scale: 0.50
@@ -238,9 +242,9 @@ ppo:
   p_win_coef: 0.50
   p_win_label_smoothing: 0.05
   entropy_coef_start: 0.004
-  entropy_coef_end: 0.002
+  entropy_coef_end: 0.0015
   ent_slot_weight: 0.25
-  ent_tile_weight: 0.0005
+  ent_tile_weight: 0.0002
   slot_uniform_kl_coef: 0.005
   slot_logit_l2_coef: 0.005
   slot_logit_mean_l2_coef: 5.0e-4
@@ -272,7 +276,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v24"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v25"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -282,7 +286,8 @@ checkpoint_sync:
   det_eval_episodes: 24
   det_eval_mirror_average: true
   det_eval_d1_episodes: 12
-  det_eval_everlight_episodes: 24
+  det_eval_everlight_episodes: 48
+  det_eval_everlight_mirror_frac: 0.50
   det_eval_micro_tests: true
   det_eval_micro_penalty_threshold: 0.75
   det_eval_micro_penalty: 0.10
@@ -300,5 +305,5 @@ checkpoint_sync:
   best_el_min_update: 50
   max_wall_minutes: 690.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v24.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v25.pt"
   milestone_updates: [100, 200, 290]

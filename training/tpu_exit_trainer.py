@@ -25,7 +25,7 @@ import numpy as np
 import torch
 import yaml
 
-from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
+from features.card_stats import STAT_NAMES, CardStatsTable, build_is_eq_lut
 from features.encoder import ENCODER_VERSION_V31, ObsEncoder, encode_opp_tier
 from infra.checkpoint_sync import CheckpointSyncer, build_backend
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
@@ -132,6 +132,7 @@ class TPUExitConfig:
     meta_deck_pfsp_ema_alpha: float = 0.15
     meta_deck_pfsp_floor: float = 0.05
     meta_deck_focus_weights: dict[str, float] = field(default_factory=dict)
+    meta_deck_focus_min_wr: float = 0.0
     eq_buffer_quota: float = 0.15
     spell_buffer_quota: float = 0.30
     win_sample_weight: float = 1.5
@@ -247,6 +248,7 @@ def _sample_deck_and_tower(
             pfsp_power=float(cfg.meta_deck_pfsp_power),
             pfsp_floor=float(cfg.meta_deck_pfsp_floor),
             deck_weight_multipliers=cfg.meta_deck_focus_weights or None,
+            focus_min_wr=float(cfg.meta_deck_focus_min_wr),
         )
     probs = np.asarray(
         [max(0.0, float(cfg.tower_troop_probs.get(t, 0.0))) for t in SUPPORTED_TOWER_TROOPS],
@@ -380,14 +382,7 @@ def _episode_to_chunks(
     is_wincon_lut = np.asarray(card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
     is_ability_lut = np.asarray(card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
-    if vocab_names is not None:
-        is_eq_lut = np.asarray(
-            [hero_or_evo_base_name(str(n)) == "Earthquake" for n in vocab_names], dtype=bool
-        )
-        if len(is_eq_lut) < n_vocab:
-            is_eq_lut = np.pad(is_eq_lut, (0, n_vocab - len(is_eq_lut)), constant_values=False)
-    else:
-        is_eq_lut = np.zeros(n_vocab, dtype=bool)
+    is_eq_lut = build_is_eq_lut(vocab_names, n_vocab)
 
     rew_arr = np.asarray(ep["rewards"], dtype=np.float32)
     dt_arr = np.asarray(ep["dt_ticks"], dtype=np.int32)

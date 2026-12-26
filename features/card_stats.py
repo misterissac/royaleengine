@@ -56,6 +56,21 @@ def hero_or_evo_base_name(name: str) -> str:
     return name
 
 
+def build_is_eq_lut(vocab_names: Sequence[str] | None, n_vocab: int) -> np.ndarray:
+    """Build bool LUT aligned to 1-based embedding IDs (`0` = pad, `i + 1` = vocab[i])."""
+    n = max(1, int(n_vocab))
+    lut = np.zeros(n, dtype=bool)
+    if vocab_names is None:
+        return lut
+    for idx, name in enumerate(vocab_names):
+        emb_id = idx + 1
+        if emb_id >= n:
+            break
+        if hero_or_evo_base_name(str(name)) == "Earthquake":
+            lut[emb_id] = True
+    return lut
+
+
 class CardStatsTable:
     """Pure-Python reader extracting normalized 24-dim stats directly from crforge tables."""
 

@@ -957,6 +957,7 @@ def run_fast_det_eval(
     d1_max_candidates: int = 4,
     d1_horizon_ticks: int = 10,
     everlight_episodes: int = 0,
+    everlight_mirror_frac: float = 0.0,
     everlight_opponent: Any | None = None,
     everlight_catalog: Any | None = None,
     eval_micro_tests: bool = False,
@@ -1007,8 +1008,15 @@ def run_fast_det_eval(
     ]
     if teacher_d1 is not None:
         opponents.append(("search_d1", teacher_d1, d1_eps))
+    el_meta_eps = 0
+    el_mir_eps = 0
     if el_eps > 0 and everlight_opponent is not None:
-        opponents.append(("everlight", everlight_opponent, el_eps))
+        el_mir_eps = int(round(el_eps * float(np.clip(everlight_mirror_frac, 0.0, 1.0))))
+        el_meta_eps = el_eps - el_mir_eps
+        if el_meta_eps > 0:
+            opponents.append(("everlight", everlight_opponent, el_meta_eps))
+        if el_mir_eps > 0:
+            opponents.append(("everlight_mirror", everlight_opponent, el_mir_eps))
 
     fl_catalog = everlight_catalog
     if el_eps > 0 and everlight_opponent is not None and fl_catalog is None:
@@ -1063,6 +1071,7 @@ def run_fast_det_eval(
                 track_w10: bool,
                 track_c: bool,
                 temperature: float = 0.0,
+                opp_deck_override: DeckSpec | None = None,
             ) -> float:
                 nonlocal wait10_count, wait10_total, wait10_clean_count, wait10_clean_total
                 nonlocal eval_decision_steps
@@ -1071,7 +1080,7 @@ def run_fast_det_eval(
                     opp_bind(vb)
                 wins_v = 0
                 is_d1 = opp_name_v == "search_d1"
-                is_el = opp_name_v == "everlight"
+                is_el = opp_name_v in ("everlight", "everlight_mirror")
                 for start_ep in range(0, opp_eps_v, batch_envs):
                     n_chunk = min(batch_envs, opp_eps_v - start_ep)
                     seeds_list: list[int] = []
@@ -1091,7 +1100,11 @@ def run_fast_det_eval(
                         ep = start_ep + (i if i < n_chunk else 0)
                         c_seat = ep % 2
                         cand_seats[i] = c_seat
-                        opp_deck = META_OPPONENT_DECKS[ep % len(META_OPPONENT_DECKS)]
+                        opp_deck = (
+                            opp_deck_override
+                            if opp_deck_override is not None
+                            else META_OPPONENT_DECKS[ep % len(META_OPPONENT_DECKS)]
+                        )
                         seeds_list.append(seed + opp_idx_v * 1000 + ep)
                         if c_seat == 0:
                             d0_list.append(list(HOG_26_EQ.cards))
@@ -1154,7 +1167,7 @@ def run_fast_det_eval(
                                 enemy_tower_troop=(
                                     st1_list[i].towers if o_seat == 0 else st0_list[i].towers
                                 ),
-                                episode_id=f"det_eval_{seed}_{start_ep + i}",
+                                episode_id=f"det_eval_{opp_name_v}_{seed}_{start_ep + i}",
                                 seed=int(seed + opp_idx_v * 1000 + start_ep + i),
                             )
                             fl_adapters[i] = adapter
@@ -1388,31 +1401,44 @@ def run_fast_det_eval(
                     mir_avg_v=mirror_average,
                     track_w10=True,
                     track_c=opp_name in ("scripted", "search_d0"),
+                    opp_deck_override=(HOG_26_EQ if opp_name == "everlight_mirror" else None),
                 )
 
-            if raw_everlight_model is not None and el_eps > 0 and everlight_opponent is not None:
+            el_diag_name = "everlight" if el_meta_eps > 0 else "everlight_mirror"
+            el_diag_eps = el_meta_eps if el_meta_eps > 0 else el_mir_eps
+            el_diag_deck = None if el_meta_eps > 0 else HOG_26_EQ
+            if (
+                raw_everlight_model is not None
+                and el_diag_eps > 0
+                and everlight_opponent is not None
+            ):
                 raw_was_training = raw_everlight_model.training
                 raw_everlight_model.eval()
                 try:
                     el_opp_idx = next(
-                        idx for idx, (nm, _, _) in enumerate(opponents) if nm == "everlight"
+                        idx for idx, (nm, _, _) in enumerate(opponents) if nm == el_diag_name
                     )
                     wr_el_raw = _eval_loop(
                         raw_everlight_model,
                         el_opp_idx,
-                        "everlight",
+                        el_diag_name,
                         everlight_opponent,
-                        el_eps,
+                        el_diag_eps,
                         mir_avg_v=False,
                         track_w10=False,
                         track_c=False,
+                        opp_deck_override=el_diag_deck,
                     )
                 finally:
                     raw_everlight_model.train(raw_was_training)
 
-            if float(everlight_temp_eval) > 0.0 and el_eps > 0 and everlight_opponent is not None:
+            if (
+                float(everlight_temp_eval) > 0.0
+                and el_diag_eps > 0
+                and everlight_opponent is not None
+            ):
                 el_opp_idx = next(
-                    idx for idx, (nm, _, _) in enumerate(opponents) if nm == "everlight"
+                    idx for idx, (nm, _, _) in enumerate(opponents) if nm == el_diag_name
                 )
                 with torch.random.fork_rng(
                     devices=[device] if device.type == "cuda" else []
@@ -1423,13 +1449,14 @@ def run_fast_det_eval(
                     wr_el_t05 = _eval_loop(
                         model,
                         el_opp_idx,
-                        "everlight",
+                        el_diag_name,
                         everlight_opponent,
-                        el_eps,
+                        el_diag_eps,
                         mir_avg_v=False,
                         track_w10=False,
                         track_c=False,
                         temperature=float(everlight_temp_eval),
+                        opp_deck_override=el_diag_deck,
                     )
     finally:
         teacher_d0.close()
@@ -1457,7 +1484,16 @@ def run_fast_det_eval(
     wr_s = wr_by_opp.get("scripted", 0.0)
     wr_t = wr_by_opp.get("search_d0", 0.0)
     wr_d1 = wr_by_opp.get("search_d1", 0.0)
-    wr_el = wr_by_opp.get("everlight", 0.0)
+    wr_el_meta = wr_by_opp.get("everlight", 0.0)
+    wr_el_mirror = wr_by_opp.get("everlight_mirror", 0.0)
+    if el_meta_eps > 0 and el_mir_eps > 0:
+        wr_el = (wr_el_meta * float(el_meta_eps) + wr_el_mirror * float(el_mir_eps)) / float(
+            el_meta_eps + el_mir_eps
+        )
+    elif el_mir_eps > 0:
+        wr_el = wr_el_mirror
+    else:
+        wr_el = wr_el_meta
     has_el = el_eps > 0 and everlight_opponent is not None
     active_cards = sum(1 for v in hog_card_counts.values() if v > 0)
     if has_el:
@@ -1506,6 +1542,8 @@ def run_fast_det_eval(
         "det_wr_search_d0": wr_t,
         "det_wr_search_d1": wr_d1,
         "det_wr_everlight": wr_el,
+        "det_wr_everlight_meta": wr_el_meta,
+        "det_wr_everlight_mirror": wr_el_mirror,
         "det_wr_everlight_raw": float(wr_el_raw),
         "det_wr_everlight_t05": float(wr_el_t05),
         "det_wait10_rate": wait10_rate,

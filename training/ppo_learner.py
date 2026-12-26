@@ -22,7 +22,7 @@ from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
 from eval.gauntlet import has_hand_pending_wakeup
-from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
+from features.card_stats import STAT_NAMES, CardStatsTable, build_is_eq_lut
 from features.encoder import (
     ENCODER_VERSION,
     OPP_TIER_DIM,
@@ -172,6 +172,7 @@ class PPOConfig:
     meta_deck_pfsp_floor: float = 0.05
     meta_deck_pfsp_everlight_only: bool = False
     meta_deck_focus_weights: dict[str, float] = field(default_factory=dict)
+    meta_deck_focus_min_wr: float = 0.0
     search_d1_max_candidates: int = 4
     search_d1_horizon_ticks: int = 10
     everlight_device: str = "auto"
@@ -226,6 +227,9 @@ class PPOConfig:
     bc_aux_drill_min_frac: float = 0.0
     bc_aux_separate_drill_norm: bool = True
     bc_aux_drill_ab_type_weight: float = 2.0
+    bc_aux_drill_tile_weight: float | None = None
+    bc_aux_drill_paired_mirror: bool = False
+    bc_aux_drill_mirror_kl_weight: float = 1.0
     bc_aux_chunks_path: str = ""
     bc_aux_targeted_d0_episodes: int = 0
     bc_aux_targeted_d0_chunks: int = 0
@@ -336,6 +340,7 @@ class PPOConfig:
     det_eval_mirror_average: bool = True
     det_eval_d1_episodes: int = 0
     det_eval_everlight_episodes: int = 0
+    det_eval_everlight_mirror_frac: float = 0.0
     det_eval_seed: int = 20_000
     det_eval_micro_tests: bool = False
     det_eval_micro_penalty_threshold: float = 0.75
@@ -1428,6 +1433,8 @@ class RecurrentPPOLearner:
         self._last_det_wr_search_d0: float = 0.0
         self._last_det_wr_search_d1: float = 0.0
         self._last_det_wr_everlight: float = 0.0
+        self._last_det_wr_everlight_meta: float = 0.0
+        self._last_det_wr_everlight_mirror: float = 0.0
         self._last_det_wr_everlight_raw: float = 0.0
         self._last_det_wr_everlight_t05: float = 0.0
         self._last_det_wait10_rate: float = 0.0
@@ -1479,9 +1486,8 @@ class RecurrentPPOLearner:
             )
             > 0.5
         )
-        self._sil_is_eq_lut = np.asarray(
-            [hero_or_evo_base_name(n) == "Earthquake" for n in self.env.vocab_names],
-            dtype=bool,
+        self._sil_is_eq_lut = build_is_eq_lut(
+            self.env.vocab_names, len(self.encoder.card_stats_matrix)
         )
         self._has_bc_aux: bool = False
         self._initialized = False
@@ -2383,6 +2389,7 @@ class RecurrentPPOLearner:
             pfsp_power=float(self.config.meta_deck_pfsp_power),
             pfsp_floor=float(self.config.meta_deck_pfsp_floor),
             deck_weight_multipliers=self.config.meta_deck_focus_weights or None,
+            focus_min_wr=float(self.config.meta_deck_focus_min_wr),
         )
 
     def _sample_pfsp_snap_id(self) -> int:
@@ -3217,6 +3224,7 @@ class RecurrentPPOLearner:
         sel_awr: list[np.ndarray] = []
         sel_is_sil: list[np.ndarray] = []
         sel_is_drill: list[np.ndarray] = []
+        drill_pair_indices: list[tuple[int, int]] = []
         has_stratified = True
         for ch in chosen_chunks:
             if not all(k in ch for k in _ACTOR_OBS_KEYS):
@@ -3226,22 +3234,8 @@ class RecurrentPPOLearner:
                 for k in _ACTOR_OBS_KEYS
             }
             acts_i = ch["actions"]
-            if self.config.mirror_augment and bool(self.rng.random() < 0.5):
-                obs_d = mirror_dict_np(obs_d, mask=None)
-                acts_i = mirror_actions_np(acts_i)
-            sel_obs.append(obs_d)
-            sel_acts.append(acts_i)
-            sel_dones.append(ch["dones"])
-            sel_valid.append(ch["valid"])
-            if "is_spell_play" in ch and "is_wincon_bldg_play" in ch:
-                sel_spell.append(ch["is_spell_play"])
-                sel_wb.append(ch["is_wincon_bldg_play"])
-            else:
-                has_stratified = False
-                sel_spell.append(np.zeros_like(ch["valid"], dtype=bool))
-                sel_wb.append(ch["is_sb_play"])
             if "is_eq_play" in ch:
-                sel_eq.append(np.asarray(ch["is_eq_play"], dtype=bool))
+                eq_sl = np.asarray(ch["is_eq_play"], dtype=bool)
             else:
                 eq_sl = np.zeros_like(ch["valid"], dtype=bool)
                 p_sl = (
@@ -3257,17 +3251,68 @@ class RecurrentPPOLearner:
                     n_v = max(1, len(self._sil_is_eq_lut))
                     cids = np.clip(obs_d["hand_ids"][p_idx, slots], 0, n_v - 1)
                     eq_sl[p_idx] = self._sil_is_eq_lut[cids]
-                sel_eq.append(eq_sl)
+            if "is_spell_play" in ch and "is_wincon_bldg_play" in ch:
+                sp_sl = ch["is_spell_play"]
+                wb_sl = ch["is_wincon_bldg_play"]
+            else:
+                has_stratified = False
+                sp_sl = np.zeros_like(ch["valid"], dtype=bool)
+                wb_sl = ch["is_sb_play"]
             if "awr_weight" in ch:
-                sel_awr.append(np.asarray(ch["awr_weight"], dtype=np.float32))
-                sel_is_sil.append(np.ones_like(ch["valid"], dtype=bool))
+                awr_sl = np.asarray(ch["awr_weight"], dtype=np.float32)
+                is_sil_sl = np.ones_like(ch["valid"], dtype=bool)
             else:
-                sel_awr.append(np.ones_like(ch["valid"], dtype=np.float32))
-                sel_is_sil.append(np.zeros_like(ch["valid"], dtype=bool))
-            if "is_micro_drill" in ch:
-                sel_is_drill.append(np.asarray(ch["is_micro_drill"], dtype=bool))
+                awr_sl = np.ones_like(ch["valid"], dtype=np.float32)
+                is_sil_sl = np.zeros_like(ch["valid"], dtype=bool)
+            is_drill_ch = ("is_micro_drill" in ch) and bool(
+                np.asarray(ch["is_micro_drill"]).any()
+            )
+            drill_sl = (
+                np.asarray(ch["is_micro_drill"], dtype=bool)
+                if "is_micro_drill" in ch
+                else np.zeros_like(ch["valid"], dtype=bool)
+            )
+
+            def _append_aux_view(
+                v_obs: dict[str, np.ndarray],
+                v_acts: np.ndarray,
+                _ch: dict[str, np.ndarray] = ch,
+                _sp_sl: np.ndarray = sp_sl,
+                _eq_sl: np.ndarray = eq_sl,
+                _wb_sl: np.ndarray = wb_sl,
+                _awr_sl: np.ndarray = awr_sl,
+                _is_sil_sl: np.ndarray = is_sil_sl,
+                _drill_sl: np.ndarray = drill_sl,
+            ) -> int:
+                idx_out = len(sel_obs)
+                sel_obs.append(v_obs)
+                sel_acts.append(v_acts)
+                sel_dones.append(_ch["dones"])
+                sel_valid.append(_ch["valid"])
+                sel_spell.append(_sp_sl)
+                sel_wb.append(_wb_sl)
+                sel_eq.append(_eq_sl)
+                sel_awr.append(_awr_sl)
+                sel_is_sil.append(_is_sil_sl)
+                sel_is_drill.append(_drill_sl)
+                return idx_out
+
+            if (
+                is_drill_ch
+                and self.config.mirror_augment
+                and bool(self.config.bc_aux_drill_paired_mirror)
+            ):
+                orig_idx = _append_aux_view(obs_d, acts_i)
+                mir_idx = _append_aux_view(
+                    mirror_dict_np(obs_d, mask=None),
+                    mirror_actions_np(acts_i),
+                )
+                drill_pair_indices.append((orig_idx, mir_idx))
             else:
-                sel_is_drill.append(np.zeros_like(ch["valid"], dtype=bool))
+                if self.config.mirror_augment and bool(self.rng.random() < 0.5):
+                    obs_d = mirror_dict_np(obs_d, mask=None)
+                    acts_i = mirror_actions_np(acts_i)
+                _append_aux_view(obs_d, acts_i)
 
         if not sel_obs:
             return torch.zeros((), device=self.device, dtype=torch.float32)
@@ -3396,7 +3441,16 @@ class RecurrentPPOLearner:
         )
         no_pending_aux = g_aux[:, 33:49:4].sum(dim=-1) < 0.5 if g_aux is not None else None
 
-        def _subset_aux_loss(sub_mask: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        base_tile_w = float(self.config.bc_aux_tile_weight)
+        drill_tile_w = (
+            float(self.config.bc_aux_drill_tile_weight)
+            if self.config.bc_aux_drill_tile_weight is not None
+            else base_tile_w
+        )
+
+        def _subset_aux_loss(
+            sub_mask: torch.Tensor, *, tile_weight: float | torch.Tensor | None = None
+        ) -> tuple[torch.Tensor, bool]:
             sub_play = is_play & sub_mask
             sub_ab = is_ab_act & sub_mask
             sub_pol = policy_valid & sub_mask
@@ -3437,25 +3491,140 @@ class RecurrentPPOLearner:
 
             w_tile = sub_play.float() * sb_w * aux_awr
             if bool((w_tile > 0.0).any()):
-                tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1e-6)
+                if isinstance(tile_weight, torch.Tensor):
+                    weighted_tile_term = (
+                        (-lp_tl * w_tile * tile_weight).sum() / w_tile.sum().clamp_min(1e-6)
+                    )
+                else:
+                    eff_tile_w = base_tile_w if tile_weight is None else float(tile_weight)
+                    weighted_tile_term = eff_tile_w * (
+                        (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1e-6)
+                    )
                 has_any = True
             else:
-                tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+                weighted_tile_term = torch.zeros((), device=self.device, dtype=torch.float32)
 
-            loss_sub = (
-                type_w * type_nll
-                + 1.5 * slot_nll
-                + float(self.config.bc_aux_tile_weight) * tile_nll
-            )
+            loss_sub = type_w * type_nll + 1.5 * slot_nll + weighted_tile_term
             return loss_sub, has_any
+
+        drill_mir_sym = torch.zeros((), device=self.device, dtype=torch.float32)
+        if (
+            drill_pair_indices
+            and float(self.config.bc_aux_drill_mirror_kl_weight) > 0.0
+            and float(self.config.mirror_kl_coef) > 0.0
+        ):
+            lp_t_all, lp_s_all, lp_tl_all = self.model.action_head._log_probs(dist_f)
+            orig_b = torch.tensor(
+                [p[0] for p in drill_pair_indices], dtype=torch.long, device=self.device
+            )
+            mir_b = torch.tensor(
+                [p[1] for p in drill_pair_indices], dtype=torch.long, device=self.device
+            )
+            n_pairs = int(orig_b.numel())
+
+            def _gather_pair(flat_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                seq_t = flat_t.reshape(t_aux, b_aux, *flat_t.shape[1:])
+                o_t = seq_t[:, orig_b].reshape(t_aux * n_pairs, *flat_t.shape[1:])
+                m_t = seq_t[:, mir_b].reshape(t_aux * n_pairs, *flat_t.shape[1:])
+                return o_t, m_t
+
+            lp_t_o, lp_t_m = _gather_pair(lp_t_all)
+            lp_s_o, lp_s_m = _gather_pair(lp_s_all)
+            lp_tl_o, lp_tl_m = _gather_pair(lp_tl_all)
+            tl_o, tl_m = _gather_pair(dist_f.tile_logits.float())
+            t_mask_o, _ = _gather_pair(dist_f.type_mask)
+            s_mask_o, _ = _gather_pair(dist_f.slot_mask)
+            tl_mask_o, _ = _gather_pair(dist_f.tile_mask)
+            val_p = aux_valid_2d[:, orig_b].reshape(-1)
+
+            lp_tl_m_unflip = (
+                lp_tl_m.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                .flip(-1)
+                .reshape(-1, HAND_SLOTS, NUM_TILES)
+            )
+            tl_m_unflip = (
+                tl_m.reshape(-1, HAND_SLOTS, ARENA_ROWS, ARENA_COLS)
+                .flip(-1)
+                .reshape(-1, HAND_SLOTS, NUM_TILES)
+            )
+
+            pol_p = (val_p & (t_mask_o.sum(dim=-1) > 1)).float()
+            pol_p_denom = pol_p.sum().clamp_min(1.0)
+            kl_t_p = (
+                0.5
+                * (
+                    _categorical_forward_kl(lp_t_m.detach(), lp_t_o, t_mask_o)
+                    + _categorical_forward_kl(lp_t_o.detach(), lp_t_m, t_mask_o)
+                )
+                * pol_p
+            ).sum() / pol_p_denom
+
+            sm_p = (
+                val_p & t_mask_o[:, ACTION_PLAY_CARD] & (s_mask_o.sum(dim=-1) > 1)
+            ).float()
+            sm_p_active = (sm_p.sum() >= 1.0).to(kl_t_p.dtype)
+            kl_s_p = (
+                sm_p_active
+                * (
+                    0.5
+                    * (
+                        _categorical_forward_kl(lp_s_m.detach(), lp_s_o, s_mask_o)
+                        + _categorical_forward_kl(lp_s_o.detach(), lp_s_m, s_mask_o)
+                    )
+                    * sm_p
+                ).sum()
+                / sm_p.sum().clamp_min(1.0)
+            )
+
+            p_slot_avg = 0.5 * (
+                torch.where(s_mask_o, lp_s_o.detach().exp(), torch.zeros_like(lp_s_o))
+                + torch.where(s_mask_o, lp_s_m.detach().exp(), torch.zeros_like(lp_s_m))
+            )
+            tile_mode = str(self.config.mirror_kl_tile_mode).strip().lower()
+            if tile_mode == "logit_mse":
+                peak_w = float(self.config.mirror_kl_tile_peak_weight)
+                tile_sym_p = 0.5 * (
+                    _masked_centered_logit_mse(
+                        tl_m_unflip.detach(), tl_o, tl_mask_o, peak_weight=peak_w
+                    )
+                    + _masked_centered_logit_mse(
+                        tl_o.detach(), tl_m_unflip, tl_mask_o, peak_weight=peak_w
+                    )
+                )
+            elif tile_mode == "js":
+                tile_sym_p = 0.5 * (
+                    _categorical_js_div(lp_tl_m_unflip.detach(), lp_tl_o, tl_mask_o)
+                    + _categorical_js_div(lp_tl_o.detach(), lp_tl_m_unflip, tl_mask_o)
+                )
+            elif tile_mode == "kl":
+                tile_sym_p = 0.5 * (
+                    _categorical_forward_kl(lp_tl_m_unflip.detach(), lp_tl_o, tl_mask_o)
+                    + _categorical_forward_kl(lp_tl_o.detach(), lp_tl_m_unflip, tl_mask_o)
+                )
+            else:
+                raise ValueError(f"Unknown mirror_kl_tile_mode: {tile_mode!r}")
+
+            pl_p = (
+                val_p & t_mask_o[:, ACTION_PLAY_CARD] & s_mask_o.any(dim=-1)
+            ).float()
+            pl_p_active = (pl_p.sum() >= 1.0).to(kl_t_p.dtype)
+            kl_tl_p = (
+                pl_p_active
+                * ((p_slot_avg * tile_sym_p).sum(dim=-1) * pl_p).sum()
+                / pl_p.sum().clamp_min(1.0)
+            )
+            drill_mir_sym = float(self.config.bc_aux_drill_mirror_kl_weight) * (
+                kl_t_p + 0.5 * kl_s_p + float(self.config.mirror_kl_tile_weight) * kl_tl_p
+            )
 
         if (
             bool(self.config.bc_aux_separate_drill_norm)
             and bool(aux_is_drill.any())
             and bool((~aux_is_drill).any())
         ):
-            drill_loss, has_drill = _subset_aux_loss(aux_is_drill)
-            base_loss, has_base = _subset_aux_loss(~aux_is_drill)
+            drill_loss, has_drill = _subset_aux_loss(aux_is_drill, tile_weight=drill_tile_w)
+            drill_loss = drill_loss + drill_mir_sym
+            base_loss, has_base = _subset_aux_loss(~aux_is_drill, tile_weight=base_tile_w)
             if has_drill and has_base:
                 d_min = float(self.config.bc_aux_drill_min_frac)
                 drill_alpha = (
@@ -3470,7 +3639,14 @@ class RecurrentPPOLearner:
                 return base_loss
             return torch.zeros((), device=self.device, dtype=torch.float32)
 
-        return _subset_aux_loss(torch.ones_like(aux_valid))[0]
+        if bool(aux_is_drill.all()):
+            loss_d = _subset_aux_loss(torch.ones_like(aux_valid), tile_weight=drill_tile_w)[0]
+            return loss_d + drill_mir_sym
+        if not bool(aux_is_drill.any()):
+            return _subset_aux_loss(torch.ones_like(aux_valid), tile_weight=base_tile_w)[0]
+        tile_w_vec = torch.where(aux_is_drill, drill_tile_w, base_tile_w)
+        loss_m = _subset_aux_loss(torch.ones_like(aux_valid), tile_weight=tile_w_vec)[0]
+        return loss_m + drill_mir_sym
 
     def _reset_env(self) -> None:
         if self.config.opponent == "mixed":
@@ -5741,6 +5917,8 @@ class RecurrentPPOLearner:
                 "det_wr_search_d0": round(self._last_det_wr_search_d0, 4),
                 "det_wr_search_d1": round(self._last_det_wr_search_d1, 4),
                 "det_wr_everlight": round(self._last_det_wr_everlight, 4),
+                "det_wr_everlight_meta": round(self._last_det_wr_everlight_meta, 4),
+                "det_wr_everlight_mirror": round(self._last_det_wr_everlight_mirror, 4),
                 "det_wr_everlight_raw": round(self._last_det_wr_everlight_raw, 4),
                 "det_wr_everlight_t05": round(self._last_det_wr_everlight_t05, 4),
                 "det_wait10_rate": round(self._last_det_wait10_rate, 4),
@@ -5881,6 +6059,8 @@ class RecurrentPPOLearner:
             0,
             0.0,
             False,
+            0.0,
+            0.0,
         ]
         if self.is_main_process:
             from eval.gauntlet import run_fast_det_eval
@@ -5911,6 +6091,7 @@ class RecurrentPPOLearner:
                 d1_max_candidates=int(self.config.search_d1_max_candidates),
                 d1_horizon_ticks=int(self.config.search_d1_horizon_ticks),
                 everlight_episodes=el_eval_eps,
+                everlight_mirror_frac=float(self.config.det_eval_everlight_mirror_frac),
                 everlight_opponent=el_eval_opp,
                 everlight_catalog=self._fl_catalog,
                 eval_micro_tests=bool(self.config.det_eval_micro_tests),
@@ -6030,6 +6211,8 @@ class RecurrentPPOLearner:
                 int(det_res.get("det_wait10_clean_total", 0.0)),
                 float(det_res.get("det_wait10_uncond_rate", 0.0)),
                 bool(wait10_triggered),
+                float(det_res.get("det_wr_everlight_meta", 0.0)),
+                float(det_res.get("det_wr_everlight_mirror", 0.0)),
             ]
         if self.is_distributed:
             torch_dist.broadcast_object_list(det_payload, src=0)
@@ -6050,6 +6233,8 @@ class RecurrentPPOLearner:
         self._last_det_wait10_clean_total = int(det_payload[15])
         self._last_det_wait10_uncond_rate = float(det_payload[16])
         self._last_det_wait10_triggered = bool(det_payload[17])
+        self._last_det_wr_everlight_meta = float(det_payload[18])
+        self._last_det_wr_everlight_mirror = float(det_payload[19])
         self._last_det_min_wr = min(self._last_det_wr_scripted, self._last_det_wr_search_d0)
         self._last_det_mean_wr = 0.5 * (
             self._last_det_wr_scripted + self._last_det_wr_search_d0
@@ -6060,11 +6245,17 @@ class RecurrentPPOLearner:
                 if int(self.config.det_eval_d1_episodes) > 0
                 else ""
             )
-            el_str = (
-                f" detEL={self._last_det_wr_everlight:.2f}"
-                if el_eval_eps > 0 and el_eval_opp is not None
-                else ""
-            )
+            if el_eval_eps > 0 and el_eval_opp is not None:
+                if float(self.config.det_eval_everlight_mirror_frac) > 0.0:
+                    el_str = (
+                        f" detEL={self._last_det_wr_everlight:.2f}"
+                        f"(M={self._last_det_wr_everlight_meta:.2f},"
+                        f"Mir={self._last_det_wr_everlight_mirror:.2f})"
+                    )
+                else:
+                    el_str = f" detEL={self._last_det_wr_everlight:.2f}"
+            else:
+                el_str = ""
             el_raw_str = (
                 f" detEL_raw={self._last_det_wr_everlight_raw:.2f}"
                 if el_eval_eps > 0

@@ -19,7 +19,7 @@ import torch.distributed as torch_dist
 from crforge_env import ScriptedBot, random_opponent, wait_opponent
 from torch import nn
 
-from features.card_stats import STAT_NAMES, CardStatsTable, hero_or_evo_base_name
+from features.card_stats import STAT_NAMES, CardStatsTable, build_is_eq_lut
 from features.encoder import ENCODER_VERSION, ObsEncoder, encode_opp_tier
 from features.mirror import mirror_actions_np, mirror_dict_np, mirror_dict_torch
 from models.action_heads import ActionDist
@@ -913,6 +913,7 @@ def extract_bc_aux_chunks(
     wincon_bldg_quota_frac: float = 0.20,
     ability_quota_frac: float = 0.0,
     burn_in: int = 0,
+    vocab_names: Sequence[str] | None = None,
 ) -> list[dict[str, np.ndarray]]:
     """Select compact BC chunks with stratified spell, wincon/bldg, and ability quotas."""
     if max_chunks <= 0 or not raw_episodes:
@@ -928,6 +929,8 @@ def extract_bc_aux_chunks(
     is_wincon_lut = np.asarray(card_stats_matrix[:, i_wincon], dtype=np.float32) > 0.5
     is_ability_lut = np.asarray(card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
+    has_vocab_eq = vocab_names is not None
+    is_eq_lut = build_is_eq_lut(vocab_names, n_vocab)
 
     candidates: list[
         tuple[
@@ -939,6 +942,7 @@ def extract_bc_aux_chunks(
             int,
             int,
             int,
+            np.ndarray,
             np.ndarray,
             np.ndarray,
             np.ndarray,
@@ -968,6 +972,7 @@ def extract_bc_aux_chunks(
                 continue
             is_play_sl = valid_sl & (acts_sl >= ACTION_PLAY_CARD) & (acts_sl < FIRST_ABILITY_ACTION)
             is_spell_play = np.zeros(len(acts_sl), dtype=bool)
+            is_eq_play = np.zeros(len(acts_sl), dtype=bool)
             is_bldg_play = np.zeros(len(acts_sl), dtype=bool)
             is_wincon_play = np.zeros(len(acts_sl), dtype=bool)
             is_ability_play = np.zeros(len(acts_sl), dtype=bool)
@@ -978,6 +983,7 @@ def extract_bc_aux_chunks(
                 )
                 cids = np.clip(hand_ids_ep[t0:t1][play_idx, slots], 0, n_vocab - 1)
                 is_spell_play[play_idx] = is_spell_lut[cids]
+                is_eq_play[play_idx] = is_eq_lut[cids]
                 is_bldg_play[play_idx] = is_bldg_lut[cids]
                 is_wincon_play[play_idx] = is_wincon_lut[cids]
                 is_ability_play[play_idx] = is_ability_lut[cids]
@@ -998,6 +1004,7 @@ def extract_bc_aux_chunks(
                     ab_cnt,
                     n_play,
                     is_spell_play,
+                    is_eq_play,
                     is_wb_play,
                     is_sb_play,
                     is_ability_play,
@@ -1064,7 +1071,21 @@ def extract_bc_aux_chunks(
                 used.add(c[0])
 
     chunks: list[dict[str, np.ndarray]] = []
-    for _, ep_idx, t0, t1, _, _, _, _, is_spell_sl, is_wb_sl, is_sb_sl, is_ab_sl in selected:
+    for (
+        _,
+        ep_idx,
+        t0,
+        t1,
+        _,
+        _,
+        _,
+        _,
+        is_spell_sl,
+        is_eq_sl,
+        is_wb_sl,
+        is_sb_sl,
+        is_ab_sl,
+    ) in selected:
         ep = raw_episodes[ep_idx]
         cur_len = t1 - t0
         chunk: dict[str, np.ndarray] = {}
@@ -1095,6 +1116,8 @@ def extract_bc_aux_chunks(
         valid_arr[:cur_len] = raw_valid_sl
         spell_arr = np.zeros(sl, dtype=bool)
         spell_arr[:cur_len] = is_spell_sl
+        eq_arr = np.zeros(sl, dtype=bool)
+        eq_arr[:cur_len] = is_eq_sl
         wb_arr = np.zeros(sl, dtype=bool)
         wb_arr[:cur_len] = is_wb_sl
         sb_arr = np.zeros(sl, dtype=bool)
@@ -1105,6 +1128,8 @@ def extract_bc_aux_chunks(
         chunk["dones"] = dones_arr
         chunk["valid"] = valid_arr
         chunk["is_spell_play"] = spell_arr
+        if has_vocab_eq:
+            chunk["is_eq_play"] = eq_arr
         chunk["is_wincon_bldg_play"] = wb_arr
         chunk["is_sb_play"] = sb_arr
         chunk["is_ability_play"] = ab_arr
@@ -1204,6 +1229,7 @@ def collect_targeted_d1_aux_chunks(
         wincon_bldg_quota_frac=float(wincon_bldg_quota_frac),
         ability_quota_frac=float(ability_quota_frac),
         burn_in=int(burn_in),
+        vocab_names=getattr(encoder, "vocab_names", None),
     )
 
 
@@ -1251,14 +1277,7 @@ def collect_spell_micro_drill_aux_chunks(
     is_ability_lut = np.asarray(encoder.card_stats_matrix[:, i_ability], dtype=np.float32) > 0.5
     n_vocab = max(1, len(is_spell_lut))
     vocab_names = getattr(encoder, "vocab_names", None)
-    if vocab_names is None:
-        is_eq_lut = np.zeros(n_vocab, dtype=bool)
-    else:
-        is_eq_lut = np.asarray(
-            [hero_or_evo_base_name(str(n)) == "Earthquake" for n in vocab_names], dtype=bool
-        )
-        if len(is_eq_lut) < n_vocab:
-            is_eq_lut = np.pad(is_eq_lut, (0, n_vocab - len(is_eq_lut)), constant_values=False)
+    is_eq_lut = build_is_eq_lut(vocab_names, n_vocab)
 
     chunks: list[dict[str, np.ndarray]] = []
     with VectorBattle(
@@ -1652,29 +1671,10 @@ def collect_win_filtered_everlight_bc_aux_chunks(
         wincon_bldg_quota_frac=0.35,
         ability_quota_frac=0.20,
         burn_in=int(burn_in),
+        vocab_names=getattr(encoder, "vocab_names", None),
     )
-    vocab_names = getattr(encoder, "vocab_names", None)
-    n_vocab = len(encoder.card_stats_matrix)
-    if vocab_names is not None:
-        is_eq_lut = np.asarray(
-            [hero_or_evo_base_name(str(n)) == "Earthquake" for n in vocab_names], dtype=bool
-        )
-        if len(is_eq_lut) < n_vocab:
-            is_eq_lut = np.pad(is_eq_lut, (0, n_vocab - len(is_eq_lut)), constant_values=False)
-    else:
-        is_eq_lut = np.zeros(n_vocab, dtype=bool)
     for ch in chunks:
-        acts = ch["actions"]
-        v_sl = ch["valid"]
-        p_sl = v_sl & (acts >= ACTION_PLAY_CARD) & (acts < FIRST_ABILITY_ACTION)
-        is_eq_sl = np.zeros(len(acts), dtype=bool)
-        if np.any(p_sl):
-            p_idx = np.flatnonzero(p_sl)
-            slots = np.clip((acts[p_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1)
-            cids = np.clip(ch["hand_ids"][p_idx, slots], 0, n_vocab - 1)
-            is_eq_sl[p_idx] = is_eq_lut[cids]
-        ch["is_eq_play"] = is_eq_sl
-        ch["is_el_win_bc"] = np.ones(len(acts), dtype=bool)
+        ch["is_el_win_bc"] = np.ones(len(ch["actions"]), dtype=bool)
     chunks.sort(
         key=lambda ch: (
             int(ch["is_eq_play"].sum()),
@@ -2031,6 +2031,7 @@ def collect_onpolicy_el_loss_d1_aux_chunks(
         wincon_bldg_quota_frac=float(wincon_bldg_quota_frac),
         ability_quota_frac=float(ability_quota_frac),
         burn_in=int(burn_in),
+        vocab_names=getattr(encoder, "vocab_names", None),
     )
     for ch in chunks:
         ch["is_el_relabel"] = np.ones(int(seq_len), dtype=bool)
@@ -2501,6 +2502,7 @@ def train_bc_warmstart(
                 spell_quota_frac=float(aux_spell_quota_frac),
                 wincon_bldg_quota_frac=float(aux_wincon_bldg_quota_frac),
                 burn_in=int(aux_burn_in),
+                vocab_names=getattr(encoder, "vocab_names", None),
             )
         del raw_episodes
         gc.collect()

@@ -1742,29 +1742,32 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
 
     cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
     assert cfg.everlight_sample is True
-    assert cfg.everlight_sample_prob == pytest.approx(0.45)
+    assert cfg.everlight_sample_prob == pytest.approx(0.65)
     assert cfg.init_use_ema is True
     assert cfg.bc_warmstart.enabled is False
-    assert cfg.lr == pytest.approx(1.0e-4)
-    assert cfg.lr_end == pytest.approx(3.0e-5)
+    assert cfg.lr == pytest.approx(8.0e-5)
+    assert cfg.lr_end == pytest.approx(2.5e-5)
     assert cfg.ema_decay == pytest.approx(0.985)
     assert cfg.total_updates == 290
     assert cfg.critic_warmup_updates == 10
     assert cfg.opponent_curriculum == []
     assert sum(cfg.opponent_mix.values()) == pytest.approx(1.0)
     assert cfg.opponent_mix["random"] == pytest.approx(0.01)
-    assert cfg.opponent_mix["scripted"] == pytest.approx(0.06)
-    assert cfg.opponent_mix["search_d0"] == pytest.approx(0.05)
-    assert cfg.opponent_mix["search_d1"] == pytest.approx(0.03)
-    assert cfg.opponent_mix["everlight"] == pytest.approx(0.60)
+    assert cfg.opponent_mix["scripted"] == pytest.approx(0.10)
+    assert cfg.opponent_mix["search_d0"] == pytest.approx(0.07)
+    assert cfg.opponent_mix["search_d1"] == pytest.approx(0.05)
+    assert cfg.opponent_mix["everlight"] == pytest.approx(0.52)
     assert cfg.opponent_mix["self_snapshot"] == pytest.approx(0.25)
+    assert cfg.mirror_kl_coef == pytest.approx(0.20)
+    assert cfg.mirror_kl_tile_peak_weight == pytest.approx(0.30)
     assert cfg.meta_deck_pfsp_enabled is True
     assert cfg.meta_deck_sampling_mode == "stratified_30_40_30"
     assert cfg.meta_deck_pfsp_power == pytest.approx(1.0)
-    assert cfg.meta_deck_pfsp_floor == pytest.approx(0.25)
+    assert cfg.meta_deck_pfsp_floor == pytest.approx(0.35)
     assert cfg.meta_deck_pfsp_everlight_only is True
     for focus_deck in ("balloon_cycle", "lavaloon", "3m_pump_bait", "goblin_giant_sparky"):
         assert cfg.meta_deck_focus_weights.get(focus_deck) == pytest.approx(1.5)
+    assert cfg.meta_deck_focus_min_wr == pytest.approx(0.10)
     assert cfg.bc_kl_coef_start == pytest.approx(0.012)
     assert cfg.bc_kl_coef_end == pytest.approx(0.003)
     assert cfg.bc_kl_anneal_updates == 290
@@ -1780,8 +1783,9 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.frozen_bc_kl_anneal_updates == 290
     assert cfg.anchor_refresh_pin_slot is False
     assert cfg.hand_pending_wakeup is False
-    assert cfg.entropy_coef_end == pytest.approx(0.002)
+    assert cfg.entropy_coef_end == pytest.approx(0.0015)
     assert cfg.ent_slot_weight == pytest.approx(0.25)
+    assert cfg.ent_tile_weight == pytest.approx(0.0002)
     assert cfg.slot_uniform_kl_coef == pytest.approx(0.005)
     assert cfg.slot_logit_mean_l2_coef == pytest.approx(5.0e-4)
     assert cfg.adv_norm_min_tier_samples == 64
@@ -1791,16 +1795,19 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.adv_stage_min_tier_samples == 16
     assert cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
     assert cfg.bc_aux_coef == pytest.approx(0.012)
-    assert cfg.bc_aux_coef_end == pytest.approx(0.005)
+    assert cfg.bc_aux_coef_end == pytest.approx(0.008)
     assert cfg.bc_aux_interval == 1
     assert cfg.bc_aux_all_epochs is True
-    assert cfg.bc_aux_eq_weight == pytest.approx(4.5)
+    assert cfg.bc_aux_eq_weight == pytest.approx(5.5)
     assert cfg.bc_aux_type_weight == pytest.approx(0.35)
     assert cfg.bc_aux_type_high_elixir_only is True
     assert cfg.bc_aux_type_min_elixir == pytest.approx(0.90)
     assert cfg.bc_aux_tile_weight == pytest.approx(0.10)
     assert cfg.bc_aux_separate_drill_norm is True
-    assert cfg.bc_aux_drill_ab_type_weight == pytest.approx(2.0)
+    assert cfg.bc_aux_drill_ab_type_weight == pytest.approx(3.0)
+    assert cfg.bc_aux_drill_tile_weight == pytest.approx(0.50)
+    assert cfg.bc_aux_drill_paired_mirror is True
+    assert cfg.bc_aux_drill_mirror_kl_weight == pytest.approx(1.0)
     assert cfg.bc_aux_sil_enabled is True
     assert cfg.bc_aux_sil_sample_frac == pytest.approx(0.15)
     assert cfg.bc_aux_sil_min_adv == pytest.approx(0.0)
@@ -1839,8 +1846,8 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.reward.overflow_grace_elixir == pytest.approx(4.0)
     assert cfg.reward.lambda_ab_retrigger == pytest.approx(0.04)
     assert cfg.reward.lambda_early_heavy_open == pytest.approx(0.0)
-    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v24.pt"
-    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v24"
+    assert cfg.bc_cache_aux_name == "bc_aux_chunks_v25.pt"
+    assert cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v25"
     assert cfg.force_opening_play is False
     assert cfg.force_opening_play_until_update == 0
     assert cfg.high_elixir_wait_min_elixir == pytest.approx(9.80)
@@ -1852,7 +1859,8 @@ def test_v15_phase2b_yaml_config_and_per_env_deck_override() -> None:
     assert cfg.high_elixir_empty_board_min_elixir == pytest.approx(0.985)
     assert cfg.high_elixir_play_margin == pytest.approx(1.0)
     assert cfg.det_eval_seed == 20_000
-    assert cfg.det_eval_everlight_episodes == 24
+    assert cfg.det_eval_everlight_episodes == 48
+    assert cfg.det_eval_everlight_mirror_frac == pytest.approx(0.50)
     assert cfg.det_eval_micro_penalty_threshold == pytest.approx(0.75)
     assert cfg.det_eval_micro_penalty == pytest.approx(0.10)
     assert cfg.det_eval_wait10_penalty == pytest.approx(0.15)
@@ -3312,7 +3320,7 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
     v22_cfg = PPOConfig.from_yaml("configs/phase2b_hog26_2p4m.yaml")
     assert v22_cfg.ema_decay == pytest.approx(0.985)
     assert v22_cfg.adv_stage_loss_only_scale == pytest.approx(0.35)
-    assert v22_cfg.bc_aux_coef_end == pytest.approx(0.005)
+    assert v22_cfg.bc_aux_coef_end == pytest.approx(0.008)
     assert v22_cfg.bc_aux_sil_awr_beta == pytest.approx(0.25)
     assert v22_cfg.bc_aux_sil_awr_max_weight == pytest.approx(2.0)
     assert v22_cfg.bc_aux_sil_awr_unit_mean is True
@@ -3326,8 +3334,8 @@ def test_v18_awr_unit_mean_ability_quota_and_wait10_gate(tmp_path: Path) -> None
     assert v22_cfg.det_eval_everlight_temp == pytest.approx(0.5)
     assert v22_cfg.det_eval_on_wall_stop is True
     assert v22_cfg.max_wall_minutes == pytest.approx(690.0)
-    assert v22_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v24"
-    assert v22_cfg.bc_cache_aux_name == "bc_aux_chunks_v24.pt"
+    assert v22_cfg.sync_prefix == "royaleengine/phase2b_hog26_2p4m_v25"
+    assert v22_cfg.bc_cache_aux_name == "bc_aux_chunks_v25.pt"
 
 
 def test_v19_wait10_clean_hew_force_open_anneal_sil_quota_and_margin(tmp_path: Path) -> None:
@@ -4619,16 +4627,16 @@ def test_v23_p0_fixes_bc_aux_mask_w10_denom_anchor_kl_and_pending_wakeup(
         mult_mid /= step_m
     assert mult_mid < 1.25
 
-    # 8. GPU Kaggle script/notebook sync & v23->v24 hydration (init == frozen_bc == v23/latest.pt)
+    # 8. GPU Kaggle script/notebook sync & v24->v25 hydration (init == frozen_bc == v24/latest.pt)
     gpu_py = Path("scripts/kaggle_kernel/train_royaleengine.py").read_text(encoding="utf-8")
     gpu_nb = json.loads(
         Path("scripts/kaggle_kernel/notebookf4964cd2cc.ipynb").read_text(encoding="utf-8")
     )
     assert "".join(gpu_nb["cells"][0]["source"]) == gpu_py
-    assert "phase2b_hog26_2p4m_v24" in gpu_py
+    assert "phase2b_hog26_2p4m_v25" in gpu_py
     assert 'cfg["frozen_bc_checkpoint"] = str(init_pt)' in gpu_py
     with patch("pathlib.Path.exists", return_value=True):
-        assert "ROYALE_V23_SOURCE_PREFIX" in gpu_py
+        assert "ROYALE_V24_SOURCE_PREFIX" in gpu_py
 
 
 def test_v24_p0_fixes_hand_pending_gate_drill_norm_eq_weight_wait_relabel_and_pfsp(
@@ -4759,6 +4767,272 @@ def test_v24_p0_fixes_hand_pending_gate_drill_norm_eq_weight_wait_relabel_and_pf
         learner._env_opp_deck_name[0] = target_d
         # Simulate record outcome logic check
         assert learner.config.meta_deck_pfsp_everlight_only is True
+
+
+def test_v25_p0_fixes_is_eq_lut_drill_tile_paired_mirror_zpd_pfsp_and_48g_det_eval(
+    tmp_path: Path,
+) -> None:
+    """Verify v25 P0/P1 fixes: is_eq_lut, drill tile weight, paired mirror, ZPD PFSP, & DET_EVAL."""
+    import json
+    from typing import Any
+    from unittest.mock import MagicMock, patch
+
+    from eval.gauntlet import run_fast_det_eval
+    from features.card_stats import build_is_eq_lut
+    from models.dilated_resnet_gru import DilatedResNetGRU
+    from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, HAND_SLOTS, NUM_TILES
+    from sim.deck_pool import META_OPPONENT_DECKS, sample_meta_deck
+    from training.bc_warmstart import _ACTOR_OBS_KEYS, extract_bc_aux_chunks
+
+    # 1. build_is_eq_lut 1-based alignment + extract_bc_aux_chunks is_eq_play population
+    vocab_stub = ["EV1_Witch_Projectile", "Earthquake", "Earthquake_EV1", "BarbLog"]
+    lut = build_is_eq_lut(vocab_stub, len(vocab_stub) + 1)
+    assert len(lut) == 5
+    assert bool(lut[0]) is False  # pad index 0
+    assert bool(lut[1]) is False  # EV1_Witch_Projectile (preceding neighbor)
+    assert bool(lut[2]) is True   # Earthquake -> 1 + 1 = 2
+    assert bool(lut[3]) is True   # Earthquake_EV1 -> 2 + 1 = 3
+    assert bool(lut[4]) is False  # BarbLog
+
+    # 2. Learner _sil_is_eq_lut length & alignment + bc_aux_drill_tile_weight + paired mirror
+    mcfg = DilatedResNetGRUConfig.smoke()
+    cfg = PPOConfig(
+        out_dir=str(tmp_path / "v25_aux"),
+        sync_interval_minutes=0.0,
+        device="cpu",
+        num_envs=2,
+        threads=1,
+        steps_per_rollout=16,
+        seq_len=16,
+        total_updates=1,
+        bc_warmstart=BCWarmstartConfig(enabled=False),
+        model=mcfg,
+        mirror_augment=True,
+        mirror_kl_coef=0.20,
+        mirror_kl_tile_weight=0.35,
+        mirror_kl_tile_peak_weight=0.30,
+        bc_aux_type_weight=0.35,
+        bc_aux_tile_weight=0.10,
+        bc_aux_drill_tile_weight=0.50,
+        bc_aux_drill_paired_mirror=True,
+        bc_aux_drill_mirror_kl_weight=1.0,
+        bc_aux_drill_min_frac=0.40,
+        bc_aux_separate_drill_norm=True,
+        bc_aux_eq_weight=5.5,
+        bc_aux_batch_chunks=4,
+    )
+    with RecurrentPPOLearner(cfg) as learner:
+        learner.prepare_initialization()
+        enc = learner.encoder
+        assert len(learner._sil_is_eq_lut) == len(enc.card_stats_matrix)
+        assert np.array_equal(
+            learner._sil_is_eq_lut,
+            build_is_eq_lut(enc.vocab_names, len(enc.card_stats_matrix)),
+        )
+
+        # Verify extract_bc_aux_chunks sets is_eq_play iff vocab_names is provided
+        enc_b = enc.encode_batch(
+            learner.env.observations[:1, 0],
+            learner.env.masks[:1, 0],
+            stream_ids=np.asarray([0], dtype=np.int64),
+        )
+        sl = 16
+        ep: dict[str, Any] = {}
+        for k in _ACTOR_OBS_KEYS:
+            arr0 = np.asarray(getattr(enc_b, k)[0])
+            ep[k] = np.repeat(arr0[None, ...], sl, axis=0)
+        eq_vocab_idx = enc.vocab_names.index("Earthquake")
+        ep["hand_ids"][:, 0] = eq_vocab_idx + 1
+        ep["type_mask"] = np.ones((sl, 4), dtype=bool)
+        ep["slot_mask"] = np.ones((sl, HAND_SLOTS), dtype=bool)
+        ep["tile_mask"] = np.ones((sl, HAND_SLOTS, NUM_TILES), dtype=bool)
+        ep["dones"] = np.zeros(sl, dtype=np.float32)
+        ep["dones"][-1] = 1.0
+        ep["valid"] = np.ones(sl, dtype=bool)
+        ep["actions"] = np.full(sl, ACTION_WAIT, dtype=np.int64)
+        ep["actions"][10] = ACTION_PLAY_CARD + 0 * NUM_TILES + 25
+        with_vocab = extract_bc_aux_chunks(
+            [ep],
+            enc.card_stats_matrix,
+            seq_len=sl,
+            max_chunks=2,
+            burn_in=4,
+            vocab_names=enc.vocab_names,
+        )
+        no_vocab = extract_bc_aux_chunks(
+            [ep], enc.card_stats_matrix, seq_len=sl, max_chunks=2, burn_in=4
+        )
+        assert "is_eq_play" in with_vocab[0] and bool(with_vocab[0]["is_eq_play"][10]) is True
+        assert "is_eq_play" not in no_vocab[0]
+
+        # Drill tile weight scales drill loss cleanly
+        drill_ch = {k: np.array(with_vocab[0][k], copy=True) for k in with_vocab[0]}
+        drill_ch["is_micro_drill"] = np.ones(sl, dtype=bool)
+        non_drill_ch = {k: np.array(with_vocab[0][k], copy=True) for k in with_vocab[0]}
+        non_drill_ch["is_micro_drill"] = np.zeros(sl, dtype=bool)
+        learner._bc_aux_chunks = [drill_ch, non_drill_ch]
+        learner._has_bc_aux = True
+
+        learner.config.bc_aux_drill_paired_mirror = False
+        learner.config.mirror_augment = False
+        learner.config.bc_aux_drill_tile_weight = 0.10
+        loss_low_tile = float(learner._compute_bc_aux_loss().item())
+        learner.config.bc_aux_drill_tile_weight = 0.50
+        loss_high_tile = float(learner._compute_bc_aux_loss().item())
+        assert loss_high_tile > loss_low_tile
+
+        # Paired mirror symmetry penalty (> 0) for asymmetric model, finite, & differentiable
+        asym_drill_ch = {k: np.array(drill_ch[k], copy=True) for k in drill_ch}
+        asym_drill_ch["grid_base"][:, :8, 4:10, 1:6] = 5.0
+        learner._bc_aux_chunks = [asym_drill_ch]
+        learner.config.mirror_augment = True
+        learner.config.bc_aux_drill_paired_mirror = True
+        learner.config.bc_aux_drill_mirror_kl_weight = 0.0
+        loss_no_sym = learner._compute_bc_aux_loss()
+        learner.config.bc_aux_drill_mirror_kl_weight = 1.0
+        loss_with_sym = learner._compute_bc_aux_loss()
+        assert torch.isfinite(loss_with_sym)
+        assert float(loss_with_sym.item()) > float(loss_no_sym.item())
+        loss_with_sym.backward()
+
+        # Verify Z2-equivariant model yields 0 paired symmetry penalty delta
+        z2_cfg = DilatedResNetGRUConfig.smoke()
+        z2_cfg.z2_equivariant = True
+        orig_model = learner.model
+        learner.model = DilatedResNetGRU(enc.card_stats_matrix, z2_cfg)
+        learner.config.bc_aux_drill_mirror_kl_weight = 0.0
+        z2_no_sym = float(learner._compute_bc_aux_loss().item())
+        learner.config.bc_aux_drill_mirror_kl_weight = 1.0
+        z2_with_sym = float(learner._compute_bc_aux_loss().item())
+        assert z2_with_sym == pytest.approx(z2_no_sym, abs=1e-4)
+        learner.model = orig_model
+
+    # 3. ZPD PFSP: drops >1x focus at <=10% WR, activates >10% WR, & favors learnable hard decks
+    focus = {"goblin_giant_sparky": 5.0}
+    ema_zero = {d.name: 0.50 for d in META_OPPONENT_DECKS}
+    ema_zero["goblin_giant_sparky"] = 0.0
+    rng_z1 = np.random.default_rng(77)
+    picks_base_z = [
+        sample_meta_deck(
+            rng_z1, ema_zero, mode="pfsp", pfsp_power=1.0, pfsp_floor=0.35
+        ).name
+        for _ in range(500)
+    ]
+    rng_z2 = np.random.default_rng(77)
+    picks_zpd_zero = [
+        sample_meta_deck(
+            rng_z2,
+            ema_zero,
+            mode="pfsp",
+            pfsp_power=1.0,
+            pfsp_floor=0.35,
+            deck_weight_multipliers=focus,
+            focus_min_wr=0.10,
+        ).name
+        for _ in range(500)
+    ]
+    assert picks_zpd_zero == picks_base_z  # focus ignored at 0.0 <= 0.10
+
+    ema_above = dict(ema_zero)
+    ema_above["goblin_giant_sparky"] = 0.25
+    rng_a1 = np.random.default_rng(88)
+    picks_base_a = [
+        sample_meta_deck(
+            rng_a1, ema_above, mode="pfsp", pfsp_power=1.0, pfsp_floor=0.35
+        ).name
+        for _ in range(500)
+    ]
+    rng_a2 = np.random.default_rng(88)
+    picks_zpd_above = [
+        sample_meta_deck(
+            rng_a2,
+            ema_above,
+            mode="pfsp",
+            pfsp_power=1.0,
+            pfsp_floor=0.35,
+            deck_weight_multipliers=focus,
+            focus_min_wr=0.10,
+        ).name
+        for _ in range(500)
+    ]
+    assert picks_zpd_above.count("goblin_giant_sparky") > picks_base_a.count("goblin_giant_sparky")
+
+    # 4. run_fast_det_eval splits everlight_episodes by everlight_mirror_frac (Meta + Mirror)
+    class _StubEverlight:
+        firstlight_dir = None
+
+        def __init__(self) -> None:
+            self.seen_decks: list[tuple[str, ...]] = []
+
+        def start_session(self, sid: str, adapter: Any, obs: Any, mask: Any) -> None:
+            self.seen_decks.append(tuple(adapter.own_deck))
+
+        def step_batch(self, items: list[Any], sample: bool = False) -> list[int]:
+            return [0 for _ in items]
+
+        def end_session(self, sid: str) -> None:
+            pass
+
+    from teachers.fl_royale_adapter import FirstLightCatalogIndex
+
+    stub_el = _StubEverlight()
+    with RecurrentPPOLearner(
+        PPOConfig(
+            out_dir=str(tmp_path / "det_split2"),
+            sync_interval_minutes=0.0,
+            device="cpu",
+            num_envs=2,
+            threads=1,
+            steps_per_rollout=16,
+            seq_len=16,
+            total_updates=1,
+            bc_warmstart=BCWarmstartConfig(enabled=False),
+            model=mcfg,
+        )
+    ) as l_det:
+        l_det.prepare_initialization()
+        # Stub out FirstLightCatalogIndex so no external FirstLight dir is required
+
+        fake_cat = MagicMock(spec=FirstLightCatalogIndex)
+        fake_cat.card_names = []
+        with patch("teachers.fl_royale_adapter.CrforgeToFirstLightAdapter") as mock_adp:
+            def _make_adp(*args, **kwargs):
+                m = MagicMock()
+                m.own_deck = kwargs.get("own_deck", [])
+                return m
+
+            mock_adp.side_effect = _make_adp
+            det_res = run_fast_det_eval(
+                l_det.model,
+                l_det.encoder,
+                l_det.card_stats,
+                torch.device("cpu"),
+                episodes_per_opponent=2,
+                everlight_episodes=4,
+                everlight_mirror_frac=0.5,
+                everlight_opponent=stub_el,
+                everlight_catalog=fake_cat,
+                eval_micro_tests=False,
+                mirror_average=False,
+            )
+    assert len(stub_el.seen_decks) == 4
+    assert sum(1 for d in stub_el.seen_decks if d == tuple(HOG_26_EQ.cards)) == 2
+    assert "det_wr_everlight_meta" in det_res
+    assert "det_wr_everlight_mirror" in det_res
+    assert det_res["det_wr_everlight"] == pytest.approx(
+        0.5 * (det_res["det_wr_everlight_meta"] + det_res["det_wr_everlight_mirror"])
+    )
+
+    # 5. Kaggle GPU script/notebook sync & v24/latest.pt warm-start (not best_det.pt)
+    gpu_py = Path("scripts/kaggle_kernel/train_royaleengine.py").read_text(encoding="utf-8")
+    gpu_nb = json.loads(
+        Path("scripts/kaggle_kernel/notebookf4964cd2cc.ipynb").read_text(encoding="utf-8")
+    )
+    assert "".join(gpu_nb["cells"][0]["source"]) == gpu_py
+    assert "phase2b_hog26_2p4m_v25" in gpu_py
+    assert "ROYALE_V24_SOURCE_PREFIX" in gpu_py
+    assert '"latest.pt"' in gpu_py
+    assert 'v24_best_det' not in gpu_py
 
 
 

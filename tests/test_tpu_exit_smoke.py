@@ -195,6 +195,59 @@ def test_tpu_kaggle_notebook_and_script_sync() -> None:
     assert "\n        import torch_xla" not in py_text
 
 
+def test_tpu_exit_episode_to_chunks_is_eq_lut_1_based() -> None:
+    """Verify _episode_to_chunks aligns is_eq_lut to 1-based hand_ids (`0` = pad)."""
+    import numpy as np
+
+    from features.card_stats import STAT_NAMES
+    from training.tpu_exit_trainer import _episode_to_chunks
+
+    vocab_names = ["EV1_Witch_Projectile", "Earthquake", "Earthquake_EV1", "BarbLog"]
+    card_stats_matrix = np.zeros((len(vocab_names) + 1, len(STAT_NAMES)), dtype=np.float32)
+    hand_ids = np.zeros((4, 4), dtype=np.int16)
+    hand_ids[0, 0] = 0  # pad
+    hand_ids[1, 0] = 1  # EV1_Witch_Projectile (must NOT tag as EQ)
+    hand_ids[2, 0] = 2  # Earthquake (vocab[1] -> hand_id 2)
+    hand_ids[3, 0] = 3  # Earthquake_EV1 (vocab[2] -> hand_id 3)
+
+    from sim.action_space import ACTION_PLAY_CARD, HAND_SLOTS, NUM_TILES
+
+    acts = np.array(
+        [
+            ACTION_PLAY_CARD + 10,
+            ACTION_PLAY_CARD + 10,
+            ACTION_PLAY_CARD + 10,
+            ACTION_PLAY_CARD + 10,
+        ],
+        dtype=np.int64,
+    )
+    ep = {
+        "obs_keys": ["hand_ids", "type_mask", "slot_mask", "tile_mask"],
+        "hand_ids": hand_ids,
+        "type_mask": np.ones((4, 4), dtype=bool),
+        "slot_mask": np.ones((4, HAND_SLOTS), dtype=bool),
+        "tile_mask": np.ones((4, HAND_SLOTS, NUM_TILES), dtype=bool),
+        "actions": acts,
+        "rewards": np.zeros(4, dtype=np.float32),
+        "dt_ticks": np.full(4, 10, dtype=np.int32),
+        "dones": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        "valid": np.ones(4, dtype=bool),
+        "sample_weight": np.ones(4, dtype=np.float32),
+        "outcome_target": 0.5,
+    }
+    chunks = _episode_to_chunks(
+        ep,
+        card_stats_matrix,
+        seq_len=4,
+        burn_in=0,
+        gamma=0.998,
+        decision_ticks=10,
+        vocab_names=vocab_names,
+    )
+    assert len(chunks) == 1
+    assert list(chunks[0]["is_eq_play"]) == [False, False, True, True]
+
+
 def test_tpu_exit_everlight_prestart_and_micro_eval_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
