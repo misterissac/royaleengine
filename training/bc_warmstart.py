@@ -1118,14 +1118,17 @@ _TARGETED_D1_KEY_CARDS: frozenset[str] = frozenset(
         "Musketeer",
         "Cannon",
         "Tesla",
-        "XBow",
+        "Xbow",
         "Mortar",
-        "ElixirCollector",
+        "Elixir Collector",
         "GoblinDrill",
         "InfernoTower",
         "Giant",
         "Golem",
         "Pekka",
+        "Balloon",
+        "LavaHound",
+        "GoblinGiant",
     }
 )
 
@@ -1704,7 +1707,7 @@ def collect_onpolicy_el_loss_d1_aux_chunks(
     max_fast_chain: int = 3,
     level: int = 11,
     tower_level: int = 11,
-    horizon_ticks: int = 30,
+    horizon_ticks: int = 60,
     max_candidates: int = 4,
     relabel_stride: int = 2,
     spell_quota_frac: float = 0.50,
@@ -1919,12 +1922,17 @@ def collect_onpolicy_el_loss_d1_aux_chunks(
                                         if dt is not None
                                         else np.array(arr, copy=True)
                                     )
+                                in_map = env_i in t_acts_map
                                 t_act = t_acts_map.get(env_i, ACTION_WAIT)
-                                buf["actions"].append(t_act)
-                                buf["dones"].append(0.0)
-                                buf["valid"].append(
-                                    (env_i in t_acts_map) and (t_act >= ACTION_PLAY_CARD)
+                                is_legal = in_map and is_action_legal_for_factorized_masks(
+                                    t_act,
+                                    enc.type_mask[k_idx],
+                                    enc.slot_mask[k_idx],
+                                    enc.tile_mask[k_idx],
                                 )
+                                buf["actions"].append(t_act if is_legal else ACTION_WAIT)
+                                buf["dones"].append(0.0)
+                                buf["valid"].append(bool(is_legal))
                                 macro_step[env_i] += 1
 
                                 act_i = int(acts[k_idx])

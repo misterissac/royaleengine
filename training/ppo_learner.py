@@ -127,6 +127,7 @@ class PPOConfig:
     decision_ticks: int = 10
     fast_chain_ticks: int = 1
     max_fast_chain: int = 3
+    hand_pending_wakeup: bool = False
     level: int = 11
     tower_level: int = 11
     max_ticks: int | None = None
@@ -169,6 +170,8 @@ class PPOConfig:
     meta_deck_pfsp_power: float = 2.0
     meta_deck_pfsp_ema_alpha: float = 0.15
     meta_deck_pfsp_floor: float = 0.05
+    meta_deck_pfsp_everlight_only: bool = False
+    meta_deck_focus_weights: dict[str, float] = field(default_factory=dict)
     search_d1_max_candidates: int = 4
     search_d1_horizon_ticks: int = 10
     everlight_device: str = "auto"
@@ -213,6 +216,7 @@ class PPOConfig:
     bc_aux_spell_quota: float = 0.40
     bc_aux_wb_quota: float = 0.20
     bc_aux_spell_weight: float = 3.0
+    bc_aux_eq_weight: float = 0.0
     bc_aux_wb_weight: float = 1.5
     bc_aux_type_weight: float = 0.0
     bc_aux_type_high_elixir_only: bool = False
@@ -220,6 +224,8 @@ class PPOConfig:
     bc_aux_tile_weight: float = 0.2
     bc_aux_burn_in: int = 8
     bc_aux_drill_min_frac: float = 0.0
+    bc_aux_separate_drill_norm: bool = True
+    bc_aux_drill_ab_type_weight: float = 2.0
     bc_aux_chunks_path: str = ""
     bc_aux_targeted_d0_episodes: int = 0
     bc_aux_targeted_d0_chunks: int = 0
@@ -237,7 +243,7 @@ class PPOConfig:
     bc_aux_el_relabel_interval: int = 0
     bc_aux_el_relabel_episodes: int = 8
     bc_aux_el_relabel_chunks: int = 24
-    bc_aux_el_relabel_horizon_ticks: int = 30
+    bc_aux_el_relabel_horizon_ticks: int = 60
     bc_aux_el_relabel_stride: int = 2
     bc_aux_el_relabel_max_candidates: int = 4
     bc_aux_d0_spell_quota: float = 0.50
@@ -2376,6 +2382,7 @@ class RecurrentPPOLearner:
             mode=str(self.config.meta_deck_sampling_mode),
             pfsp_power=float(self.config.meta_deck_pfsp_power),
             pfsp_floor=float(self.config.meta_deck_pfsp_floor),
+            deck_weight_multipliers=self.config.meta_deck_focus_weights or None,
         )
 
     def _sample_pfsp_snap_id(self) -> int:
@@ -3205,6 +3212,7 @@ class RecurrentPPOLearner:
         sel_dones: list[np.ndarray] = []
         sel_valid: list[np.ndarray] = []
         sel_spell: list[np.ndarray] = []
+        sel_eq: list[np.ndarray] = []
         sel_wb: list[np.ndarray] = []
         sel_awr: list[np.ndarray] = []
         sel_is_sil: list[np.ndarray] = []
@@ -3232,6 +3240,24 @@ class RecurrentPPOLearner:
                 has_stratified = False
                 sel_spell.append(np.zeros_like(ch["valid"], dtype=bool))
                 sel_wb.append(ch["is_sb_play"])
+            if "is_eq_play" in ch:
+                sel_eq.append(np.asarray(ch["is_eq_play"], dtype=bool))
+            else:
+                eq_sl = np.zeros_like(ch["valid"], dtype=bool)
+                p_sl = (
+                    np.asarray(ch["valid"], dtype=bool)
+                    & (acts_i >= ACTION_PLAY_CARD)
+                    & (acts_i < FIRST_ABILITY_ACTION)
+                )
+                if np.any(p_sl):
+                    p_idx = np.flatnonzero(p_sl)
+                    slots = np.clip(
+                        (acts_i[p_idx] - ACTION_PLAY_CARD) // NUM_TILES, 0, HAND_SLOTS - 1
+                    )
+                    n_v = max(1, len(self._sil_is_eq_lut))
+                    cids = np.clip(obs_d["hand_ids"][p_idx, slots], 0, n_v - 1)
+                    eq_sl[p_idx] = self._sil_is_eq_lut[cids]
+                sel_eq.append(eq_sl)
             if "awr_weight" in ch:
                 sel_awr.append(np.asarray(ch["awr_weight"], dtype=np.float32))
                 sel_is_sil.append(np.ones_like(ch["valid"], dtype=bool))
@@ -3274,6 +3300,11 @@ class RecurrentPPOLearner:
         aux_valid = aux_valid_2d.reshape(-1)
         aux_spell = (
             torch.from_numpy(np.ascontiguousarray(np.stack(sel_spell, axis=1)))
+            .to(self.device)
+            .reshape(-1)
+        )
+        aux_eq = (
+            torch.from_numpy(np.ascontiguousarray(np.stack(sel_eq, axis=1)))
             .to(self.device)
             .reshape(-1)
         )
@@ -3321,6 +3352,10 @@ class RecurrentPPOLearner:
                 torch.full_like(lp_t, float(self.config.bc_aux_sb_weight)),
                 torch.ones_like(lp_t),
             )
+        if float(self.config.bc_aux_eq_weight) > 0.0:
+            sb_w = torch.where(
+                aux_eq, torch.full_like(lp_t, float(self.config.bc_aux_eq_weight)), sb_w
+            )
         is_play_raw = (aux_acts >= ACTION_PLAY_CARD) & (aux_acts < FIRST_ABILITY_ACTION)
         is_ab0_raw = aux_acts == FIRST_ABILITY_ACTION
         is_ab1_raw = aux_acts == (FIRST_ABILITY_ACTION + 1)
@@ -3351,46 +3386,91 @@ class RecurrentPPOLearner:
                 sil_mean = aux_awr[sil_play].mean().clamp_min(1e-6)
                 aux_awr = torch.where(sil_play, aux_awr / sil_mean, aux_awr)
         policy_valid = aux_valid & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
+        slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
         type_w = float(self.config.bc_aux_type_weight)
-        if type_w > 0.0 and bool(policy_valid.any()):
-            if bool(self.config.bc_aux_type_high_elixir_only):
-                g_aux = aux_obs["global_scalars"].reshape(-1, aux_obs["global_scalars"].shape[-1])
-                no_pending_aux = g_aux[:, 33:49:4].sum(dim=-1) < 0.5
-                hi_mask = policy_valid & (
-                    (
-                        is_play
-                        & (g_aux[:, 7] >= float(self.config.bc_aux_type_min_elixir))
-                        & no_pending_aux
+        ab_mult = max(1.0, float(self.config.bc_aux_drill_ab_type_weight))
+        g_aux = (
+            aux_obs["global_scalars"].reshape(-1, aux_obs["global_scalars"].shape[-1])
+            if (type_w > 0.0 and bool(self.config.bc_aux_type_high_elixir_only))
+            else None
+        )
+        no_pending_aux = g_aux[:, 33:49:4].sum(dim=-1) < 0.5 if g_aux is not None else None
+
+        def _subset_aux_loss(sub_mask: torch.Tensor) -> tuple[torch.Tensor, bool]:
+            sub_play = is_play & sub_mask
+            sub_ab = is_ab_act & sub_mask
+            sub_pol = policy_valid & sub_mask
+            has_any = False
+
+            if type_w > 0.0 and bool(sub_pol.any()):
+                if g_aux is not None and no_pending_aux is not None:
+                    type_mask_use = sub_pol & (
+                        (
+                            sub_play
+                            & (g_aux[:, 7] >= float(self.config.bc_aux_type_min_elixir))
+                            & no_pending_aux
+                        )
+                        | sub_ab
+                        | (aux_is_drill & sub_play)
                     )
-                    | is_ab_act
-                    | (aux_is_drill & is_play)
-                )
-                if bool(hi_mask.any()):
-                    w_type = hi_mask.float()
+                else:
+                    type_mask_use = sub_pol
+                if bool(type_mask_use.any()):
+                    w_type = torch.where(
+                        sub_ab & type_mask_use,
+                        torch.full_like(lp_t, ab_mult),
+                        type_mask_use.float(),
+                    )
                     type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
+                    has_any = True
                 else:
                     type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
             else:
-                w_type = policy_valid.float()
-                type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
-        else:
-            type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
-        slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
-        w_slot = slot_multi.float() * sb_w * aux_awr
-        if bool((w_slot > 0.0).any()):
-            slot_nll = (-lp_s * w_slot).sum() / w_slot.sum().clamp_min(1e-6)
-        else:
-            slot_nll = torch.zeros((), device=self.device, dtype=torch.float32)
-        w_tile = is_play.float() * sb_w * aux_awr
-        if bool((w_tile > 0.0).any()):
-            tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1e-6)
-        else:
-            tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
-        return (
-            type_w * type_nll
-            + 1.5 * slot_nll
-            + float(self.config.bc_aux_tile_weight) * tile_nll
-        )
+                type_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+
+            w_slot = (slot_multi & sub_mask).float() * sb_w * aux_awr
+            if bool((w_slot > 0.0).any()):
+                slot_nll = (-lp_s * w_slot).sum() / w_slot.sum().clamp_min(1e-6)
+                has_any = True
+            else:
+                slot_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+
+            w_tile = sub_play.float() * sb_w * aux_awr
+            if bool((w_tile > 0.0).any()):
+                tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1e-6)
+                has_any = True
+            else:
+                tile_nll = torch.zeros((), device=self.device, dtype=torch.float32)
+
+            loss_sub = (
+                type_w * type_nll
+                + 1.5 * slot_nll
+                + float(self.config.bc_aux_tile_weight) * tile_nll
+            )
+            return loss_sub, has_any
+
+        if (
+            bool(self.config.bc_aux_separate_drill_norm)
+            and bool(aux_is_drill.any())
+            and bool((~aux_is_drill).any())
+        ):
+            drill_loss, has_drill = _subset_aux_loss(aux_is_drill)
+            base_loss, has_base = _subset_aux_loss(~aux_is_drill)
+            if has_drill and has_base:
+                d_min = float(self.config.bc_aux_drill_min_frac)
+                drill_alpha = (
+                    float(np.clip(d_min, 0.1, 0.9))
+                    if d_min > 0.0
+                    else float(aux_is_drill.float().mean().item())
+                )
+                return (1.0 - drill_alpha) * base_loss + drill_alpha * drill_loss
+            if has_drill:
+                return drill_loss
+            if has_base:
+                return base_loss
+            return torch.zeros((), device=self.device, dtype=torch.float32)
+
+        return _subset_aux_loss(torch.ones_like(aux_valid))[0]
 
     def _reset_env(self) -> None:
         if self.config.opponent == "mixed":
@@ -4160,7 +4240,11 @@ class RecurrentPPOLearner:
             s_id = int(self._env_snap_id[env_i]) if opp_k == "self_snapshot" else -1
             rollout_outcomes.append((opp_k, float(outcome), s_id))
             prev_deck = self._env_opp_deck_name[env_i]
-            if opp_k != "self_snapshot" and prev_deck in self._meta_deck_ema_wr:
+            pfsp_el_only = bool(self.config.meta_deck_pfsp_everlight_only) and _config_uses_opponent(
+                self.config, "everlight"
+            )
+            pfsp_opp_match = (opp_k == "everlight") if pfsp_el_only else (opp_k != "self_snapshot")
+            if pfsp_opp_match and prev_deck in self._meta_deck_ema_wr:
                 alpha_m = float(np.clip(self.config.meta_deck_pfsp_ema_alpha, 0.0, 1.0))
                 self._meta_deck_ema_wr[prev_deck] = (
                     (1.0 - alpha_m) * self._meta_deck_ema_wr[prev_deck] + alpha_m * float(outcome)
@@ -4710,8 +4794,12 @@ class RecurrentPPOLearner:
                                 chain_cnt[s] = 0
                                 continue
                             cur_hp = obs_sub[env_i, seat_i, hand_pending_idx] > 0
-                            pending_wake = (chain_cnt[s] < max_chain) and has_hand_pending_wakeup(
-                                prev_hand_pending[s], cur_hp, masks_sub[env_i, seat_i]
+                            pending_wake = (
+                                bool(self.config.hand_pending_wakeup)
+                                and (chain_cnt[s] < max_chain)
+                                and has_hand_pending_wakeup(
+                                    prev_hand_pending[s], cur_hp, masks_sub[env_i, seat_i]
+                                )
                             )
                             chain_wake = False
                             if last_non_wait[s] and chain_cnt[s] < max_chain:
@@ -5812,6 +5900,7 @@ class RecurrentPPOLearner:
                 decision_ticks=int(self.config.decision_ticks),
                 fast_chain_ticks=int(self.config.fast_chain_ticks),
                 max_fast_chain=int(self.config.max_fast_chain),
+                hand_pending_wakeup=bool(self.config.hand_pending_wakeup),
                 level=int(self.config.level),
                 tower_level=int(self.config.tower_level),
                 seed=int(self.config.det_eval_seed),

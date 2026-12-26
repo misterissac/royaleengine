@@ -1,15 +1,15 @@
-# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v23) for Kaggle 2x T4 DDP
+# Phase 2B Continuation Backbone A (2.49M params with self-cycle, v24) for Kaggle 2x T4 DDP
 out_dir: "runs/phase2b_hog26_2p4m"
 device: "auto"
 seed: 42
 opponent: "mixed"
 opponent_mix:
-  random: 0.02
-  scripted: 0.12
-  search_d0: 0.08
-  search_d1: 0.02
-  everlight: 0.48
-  self_snapshot: 0.28
+  random: 0.01
+  scripted: 0.06
+  search_d0: 0.05
+  search_d1: 0.03
+  everlight: 0.60
+  self_snapshot: 0.25
 opponent_curriculum: []
 random_cap_wr_threshold: 0.95
 random_cap_prob: 0.10
@@ -29,6 +29,12 @@ meta_deck_sampling_mode: "stratified_30_40_30"
 meta_deck_pfsp_power: 1.0
 meta_deck_pfsp_ema_alpha: 0.15
 meta_deck_pfsp_floor: 0.25
+meta_deck_pfsp_everlight_only: true
+meta_deck_focus_weights:
+  balloon_cycle: 1.5
+  lavaloon: 1.5
+  3m_pump_bait: 1.5
+  goblin_giant_sparky: 1.5
 search_d1_max_candidates: 4
 search_d1_horizon_ticks: 10
 everlight_device: "auto"
@@ -45,7 +51,7 @@ bc_kl_coef_end: 0.003
 bc_kl_anneal_updates: 290
 adaptive_bc_kl_target: 0.28
 adaptive_bc_kl_band: 0.04
-adaptive_bc_kl_min_mult: 0.5
+adaptive_bc_kl_min_mult: 0.75
 adaptive_bc_kl_max_mult: 2.0
 adaptive_bc_kl_step: 1.15
 frozen_bc_kl_coef: 0.004
@@ -57,11 +63,11 @@ anchor_refresh_ema: 0.80
 anchor_refresh_min_wr: 0.60
 anchor_refresh_max_wait10_rate: 0.02
 anchor_refresh_pin_slot: false
-bc_aux_coef: 0.005
-bc_aux_coef_end: 0.002
+bc_aux_coef: 0.012
+bc_aux_coef_end: 0.005
 bc_aux_anneal_updates: 290
-bc_aux_interval: 2
-bc_aux_all_epochs: false
+bc_aux_interval: 1
+bc_aux_all_epochs: true
 bc_aux_max_chunks: 80
 bc_aux_batch_chunks: 8
 bc_aux_sb_weight: 1.75
@@ -69,19 +75,22 @@ bc_aux_sb_cap: 0.65
 bc_aux_spell_quota: 0.40
 bc_aux_wb_quota: 0.20
 bc_aux_spell_weight: 3.0
+bc_aux_eq_weight: 4.5
 bc_aux_wb_weight: 1.5
-bc_aux_type_weight: 0.08
+bc_aux_type_weight: 0.35
 bc_aux_type_high_elixir_only: true
 bc_aux_type_min_elixir: 0.90
 bc_aux_tile_weight: 0.10
 bc_aux_burn_in: 8
-bc_aux_drill_min_frac: 0.25
+bc_aux_drill_min_frac: 0.40
+bc_aux_separate_drill_norm: true
+bc_aux_drill_ab_type_weight: 2.0
 bc_aux_chunks_path: ""
 bc_aux_targeted_d0_episodes: 16
 bc_aux_targeted_d0_chunks: 16
 bc_aux_targeted_d1_episodes: 16
 bc_aux_targeted_d1_chunks: 16
-bc_aux_targeted_d1_horizon_ticks: 40
+bc_aux_targeted_d1_horizon_ticks: 60
 bc_aux_include_spell_micro_drills: true
 bc_aux_micro_drill_categories:
   - "A_anti_eq_cannon"
@@ -94,6 +103,7 @@ bc_aux_targeted_micro_drill_ids:
   - "anti_eq_high_cannon_vs_hog_eq"
   - "eq_spell_finish_low_tower"
   - "eq_hit_cannon_and_tower"
+  - "hog_then_optimal_eq"
   - "evo_cannon_barrage_defense"
   - "barb_barrel_vs_goblin_barrel"
   - "mighty_miner_latest_copy_ability_retarget"
@@ -101,10 +111,10 @@ bc_aux_targeted_micro_drill_ids:
 bc_aux_targeted_micro_drill_repeats: 3
 bc_aux_el_win_episodes: 0
 bc_aux_el_win_chunks: 0
-bc_aux_el_relabel_interval: 50
+bc_aux_el_relabel_interval: 0
 bc_aux_el_relabel_episodes: 8
 bc_aux_el_relabel_chunks: 24
-bc_aux_el_relabel_horizon_ticks: 30
+bc_aux_el_relabel_horizon_ticks: 60
 bc_aux_el_relabel_stride: 2
 bc_aux_el_relabel_max_candidates: 4
 bc_aux_d0_spell_quota: 0.55
@@ -114,7 +124,7 @@ bc_aux_d1_spell_quota: 0.50
 bc_aux_d1_wb_quota: 0.25
 bc_aux_d1_ability_quota: 0.25
 bc_aux_sil_enabled: true
-bc_aux_sil_sample_frac: 0.35
+bc_aux_sil_sample_frac: 0.15
 bc_aux_sil_everlight_max_chunks: 80
 bc_aux_sil_mirror_max_chunks: 48
 bc_aux_sil_everlight_frac: 0.70
@@ -126,9 +136,9 @@ bc_aux_sil_min_tile_prob: 0.03
 bc_aux_sil_awr_beta: 0.25
 bc_aux_sil_awr_max_weight: 2.0
 bc_aux_sil_awr_unit_mean: true
-bc_aux_sil_eq_quota: 0.20
-bc_aux_sil_spell_quota: 0.35
-bc_aux_sil_spell_wb_quota: 0.50
+bc_aux_sil_eq_quota: 0.35
+bc_aux_sil_spell_quota: 0.50
+bc_aux_sil_spell_wb_quota: 0.65
 mask_critic_opp_tier: false
 
 env:
@@ -137,6 +147,7 @@ env:
   decision_ticks: 10
   fast_chain_ticks: 1
   max_fast_chain: 3
+  hand_pending_wakeup: false
   level: 11
   tower_level: 11
   max_ticks: null
@@ -227,7 +238,7 @@ ppo:
   p_win_coef: 0.50
   p_win_label_smoothing: 0.05
   entropy_coef_start: 0.004
-  entropy_coef_end: 0.001
+  entropy_coef_end: 0.002
   ent_slot_weight: 0.25
   ent_tile_weight: 0.0005
   slot_uniform_kl_coef: 0.005
@@ -261,7 +272,7 @@ checkpoint_sync:
   sync_local_dir: "runs/phase2b_hog26_remote"
   sync_hf_repo_id: ""
   sync_r2_bucket: ""
-  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v23"
+  sync_prefix: "royaleengine/phase2b_hog26_2p4m_v24"
   sync_primary_metric: "det_composite_score"
   keep_top_k: 3
   milestone_interval: 1000000
@@ -289,5 +300,5 @@ checkpoint_sync:
   best_el_min_update: 50
   max_wall_minutes: 690.0
   bc_cache_init_name: "bc_init_2p4m_v14.pt"
-  bc_cache_aux_name: "bc_aux_chunks_v23.pt"
+  bc_cache_aux_name: "bc_aux_chunks_v24.pt"
   milestone_updates: [100, 200, 290]

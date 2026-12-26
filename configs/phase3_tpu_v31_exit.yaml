@@ -7,6 +7,7 @@ env:
   decision_ticks: 10
   fast_chain_ticks: 1
   max_fast_chain: 3
+  hand_pending_wakeup: false
   level: 11
   tower_level: 11
   ability_retrigger_min_ticks: 40
@@ -61,6 +62,7 @@ bc:
     - anti_eq_high_cannon_vs_hog_eq
     - eq_spell_finish_low_tower
     - eq_hit_cannon_and_tower
+    - hog_then_optimal_eq
     - evo_cannon_barrage_defense
     - barb_barrel_vs_goblin_barrel
     - mighty_miner_latest_copy_ability_retarget
@@ -88,6 +90,11 @@ exit:
   meta_deck_pfsp_power: 1.0
   meta_deck_pfsp_ema_alpha: 0.15
   meta_deck_pfsp_floor: 0.25
+  meta_deck_focus_weights:
+    balloon_cycle: 1.5
+    lavaloon: 1.5
+    3m_pump_bait: 1.5
+    goblin_giant_sparky: 1.5
   eq_buffer_quota: 0.20
   spell_buffer_quota: 0.35
   win_sample_weight: 1.5

@@ -1,4 +1,4 @@
-"""Tests for 28 deterministic micro-tests, replay export, gauntlet, and OCI eval daemon."""
+"""Tests for 29 deterministic micro-tests, replay export, gauntlet, and OCI eval daemon."""
 
 from __future__ import annotations
 
@@ -27,12 +27,12 @@ def crforge_paths():
     return resolve_crforge_paths()
 
 
-def test_all_28_micro_tests_deterministic_and_discriminating() -> None:
+def test_all_29_micro_tests_deterministic_and_discriminating() -> None:
     suite = MicroTestSuite()
-    assert len(suite.drills) == 28
+    assert len(suite.drills) == 29
 
     ref1 = suite.run(use_reference=True)
-    assert ref1.passed == 28 and ref1.total == 28, [
+    assert ref1.passed == 29 and ref1.total == 29, [
         (o.drill_id, o.reason) for o in ref1.outcomes if not o.passed
     ]
 
@@ -130,6 +130,71 @@ def test_anti_eq_high_cannon_drill_geometry_and_push_requirement() -> None:
         es_out = suite._run_one(vb, es_spec, _es_pol, np.random.default_rng(1))
         assert es_out.passed, es_out.reason
         assert es_out.metrics["own_loss"] <= 200
+
+
+def test_hog_then_optimal_eq_drill_sequence_and_tile_requirement() -> None:
+    """Hog+EQ drill requires Hog Rider first, then optimal EQ (6, 22) (or mirror (11, 22))."""
+    from eval.micro_tests import _find_card_slot, _nearest_open_tile
+    from sim.action_space import ACTION_WAIT
+
+    suite = MicroTestSuite()
+    spec = next(d for d in suite.drills if d.drill_id == "hog_then_optimal_eq")
+
+    # 1. Reference policy: HogRider (3, 14) -> Earthquake (6, 22) passes without waking King
+    ref_out = suite.run(use_reference=True, drill_ids=[spec.drill_id]).outcomes[0]
+    assert ref_out.passed, ref_out.reason
+    assert ref_out.metrics["en_dmg"] >= 1000
+    assert ref_out.metrics["premature_king"] is False
+
+    def _run_seq(plays: list[tuple[int, str, tuple[int, int]]]):
+        with VectorBattle(
+            1,
+            1,
+            install=suite.install_dir,
+            tables=suite.tables_dir,
+            config=LadderConfig(decision_ticks=5, max_ticks=6000, arena=suite.arena),
+            jvm_args=default_jvm_args(),
+        ) as vb:
+            name_to_id = {n: i for i, n in enumerate(vb.vocabulary)}
+            state = {"i": 0}
+
+            def _pol(obs: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> int:
+                idx = state["i"]
+                if idx < len(plays):
+                    min_step, cname, ctile = plays[idx]
+                    if state.get("step", 0) >= min_step:
+                        sl = _find_card_slot(obs, vb.schema, name_to_id[cname])
+                        if sl is not None:
+                            act = _nearest_open_tile(mask, vb.schema, sl, ctile[0], ctile[1])
+                            if act is not None:
+                                state["i"] = idx + 1
+                                state["step"] = state.get("step", 0) + 1
+                                return act
+                state["step"] = state.get("step", 0) + 1
+                return ACTION_WAIT
+
+            return suite._run_one(vb, spec, _pol, np.random.default_rng(1))
+
+    # 2. Positive variants: right-lane Z2 mirror and slightly delayed EQ follow-up pass
+    mir_out = _run_seq([(0, "HogRider", (14, 14)), (1, "Earthquake", (11, 22))])
+    assert mir_out.passed, mir_out.reason
+    assert mir_out.metrics["en_dmg"] >= 1000
+
+    delayed_out = _run_seq([(0, "HogRider", (3, 14)), (4, "Earthquake", (6, 22))])
+    assert delayed_out.passed, delayed_out.reason
+    assert delayed_out.metrics["en_dmg"] >= 750
+
+    # 3. Negative cases: single-card, reversed order, off-tile EQ, or wrong-lane EQ must fail
+    assert not _run_seq([(0, "HogRider", (3, 14))]).passed
+    assert not _run_seq([(0, "Earthquake", (6, 22))]).passed
+    assert not _run_seq([(0, "Earthquake", (6, 22)), (1, "HogRider", (3, 14))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (3, 25))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (6, 23))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (5, 22))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (7, 22))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (6, 21))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (9, 19))]).passed
+    assert not _run_seq([(0, "HogRider", (3, 14)), (1, "Earthquake", (11, 22))]).passed
 
 
 def test_replay_export_gauntlet_and_oci_daemon_end_to_end(tmp_path, crforge_paths) -> None:

@@ -114,12 +114,16 @@ def test_tpu_exit_yaml_and_stratified_eq_buffer_and_pfsp() -> None:
     assert cfg.meta_deck_pfsp_floor == pytest.approx(0.25)
     assert cfg.eq_buffer_quota == pytest.approx(0.20)
     assert cfg.spell_buffer_quota == pytest.approx(0.35)
+    assert cfg.hand_pending_wakeup is False
+    for focus_deck in ("balloon_cycle", "lavaloon", "3m_pump_bait", "goblin_giant_sparky"):
+        assert cfg.meta_deck_focus_weights.get(focus_deck) == pytest.approx(1.5)
     assert cfg.eq_weight == pytest.approx(2.5)
     assert cfg.det_eval_wait10_hard_gate is True
     assert cfg.det_eval_everlight_temp == pytest.approx(0.5)
     assert "H_dual_ability_economy" in cfg.bc_micro_drill_categories
     assert "anti_eq_high_cannon_vs_hog_eq" in cfg.bc_targeted_micro_drill_ids
     assert "eq_spell_finish_low_tower" in cfg.bc_targeted_micro_drill_ids
+    assert "hog_then_optimal_eq" in cfg.bc_targeted_micro_drill_ids
     assert cfg.bc_targeted_micro_drill_repeats == 3
     assert cfg.det_eval_wait10_min_clean_samples == 20
     assert cfg.det_eval_wait10_uncond_threshold == pytest.approx(0.005)
@@ -277,3 +281,177 @@ def test_tpu_exit_everlight_prestart_and_micro_eval_smoke(
         assert 0.0 <= row["det_wr_everlight"] <= 1.0
         assert 0.0 <= row["det_wr_everlight_t05"] <= 1.0
         assert 0.0 <= row["det_micro_pass_rate"] <= 1.0
+
+
+def test_tpu_exit_uneven_episodes_and_early_done_lookahead() -> None:
+    """Verify autoreset=True handles uneven wave lengths and early-done scratch lookahead."""
+    import numpy as np
+    from crforge_env import LadderConfig, ScriptedBot, VectorBattle
+
+    from features.card_stats import CardStatsTable
+    from features.encoder import ObsEncoder
+    from sim.crforge_snapshot import SnapshotManager, default_arena
+    from sim.deck_pool import HOG_26_EQ
+    from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+    from teachers.search_teacher import SearchTeacher
+    from training.tpu_exit_trainer import (
+        TPUExitConfig,
+        _collect_and_relabel_episodes,
+        _neural_lookahead_relabel,
+    )
+
+    tables_261210 = Path("~/.crforge/tables/17.456.261210").expanduser()
+    if not tables_261210.is_dir():
+        pytest.skip("17.456.261210 tables not available locally")
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths(None, tables_261210)
+    stats_tbl = CardStatsTable(tbl)
+    arena_name = default_arena(tbl)
+
+    small_cfg = DilatedResNetGRUConfig.smoke()
+    small_cfg.use_tower_troop_obs = True
+    small_cfg.z2_equivariant = True
+    small_cfg.wait_bias = 0.0
+    cfg = TPUExitConfig(
+        num_envs=4,
+        threads=2,
+        max_ticks=4000,
+        tables=str(tables_261210),
+        enable_tower_troop_obs=True,
+        hand_pending_wakeup=False,
+        model=small_cfg,
+        seq_len=16,
+        burn_in=4,
+        relabel_max_per_episode=3,
+        relabel_horizon_ticks=20,
+        relabel_max_candidates=3,
+        relabel_mode="neural_lookahead",
+        relabel_min_margin=-1.0,
+        use_everlight=False,
+    )
+
+    with (
+        VectorBattle(
+            4,
+            2,
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(decision_ticks=1, level=11, tower_level=11, max_ticks=4000, arena=arena_name),
+            jvm_args=default_jvm_args(),
+        ) as vb,
+        VectorBattle(
+            8,
+            2,
+            install=inst,
+            tables=tbl,
+            config=LadderConfig(decision_ticks=10, level=11, tower_level=11, max_ticks=4000, arena=arena_name),
+            jvm_args=default_jvm_args(),
+        ) as scratch_vb,
+    ):
+        vb.set_autoreset(True)
+        scratch_vb.set_autoreset(True)
+        scratch_vb.reset(
+            list(range(1, 9)),
+            list(HOG_26_EQ.cards),
+            list(HOG_26_EQ.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(HOG_26_EQ.slots),
+        )
+        encoder = ObsEncoder(vb.schema, vb.vocabulary, stats_tbl, enable_tower_troop_obs=True, seed=11)
+        la_encoder = ObsEncoder(vb.schema, vb.vocabulary, stats_tbl, enable_tower_troop_obs=True, seed=12)
+        student = DilatedResNetGRU(encoder.card_stats_matrix, small_cfg)
+        student.eval()
+        teacher_d0 = SearchTeacher(depth=0, card_stats=stats_tbl, install=inst, tables=tbl).bind(vb)
+        teacher_d1 = SearchTeacher(
+            depth=1, horizon_ticks=15, max_candidates=3, card_stats=stats_tbl, install=inst, tables=tbl
+        ).bind(vb)
+        scripted_bot = ScriptedBot().bind(vb)
+
+        try:
+            chunks, stats = _collect_and_relabel_episodes(
+                cfg,
+                vb,
+                encoder,
+                stats_tbl,
+                num_episodes=4,
+                opp_mix={"scripted": 0.5, "search_d1": 0.5},
+                student_model=student,
+                snap_states=[],
+                fl_opp=None,
+                fl_cat=None,
+                teacher_d0=teacher_d0,
+                teacher_d1=teacher_d1,
+                scripted_bot=scripted_bot,
+                seed=777,
+                is_bc_round=False,
+                scratch_vb=scratch_vb,
+                la_encoder=la_encoder,
+            )
+            assert int(stats["episodes"]) == 4
+            assert len(chunks) > 0
+
+            # Force early termination inside scratch_vb before n_steps=4 finishes
+            with VectorBattle(
+                8,
+                2,
+                install=inst,
+                tables=tbl,
+                config=LadderConfig(decision_ticks=10, level=11, tower_level=11, max_ticks=25, arena=arena_name),
+                jvm_args=default_jvm_args(),
+            ) as short_scratch:
+                short_scratch.set_autoreset(True)
+                short_scratch.reset(
+                    list(range(1, 9)),
+                    list(HOG_26_EQ.cards),
+                    list(HOG_26_EQ.cards),
+                    slots0=list(HOG_26_EQ.slots),
+                    slots1=list(HOG_26_EQ.slots),
+                )
+                vb.reset(
+                    [101, 102, 103, 104],
+                    list(HOG_26_EQ.cards),
+                    list(HOG_26_EQ.cards),
+                    slots0=list(HOG_26_EQ.slots),
+                    slots1=list(HOG_26_EQ.slots),
+                )
+                vb.actions[:] = 0
+                vb.step()
+                t_now = int(vb.observations[0, 0, int(vb.schema.header["tick"][0])])
+                vb.actions[:] = 0
+                vb.step()
+                vb.actions[:] = 0
+                vb.step()
+                rep_str = SnapshotManager.export_replay(vb, 0)
+                wave_eps = [
+                    {
+                        "actions": np.asarray([0, 0], dtype=np.int64),
+                        "sample_weight": np.asarray([0.0, 0.0], dtype=np.float32),
+                    }
+                ]
+                hx_np = np.zeros(small_cfg.gru_dim, dtype=np.float16)
+                cfg_early = TPUExitConfig(
+                    num_envs=4,
+                    threads=2,
+                    tables=str(tables_261210),
+                    enable_tower_troop_obs=True,
+                    model=small_cfg,
+                    relabel_horizon_ticks=40,
+                    relabel_max_candidates=3,
+                    relabel_min_margin=-10.0,
+                )
+                relab_n = _neural_lookahead_relabel(
+                    cfg_early,
+                    vb,
+                    short_scratch,
+                    la_encoder,
+                    student,
+                    teacher_d0,
+                    wave_eps,
+                    [(0, rep_str, t_now, 0, 1, "search_d1", hx_np, (False, False))],
+                    np.random.default_rng(9),
+                )
+                assert relab_n >= 0
+        finally:
+            teacher_d0.close()
+            teacher_d1.close()

@@ -706,6 +706,7 @@ def run_gauntlet(
     decision_ticks: int = 5,
     fast_chain_ticks: int = 1,
     max_fast_chain: int = 3,
+    hand_pending_wakeup: bool = False,
     install: str | Path | None = None,
     tables: str | Path | None = None,
     elo_tracker: EloTracker | None = None,
@@ -805,7 +806,8 @@ def run_gauntlet(
                         a_opp = ACTION_WAIT
                         cur_hp = vb.observations[0, cand_seat, hand_pending_idx] > 0
                         pending_wake = (
-                            use_chain
+                            bool(hand_pending_wakeup)
+                            and use_chain
                             and cand_chain_count < max_ch
                             and has_hand_pending_wakeup(
                                 prev_hand_pending, cur_hp, vb.masks[0, cand_seat]
@@ -944,6 +946,7 @@ def run_fast_det_eval(
     decision_ticks: int = 10,
     fast_chain_ticks: int = 1,
     max_fast_chain: int = 3,
+    hand_pending_wakeup: bool = False,
     level: int = 11,
     tower_level: int = 11,
     seed: int = 20_000,
@@ -1280,8 +1283,10 @@ def run_fast_det_eval(
                                         cur_hp = (
                                             vb.observations[i, c_seat, hand_pending_idx] > 0
                                         )
-                                        pending_wake = cand_chain_cnt[i] < max_ch and (
-                                            has_hand_pending_wakeup(
+                                        pending_wake = (
+                                            bool(hand_pending_wakeup)
+                                            and cand_chain_cnt[i] < max_ch
+                                            and has_hand_pending_wakeup(
                                                 prev_hand_pending[i],
                                                 cur_hp,
                                                 vb.masks[i, c_seat],

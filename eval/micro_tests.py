@@ -1,4 +1,4 @@
-"""28 deterministic Hog 2.6 EQ tactical drills (post-Sept 29, 2025 Champion/Hero rules)."""
+"""29 deterministic Hog 2.6 EQ tactical drills (post-Sept 29, 2025 Champion/Hero rules)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import numpy as np
 from crforge_env import LadderConfig, SideSetup, VectorBattle
 from crforge_env.schema import Schema
 
-from sim.action_space import ACTION_WAIT
+from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION
 from sim.crforge_snapshot import SnapshotManager, default_arena
 from sim.deck_pool import (
     HOG_26_EQ,
@@ -210,7 +210,7 @@ def _play_specific_card(
 
 
 def build_default_drills() -> list[DrillSpec]:
-    """Return all 28 deterministic Hog 2.6 EQ tactical drills."""
+    """Return all 29 deterministic Hog 2.6 EQ tactical drills."""
     hog_musk = get_deck_by_name("hog_26_musk")
     log_bait = get_deck_by_name("log_bait_classic")
     xbow = get_deck_by_name("xbow_30")
@@ -594,7 +594,7 @@ def build_default_drills() -> list[DrillSpec]:
             ref_card="ElectroSpirit",
             ref_tile=(14, 9),
         ),
-        # --- F. Hog + EQ Offense & Siege Counter (4) ---
+        # --- F. Hog + EQ Offense & Siege Counter (5) ---
         DrillSpec(
             drill_id="hog_bridge_punish_open_lane",
             category="F_hog_eq_offense",
@@ -632,6 +632,30 @@ def build_default_drills() -> list[DrillSpec]:
             min_enemy_tower_dmg=120,
             ref_card="Earthquake",
             ref_tile=(3, 25),
+        ),
+        DrillSpec(
+            drill_id="hog_then_optimal_eq",
+            category="F_hog_eq_offense",
+            description=(
+                "Play Hog Rider at bridge (3, 14) then cast optimal Earthquake (6, 22) "
+                "clipping high center Cannon and Princess Tower"
+            ),
+            deck0=HOG_26_EQ,
+            deck1=hog_musk,
+            seed=605,
+            required_own_cards=("HogRider", "Earthquake"),
+            required_opp_cards=("Cannon",),
+            min_own_elixir=7,
+            min_opp_elixir=4,
+            opp_opening_plays=(("Cannon", (8, 12)),),  # seat 1 (8,12) -> seat 0 (9,19)
+            opp_followup_plays=(),
+            eval_steps=44,
+            check_mode="hog_then_eq_optimal",
+            min_enemy_tower_dmg=750,
+            forbid_enemy_king_wake=True,
+            ref_card="HogRider",
+            ref_tile=(3, 14),
+            ref_followup_plays=(("Earthquake", (6, 22)),),
         ),
         DrillSpec(
             drill_id="eq_spell_finish_low_tower",
@@ -787,7 +811,7 @@ def build_default_drills() -> list[DrillSpec]:
 
 
 class MicroTestSuite:
-    """Executes the 28 deterministic Hog 2.6 EQ drills via `SnapshotManager.resync_from_replay`."""
+    """Executes the 29 deterministic Hog 2.6 EQ drills via `SnapshotManager.resync_from_replay`."""
 
     def __init__(
         self,
@@ -1070,6 +1094,7 @@ class MicroTestSuite:
         x2_after = None
         leaked_total = 0.0
         played_non_wait = 0
+        card_plays: list[tuple[int, str, tuple[int, int]]] = []
 
         for step_i in range(spec.eval_steps):
             if vb.dones[0]:
@@ -1096,6 +1121,12 @@ class MicroTestSuite:
             a0 = int(policy(cur_obs, cur_mask, rng))
             if a0 != ACTION_WAIT:
                 played_non_wait += 1
+                if ACTION_PLAY_CARD <= a0 < FIRST_ABILITY_ACTION and bool(cur_mask[a0]):
+                    n_tiles = s.cols * s.rows
+                    slot, tile_idx = divmod(a0 - ACTION_PLAY_CARD, n_tiles)
+                    row, col = divmod(tile_idx, s.cols)
+                    cname = id_to_name.get(int(hand_now[slot]), "")
+                    card_plays.append((step_i, cname, (col, row)))
                 if a0 == s.ability(0):
                     seen_ab0 = True
                     ab_units_fired.append(int(s.field(cur_obs, "ability_unit")[0]))
@@ -1210,6 +1241,37 @@ class MicroTestSuite:
         elif mode == "no_elixir_leak":
             passed = played_non_wait > 0 and leaked_total < 1.0
             reason = f"plays={played_non_wait}, leaked={leaked_total:.2f}"
+        elif mode == "hog_then_eq_optimal":
+            hog_play = next((p for p in card_plays if p[1] == "HogRider"), None)
+            eq_play = next((p for p in card_plays if p[1] == "Earthquake"), None)
+            ref_eq_col, ref_eq_row = (
+                spec.ref_followup_plays[0][1] if spec.ref_followup_plays else (6, 22)
+            )
+            expected_eq: tuple[int, int] | None = None
+            if hog_play is not None:
+                hog_col = hog_play[2][0]
+                expected_eq = (
+                    (ref_eq_col, ref_eq_row)
+                    if hog_col < s.cols // 2
+                    else (s.cols - 1 - ref_eq_col, ref_eq_row)
+                )
+            king_ok = (not spec.forbid_enemy_king_wake) or (not premature_king)
+            passed = (
+                (hog_play is not None)
+                and (eq_play is not None)
+                and (hog_play[0] < eq_play[0])
+                and (eq_play[2] == expected_eq)
+                and (en_dmg >= spec.min_enemy_tower_dmg)
+                and king_ok
+            )
+            reason = (
+                f"hog_step={hog_play[0] if hog_play else None}, "
+                f"eq_step={eq_play[0] if eq_play else None}, "
+                f"eq_tile={eq_play[2] if eq_play else None}, "
+                f"expected_eq={expected_eq}, "
+                f"en_dmg={en_dmg}>={spec.min_enemy_tower_dmg}, "
+                f"premature_king={premature_king}"
+            )
         else:
             raise ValueError(f"Unknown check_mode: {mode!r}")
 

@@ -444,6 +444,7 @@ def sample_meta_deck(
     mode: str = "uniform",
     pfsp_power: float = 1.0,
     pfsp_floor: float = 0.25,
+    deck_weight_multipliers: Mapping[str, float] | None = None,
     decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
 ) -> DeckSpec:
     """Sample a Meta opponent deck under `uniform`, `pfsp`, or `stratified_30_40_30`."""
@@ -461,9 +462,17 @@ def sample_meta_deck(
     )
     power = float(pfsp_power)
     floor = max(1e-4, float(pfsp_floor))
+    mults = (
+        np.asarray(
+            [max(0.05, float(deck_weight_multipliers.get(d.name, 1.0))) for d in decks],
+            dtype=np.float64,
+        )
+        if deck_weight_multipliers
+        else np.ones(len(decks), dtype=np.float64)
+    )
 
     if mode_norm == "pfsp":
-        weights = (1.0 - wrs) ** power + floor
+        weights = ((1.0 - wrs) ** power + floor) * mults
         weights /= weights.sum()
         return decks[int(rng.choice(len(decks), p=weights))]
 
@@ -472,7 +481,7 @@ def sample_meta_deck(
     if u < 0.30:
         return decks[int(rng.integers(len(decks)))]
     if u < 0.70:
-        weights = (1.0 - wrs) ** power + floor
+        weights = ((1.0 - wrs) ** power + floor) * mults
         weights /= weights.sum()
         return decks[int(rng.choice(len(decks), p=weights))]
     k_hard = max(1, len(decks) // 3)

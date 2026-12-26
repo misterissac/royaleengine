@@ -317,8 +317,11 @@ def main() -> int:
     print(f"Detected {n_gpus} CUDA GPU(s): {gpu_names}, CPUs={os.cpu_count()}", flush=True)
 
     cfg_rel = os.environ.get("ROYALE_CONFIG", "configs/phase2b_hog26_2p4m.yaml")
-    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v23")
-    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v23")
+    run_name = os.environ.get("ROYALE_RUN_NAME", "phase2b_hog26_2p4m_v24")
+    sync_prefix = os.environ.get("ROYALE_SYNC_PREFIX", "royaleengine/phase2b_hog26_2p4m_v24")
+    v23_source_prefix = os.environ.get(
+        "ROYALE_V23_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v23"
+    )
     v22_source_prefix = os.environ.get(
         "ROYALE_V22_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v22"
     )
@@ -327,9 +330,6 @@ def main() -> int:
     )
     v20_source_prefix = os.environ.get(
         "ROYALE_V20_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v20"
-    )
-    v19_source_prefix = os.environ.get(
-        "ROYALE_V19_SOURCE_PREFIX", "royaleengine/phase2b_hog26_2p4m_v19"
     )
     soup_alpha = float(os.environ.get("ROYALE_SOUP_ALPHA", "0.00"))
     should_resume = os.environ.get("ROYALE_RESUME", "1").lower() in ("1", "true", "yes")
@@ -396,7 +396,20 @@ def main() -> int:
         and cfg_rel == "configs/phase2b_hog26_2p4m.yaml"
         and not str(cfg.get("init_checkpoint", "")).strip()
     ):
-        seeds_dir = Path("/kaggle/working/v23_seeds")
+        seeds_dir = Path("/kaggle/working/v24_seeds")
+        v23_latest_pt = _download_hf_latest_checkpoint(
+            hf_repo_id,
+            hf_token,
+            v23_source_prefix,
+            seeds_dir / "v23",
+            "latest.pt",
+        )
+        v23_u100_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v23_source_prefix, "ckpt_u100.pt", seeds_dir / "v23"
+        )
+        v23_u200_pt = _download_hf_artifact(
+            hf_repo_id, hf_token, v23_source_prefix, "ckpt_u200.pt", seeds_dir / "v23"
+        )
         v22_latest_pt = _download_hf_latest_checkpoint(
             hf_repo_id,
             hf_token,
@@ -404,47 +417,34 @@ def main() -> int:
             seeds_dir / "v22",
             "latest.pt",
         )
-        v22_best_el_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, v22_source_prefix, "best_el.pt", seeds_dir / "v22"
-        )
-        v22_best_det_pt = _download_hf_artifact(
-            hf_repo_id, hf_token, v22_source_prefix, "best_det.pt", seeds_dir / "v22"
-        )
         v21_best_det_pt = _download_hf_artifact(
             hf_repo_id, hf_token, v21_source_prefix, "best_det.pt", seeds_dir / "v21"
         )
         v20_u200_pt = _download_hf_artifact(
             hf_repo_id, hf_token, v20_source_prefix, "ckpt_u200.pt", seeds_dir / "v20"
         )
-        v19_u280_pt = _download_hf_latest_checkpoint(
-            hf_repo_id,
-            hf_token,
-            v19_source_prefix,
-            seeds_dir / "v19",
-            "latest.pt",
-        )
         init_pt = (
             _build_checkpoint_soup(
-                v22_latest_pt, v22_best_el_pt, soup_alpha, seeds_dir / "v23_soup_init.pt"
+                v23_latest_pt, v23_u100_pt, soup_alpha, seeds_dir / "v24_soup_init.pt"
             )
             if soup_alpha > 0.0
-            else v22_latest_pt
+            else v23_latest_pt
         )
         snap_paths = [
-            v19_u280_pt,
             v20_u200_pt,
             v21_best_det_pt,
-            v22_best_det_pt,
-            v22_best_el_pt,
             v22_latest_pt,
+            v23_u100_pt,
+            v23_u200_pt,
+            v23_latest_pt,
         ]
         cfg["init_checkpoint"] = str(init_pt)
         if float(cfg.get("frozen_bc_kl_coef", 0.0)) > 0.0:
             cfg["frozen_bc_checkpoint"] = str(init_pt)
         cfg["snapshot_seed_checkpoints"] = [str(p) for p in snap_paths]
         print(
-            f"Hydrated v22_latest->v23 seeds from {v22_source_prefix}, {v21_source_prefix}, "
-            f"{v20_source_prefix} & {v19_source_prefix}: init={init_pt.name} "
+            f"Hydrated v23_latest->v24 seeds from {v23_source_prefix}, {v22_source_prefix}, "
+            f"{v21_source_prefix} & {v20_source_prefix}: init={init_pt.name} "
             f"(soup_alpha={soup_alpha:.2f}), frozen_bc={cfg.get('frozen_bc_checkpoint', '')}, "
             f"snaps={[p.name for p in snap_paths]}",
             flush=True,

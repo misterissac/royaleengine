@@ -75,6 +75,7 @@ class TPUExitConfig:
     decision_ticks: int = 10
     fast_chain_ticks: int = 1
     max_fast_chain: int = 3
+    hand_pending_wakeup: bool = False
     level: int = 11
     tower_level: int = 11
     max_ticks: int | None = None
@@ -130,6 +131,7 @@ class TPUExitConfig:
     meta_deck_pfsp_power: float = 2.0
     meta_deck_pfsp_ema_alpha: float = 0.15
     meta_deck_pfsp_floor: float = 0.05
+    meta_deck_focus_weights: dict[str, float] = field(default_factory=dict)
     eq_buffer_quota: float = 0.15
     spell_buffer_quota: float = 0.30
     win_sample_weight: float = 1.5
@@ -244,6 +246,7 @@ def _sample_deck_and_tower(
             mode=mode,
             pfsp_power=float(cfg.meta_deck_pfsp_power),
             pfsp_floor=float(cfg.meta_deck_pfsp_floor),
+            deck_weight_multipliers=cfg.meta_deck_focus_weights or None,
         )
     probs = np.asarray(
         [max(0.0, float(cfg.tower_troop_probs.get(t, 0.0))) for t in SUPPORTED_TOWER_TROOPS],
@@ -691,7 +694,16 @@ def _neural_lookahead_relabel(
             if used_slots == 0:
                 break
 
-            # Step scratch_vb for `n_steps`
+            # Step scratch_vb for `n_steps` (capture early-done states before autoreset)
+            slot_seat_map = np.zeros(used_slots, dtype=np.int32)
+            for _, _, _, seat, _, _, cands, _, start_sl in batch_items:
+                for c_off in range(len(cands)):
+                    slot_seat_map[start_sl + c_off] = int(seat)
+            slot_done = np.zeros(used_slots, dtype=bool)
+            slot_fault = np.zeros(used_slots, dtype=np.int32)
+            slot_winner = np.full(used_slots, -1, dtype=np.int32)
+            slot_phi_done = np.zeros(used_slots, dtype=np.float32)
+
             for st_k in range(n_steps):
                 scratch_vb.actions[:] = ACTION_WAIT
                 if st_k == 0:
@@ -703,7 +715,7 @@ def _neural_lookahead_relabel(
                         o_seat = 1 - int(seat)
                         for c_off in range(len(cands)):
                             sc_i = start_sl + c_off
-                            if not bool(scratch_vb.dones[sc_i]):
+                            if (not slot_done[sc_i]) and (not bool(scratch_vb.dones[sc_i])):
                                 scratch_vb.actions[sc_i, o_seat] = int(
                                     teacher_d0(
                                         scratch_vb.observations[sc_i, o_seat],
@@ -712,8 +724,19 @@ def _neural_lookahead_relabel(
                                     )
                                 )
                 scratch_vb.step()
+                for sc_i in range(used_slots):
+                    if (not slot_done[sc_i]) and bool(scratch_vb.dones[sc_i]):
+                        slot_done[sc_i] = True
+                        slot_fault[sc_i] = int(scratch_vb.infos[sc_i, fault_idx])
+                        slot_winner[sc_i] = int(scratch_vb.infos[sc_i, winner_idx])
+                        slot_phi_done[sc_i] = float(
+                            tower_hp_potential(
+                                s, scratch_vb.observations[sc_i, int(slot_seat_map[sc_i])]
+                            )
+                        )
 
-            # Collect non-faulted terminal/lookahead states and evaluate in one batched forward_step
+            # Collect non-faulted terminal/lookahead states; score early-done slots directly
+            scores_by_item: dict[int, dict[int, float]] = {}
             eval_slots: list[int] = []
             eval_seats: list[int] = []
             eval_tiers: list[int] = []
@@ -724,6 +747,17 @@ def _neural_lookahead_relabel(
             ):
                 for c_off in range(len(cands)):
                     sc_i = start_sl + c_off
+                    if slot_done[sc_i]:
+                        if int(slot_fault[sc_i]) != 0:
+                            continue
+                        w = int(slot_winner[sc_i])
+                        sc_val = (
+                            2.0
+                            if w == int(seat)
+                            else (-2.0 if w == (1 - int(seat)) else 0.25 * float(slot_phi_done[sc_i]))
+                        )
+                        scores_by_item.setdefault(item_idx, {})[c_off] = float(sc_val)
+                        continue
                     if int(scratch_vb.infos[sc_i, fault_idx]) != 0:
                         continue
                     eval_slots.append(sc_i)
@@ -732,43 +766,42 @@ def _neural_lookahead_relabel(
                     eval_hx.append(hx_np.astype(np.float32))
                     eval_meta.append((item_idx, c_off, phi_b))
 
-            if not eval_slots:
-                continue
-
-            sl_np = np.asarray(eval_slots, dtype=np.int64)
-            st_np = np.asarray(eval_seats, dtype=np.int64)
-            tr_np = np.asarray(eval_tiers, dtype=np.int64)
-            la_encoder.reset_trackers()
-            enc_la = la_encoder.encode_batch(
-                scratch_vb.observations[sl_np, st_np],
-                scratch_vb.masks[sl_np, st_np],
-                opp_obs=scratch_vb.observations[sl_np, 1 - st_np],
-                opp_tier=tr_np,
-                stream_ids=np.arange(len(eval_slots), dtype=np.int64),
-            )
-            hx_la = torch.from_numpy(np.stack(eval_hx, axis=0)).unsqueeze(0)
-            with torch.no_grad():
-                _, vo_la, vf_la, _ = student_model.forward_step(
-                    enc_la.to_torch(torch.device("cpu")), hx_la, include_critic_full=True
+            if eval_slots:
+                sl_np = np.asarray(eval_slots, dtype=np.int64)
+                st_np = np.asarray(eval_seats, dtype=np.int64)
+                tr_np = np.asarray(eval_tiers, dtype=np.int64)
+                la_encoder.reset_trackers()
+                enc_la = la_encoder.encode_batch(
+                    scratch_vb.observations[sl_np, st_np],
+                    scratch_vb.masks[sl_np, st_np],
+                    opp_obs=scratch_vb.observations[sl_np, 1 - st_np],
+                    opp_tier=tr_np,
+                    stream_ids=np.arange(len(eval_slots), dtype=np.int64),
                 )
-                p_win_np = student_model.last_p_win().detach().cpu().numpy()
-                v_np = (vf_la if vf_la is not None else vo_la).detach().cpu().numpy()
-
-            scores_by_item: dict[int, dict[int, float]] = {}
-            for r_i, (item_idx, c_off, phi_b) in enumerate(eval_meta):
-                sc_i = eval_slots[r_i]
-                seat = eval_seats[r_i]
-                phi_a = float(tower_hp_potential(s, scratch_vb.observations[sc_i, seat]))
-                if bool(scratch_vb.dones[sc_i]):
-                    w = int(scratch_vb.infos[sc_i, winner_idx])
-                    sc_val = 2.0 if w == seat else (-2.0 if w == (1 - seat) else 0.25 * phi_a)
-                else:
-                    sc_val = (
-                        0.5 * float(v_np[r_i])
-                        + 0.5 * (2.0 * float(p_win_np[r_i]) - 1.0)
-                        + 0.15 * (phi_a - phi_b)
+                hx_la = torch.from_numpy(np.stack(eval_hx, axis=0)).unsqueeze(0)
+                with torch.no_grad():
+                    _, vo_la, vf_la, _ = student_model.forward_step(
+                        enc_la.to_torch(torch.device("cpu")), hx_la, include_critic_full=True
                     )
-                scores_by_item.setdefault(item_idx, {})[c_off] = float(sc_val)
+                    p_win_np = student_model.last_p_win().detach().cpu().numpy()
+                    v_np = (vf_la if vf_la is not None else vo_la).detach().cpu().numpy()
+
+                for r_i, (item_idx, c_off, phi_b) in enumerate(eval_meta):
+                    sc_i = eval_slots[r_i]
+                    seat = eval_seats[r_i]
+                    phi_a = float(tower_hp_potential(s, scratch_vb.observations[sc_i, seat]))
+                    if bool(scratch_vb.dones[sc_i]):
+                        w = int(scratch_vb.infos[sc_i, winner_idx])
+                        sc_val = (
+                            2.0 if w == seat else (-2.0 if w == (1 - seat) else 0.25 * phi_a)
+                        )
+                    else:
+                        sc_val = (
+                            0.5 * float(v_np[r_i])
+                            + 0.5 * (2.0 * float(p_win_np[r_i]) - 1.0)
+                            + 0.15 * (phi_a - phi_b)
+                        )
+                    scores_by_item.setdefault(item_idx, {})[c_off] = float(sc_val)
 
             margin = float(cfg.relabel_min_margin)
             for item_idx, (_, ep_i, step_i, _, _, _, cands, _, _) in enumerate(batch_items):
@@ -1014,6 +1047,15 @@ def _collect_and_relabel_episodes(
             )
             for i in range(batch_envs)
         ]
+        use_neural_la = (
+            str(cfg.relabel_mode).strip().lower() == "neural_lookahead"
+            and student_model is not None
+            and scratch_vb is not None
+            and la_encoder is not None
+        )
+        ep_fault = [0 for _ in range(batch_envs)]
+        ep_winner = [-1 for _ in range(batch_envs)]
+        ep_replay = ["" for _ in range(batch_envs)]
 
         try:
             max_outer = 900
@@ -1040,8 +1082,12 @@ def _collect_and_relabel_episodes(
                         for i in active:
                             c_seat = int(own_seats[i])
                             cur_hp = vb.observations[i, c_seat, hand_pending_idx] > 0
-                            pending_wake = chain_cnt[i] < max_ch and has_hand_pending_wakeup(
-                                prev_hand_pending[i], cur_hp, vb.masks[i, c_seat]
+                            pending_wake = (
+                                bool(cfg.hand_pending_wakeup)
+                                and chain_cnt[i] < max_ch
+                                and has_hand_pending_wakeup(
+                                    prev_hand_pending[i], cur_hp, vb.masks[i, c_seat]
+                                )
                             )
                             chain_wake = (
                                 last_nw[i]
@@ -1354,6 +1400,19 @@ def _collect_and_relabel_episodes(
                             opp_ep_rew[ei][o_idx] += float(shaped[ei, o_seat])
                             opp_ep_dt[ei][o_idx] += dt_ticks
                         if bool(vb.dones[ei]):
+                            ep_fault[ei] = int(vb.infos[ei, fault_idx])
+                            ep_winner[ei] = int(vb.infos[ei, winner_idx])
+                            if (
+                                (not is_bc_round)
+                                and ep_fault[ei] == 0
+                                and ep_winner[ei] != c_seat
+                                and opp_kinds[ei] in ("everlight", "search_d1")
+                                and (use_neural_la or teacher_d1 is not None)
+                            ):
+                                try:
+                                    ep_replay[ei] = SnapshotManager.export_replay(vb, ei)
+                                except Exception:
+                                    ep_replay[ei] = ""
                             if idx >= 0:
                                 ep_dones[ei][idx] = 1.0
                             if o_idx >= 0:
@@ -1375,17 +1434,25 @@ def _collect_and_relabel_episodes(
         relabel_reqs: list[
             tuple[int, str, int, int, int, str, np.ndarray, tuple[bool, bool]]
         ] = []
-        use_neural_la = (
-            str(cfg.relabel_mode).strip().lower() == "neural_lookahead"
-            and student_model is not None
-            and scratch_vb is not None
-            and la_encoder is not None
-        )
         for i in range(n_wave):
-            if int(vb.infos[i, fault_idx]) != 0 or len(ep_acts[i]) == 0:
-                continue
             c_seat = int(own_seats[i])
-            winner = int(vb.infos[i, winner_idx])
+            if not done_ep[i]:
+                ep_fault[i] = int(vb.infos[i, fault_idx])
+                ep_winner[i] = int(vb.infos[i, winner_idx])
+                if (
+                    (not is_bc_round)
+                    and ep_fault[i] == 0
+                    and ep_winner[i] != c_seat
+                    and opp_kinds[i] in ("everlight", "search_d1")
+                    and (use_neural_la or teacher_d1 is not None)
+                ):
+                    try:
+                        ep_replay[i] = SnapshotManager.export_replay(vb, i)
+                    except Exception:
+                        ep_replay[i] = ""
+            if ep_fault[i] != 0 or len(ep_acts[i]) == 0:
+                continue
+            winner = int(ep_winner[i])
             won = winner == c_seat
             if won:
                 wins += 1
@@ -1455,10 +1522,7 @@ def _collect_and_relabel_episodes(
                 and opp_kinds[i] in ("everlight", "search_d1")
                 and (use_neural_la or teacher_d1 is not None)
             ):
-                try:
-                    replay_str = SnapshotManager.export_replay(vb, i)
-                except Exception:
-                    replay_str = ""
+                replay_str = ep_replay[i]
                 if replay_str:
                     k_picks = min(int(cfg.relabel_max_per_episode), n_t)
                     ranked = sorted(
@@ -1664,7 +1728,7 @@ def run_tpu_exit_training(
             ),
             jvm_args=default_jvm_args(cfg.jvm_heap),
         )
-        vb.set_autoreset(False)
+        vb.set_autoreset(True)
 
         teacher_d0 = SearchTeacher(
             depth=0, card_stats=stats_tbl, install=inst, tables=tbl
@@ -1694,7 +1758,7 @@ def run_tpu_exit_training(
                 ),
                 jvm_args=default_jvm_args(cfg.jvm_heap),
             )
-            scratch_vb.set_autoreset(False)
+            scratch_vb.set_autoreset(True)
             scratch_vb.reset(
                 list(range(1, scratch_cap + 1)),
                 list(HOG_26_EQ.cards),
@@ -1985,14 +2049,39 @@ def run_tpu_exit_training(
                     if anchor_chunks
                     else 0
                 )
-                anc_sample = (
-                    [
-                        anchor_chunks[int(k)]
-                        for k in repo_rng.choice(len(anchor_chunks), size=n_anc, replace=False)
+                anc_sample: list[dict[str, np.ndarray]] = []
+                if n_anc > 0:
+                    drill_anc = [
+                        ch
+                        for ch in anchor_chunks
+                        if bool(ch.get("is_micro_drill", np.zeros(1, dtype=bool)).any())
                     ]
-                    if n_anc > 0
-                    else []
-                )
+                    other_anc = [
+                        ch
+                        for ch in anchor_chunks
+                        if not bool(ch.get("is_micro_drill", np.zeros(1, dtype=bool)).any())
+                    ]
+                    take_d = min(len(drill_anc), max(1, n_anc // 2)) if drill_anc else 0
+                    d_idxs_set: set[int] = set()
+                    if take_d > 0:
+                        d_idxs = repo_rng.choice(len(drill_anc), size=take_d, replace=False)
+                        d_idxs_set = {int(k) for k in d_idxs}
+                        anc_sample.extend(drill_anc[int(k)] for k in d_idxs)
+                    need_o = n_anc - len(anc_sample)
+                    if need_o > 0 and other_anc:
+                        take_o = min(len(other_anc), need_o)
+                        o_idxs = repo_rng.choice(len(other_anc), size=take_o, replace=False)
+                        anc_sample.extend(other_anc[int(k)] for k in o_idxs)
+                    if len(anc_sample) < n_anc and len(drill_anc) > len(d_idxs_set):
+                        rem_d = [
+                            drill_anc[k]
+                            for k in range(len(drill_anc))
+                            if k not in d_idxs_set
+                        ]
+                        take_d2 = min(len(rem_d), n_anc - len(anc_sample))
+                        if take_d2 > 0:
+                            d2_idxs = repo_rng.choice(len(rem_d), size=take_d2, replace=False)
+                            anc_sample.extend(rem_d[int(k)] for k in d2_idxs)
                 round_chunks = list(replay_buffer) + anc_sample
                 if not round_chunks:
                     round_chunks = list(anchor_chunks)
@@ -2015,6 +2104,7 @@ def run_tpu_exit_training(
                     decision_ticks=int(cfg.decision_ticks),
                     fast_chain_ticks=int(cfg.fast_chain_ticks),
                     max_fast_chain=int(cfg.max_fast_chain),
+                    hand_pending_wakeup=bool(cfg.hand_pending_wakeup),
                     level=int(cfg.level),
                     tower_level=int(cfg.tower_level),
                     seed=int(cfg.seed) + 50_000 + r_idx,
