@@ -80,6 +80,38 @@ class SelfCycleTracker:
         """Clear tracked self cycle history for one stream ID."""
         self._states.pop(int(stream_id), None)
 
+    def snapshot_stream(self, stream_id: int) -> _SelfCycleStreamState | None:
+        """Return a defensive copy of one stream's tracked cycle state (or None if unset)."""
+        st = self._states.get(int(stream_id))
+        if st is None:
+            return None
+        return _SelfCycleStreamState(
+            last_tick=st.last_tick,
+            deck_set=st.deck_set,
+            prev_hand=st.prev_hand,
+            prev_next=st.prev_next,
+            prev_pending_order=st.prev_pending_order,
+            played_queue=list(st.played_queue),
+        )
+
+    def seed_streams(
+        self, stream_ids: Sequence[int], state: _SelfCycleStreamState | None
+    ) -> None:
+        """Populate multiple stream IDs with isolated copies of `state` (or reset if None)."""
+        for sid in stream_ids:
+            sid_i = int(sid)
+            if state is None:
+                self._states.pop(sid_i, None)
+            else:
+                self._states[sid_i] = _SelfCycleStreamState(
+                    last_tick=state.last_tick,
+                    deck_set=state.deck_set,
+                    prev_hand=state.prev_hand,
+                    prev_next=state.prev_next,
+                    prev_pending_order=state.prev_pending_order,
+                    played_queue=list(state.played_queue),
+                )
+
     def extract_and_step(
         self,
         seat_obs: np.ndarray,

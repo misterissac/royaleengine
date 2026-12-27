@@ -288,6 +288,8 @@ class PolicyWrapper:
         self._encoder: ObsEncoder | None = None
         self._hx_torch: torch.Tensor | None = None
         self._hx_mir_torch: torch.Tensor | None = None
+        self._hx_batch_slots: dict[int, torch.Tensor] = {}
+        self._hx_mir_batch_slots: dict[int, torch.Tensor] = {}
         self._hx_np: np.ndarray | None = None
         self._hx_mir_np: np.ndarray | None = None
         self.last_v_obs: float | None = None
@@ -426,6 +428,8 @@ class PolicyWrapper:
         self.last_p_win = None
         if self._encoder is not None:
             self._encoder.reset_trackers()
+        self._hx_batch_slots.clear()
+        self._hx_mir_batch_slots.clear()
         if self.backend == "torch" and self._model is not None:
             self._hx_torch = self._model.init_hidden(1, self.device)
             self._hx_mir_torch = self._model.init_hidden(1, self.device)
@@ -592,6 +596,102 @@ class PolicyWrapper:
             return 0
         probs /= s
         return int(rng.choice(len(probs), p=probs))
+
+    def act_batch(
+        self,
+        observations: np.ndarray,
+        masks: np.ndarray,
+        stream_ids: Sequence[int],
+        rngs: Sequence[np.random.Generator],
+    ) -> np.ndarray:
+        """Select actions for a batch of active stream IDs with per-stream recurrent state."""
+        sids = [int(s) for s in stream_ids]
+        n = len(sids)
+        if n == 0:
+            return np.empty(0, dtype=np.int32)
+        if observations.shape[0] != n or masks.shape[0] != n or len(rngs) != n:
+            raise ValueError(
+                f"Batch dimension mismatch: obs={observations.shape[0]}, "
+                f"masks={masks.shape[0]}, stream_ids={n}, rngs={len(rngs)}"
+            )
+
+        if self.backend != "torch":
+            return np.asarray(
+                [int(self(observations[k], masks[k], rngs[k])) for k in range(n)],
+                dtype=np.int32,
+            )
+
+        if self._encoder is None or self._model is None:
+            raise RuntimeError("PolicyWrapper must be bound via `bind(vector)` before calling")
+
+        batch = self._encoder.encode_batch(observations, masks, stream_ids=sids)
+        hx_list: list[torch.Tensor] = []
+        for sid in sids:
+            h_i = self._hx_batch_slots.get(sid)
+            if h_i is None:
+                h_i = self._model.init_hidden(1, self.device)
+            hx_list.append(h_i)
+        hx = torch.cat(hx_list, dim=1)
+
+        t_batch = batch.to_torch(self.device)
+        with torch.no_grad():
+            dist, v_obs, _, next_hx = self._model.forward_step(
+                t_batch, hx, include_critic_full=False
+            )
+            p_win0 = self._model.last_p_win()
+            for k, sid in enumerate(sids):
+                self._hx_batch_slots[sid] = next_hx[:, k : k + 1]
+
+            if self.mirror_average:
+                hx_mir_list: list[torch.Tensor] = []
+                for sid in sids:
+                    hm_i = self._hx_mir_batch_slots.get(sid)
+                    if hm_i is None:
+                        hm_i = self._model.init_hidden(1, self.device)
+                    hx_mir_list.append(hm_i)
+                hx_mir = torch.cat(hx_mir_list, dim=1)
+                mir_batch = mirror_encoder_batch_np(batch)
+                dist_mir, v_obs_mir, _, next_hx_mir = self._model.forward_step(
+                    mir_batch.to_torch(self.device), hx_mir, include_critic_full=False
+                )
+                p_win1 = self._model.last_p_win()
+                for k, sid in enumerate(sids):
+                    self._hx_mir_batch_slots[sid] = next_hx_mir[:, k : k + 1]
+
+                self.last_v_obs = float(0.5 * (v_obs[-1].item() + v_obs_mir[-1].item()))
+                self.last_p_win = float(0.5 * (p_win0[-1].item() + p_win1[-1].item()))
+                p_type, p_slot, p_tile = _factored_mirror_avg_probs(
+                    self._model.action_head, dist, dist_mir
+                )
+                if self.deterministic:
+                    acts = _greedy_from_factored_probs(
+                        p_type,
+                        p_slot,
+                        p_tile,
+                        dist.type_mask,
+                        dist.slot_mask,
+                        dist.tile_mask,
+                    )
+                    return acts.cpu().numpy().astype(np.int32)
+
+                p_type_np = p_type.cpu().numpy().astype(np.float64)
+                p_slot_np = p_slot.cpu().numpy().astype(np.float64)
+                p_tile_np = p_tile.cpu().numpy().astype(np.float64)
+                out = np.zeros(n, dtype=np.int32)
+                for k in range(n):
+                    p_avg = _factored_probs_to_flat_np(p_type_np[k], p_slot_np[k], p_tile_np[k])
+                    probs = np.where(masks[k].astype(bool), p_avg, 0.0)
+                    s = probs.sum()
+                    out[k] = 0 if s <= 0.0 else int(rngs[k].choice(len(probs), p=probs / s))
+                return out
+
+            self.last_v_obs = float(v_obs[-1].item())
+            self.last_p_win = float(p_win0[-1].item())
+            if self.deterministic:
+                acts = self._model.action_head.greedy(dist)
+            else:
+                acts, _, _ = self._model.action_head.sample(dist)
+            return acts.cpu().numpy().astype(np.int32)
 
 
 @dataclass

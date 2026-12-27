@@ -217,6 +217,31 @@ class TowerResourceTracker:
         self._chef_bar = np.zeros((b, 2), dtype=np.float32)
         self._seen_proj_ids: list[set[int]] = [set() for _ in range(b)]
 
+    def _ensure_capacity(self, min_bsz: int) -> None:
+        need = max(1, int(min_bsz))
+        if need <= self._bsz:
+            return
+        old_bsz = self._bsz
+        old_last_tick = self._last_tick
+        old_duchess_charges = self._duchess_charges
+        old_duchess_depleted = self._duchess_depleted
+        old_duchess_recharge_ms = self._duchess_recharge_ms
+        old_duchess_prev_atk_ms = self._duchess_prev_atk_ms
+        old_chef_delay_left_ms = self._chef_delay_left_ms
+        old_chef_bar = self._chef_bar
+        old_seen_proj_ids = self._seen_proj_ids
+        self._alloc(need)
+        if old_bsz > 0:
+            self._last_tick[:old_bsz] = old_last_tick
+            self._duchess_charges[:old_bsz] = old_duchess_charges
+            self._duchess_depleted[:old_bsz] = old_duchess_depleted
+            self._duchess_recharge_ms[:old_bsz] = old_duchess_recharge_ms
+            self._duchess_prev_atk_ms[:old_bsz] = old_duchess_prev_atk_ms
+            self._chef_delay_left_ms[:old_bsz] = old_chef_delay_left_ms
+            self._chef_bar[:old_bsz] = old_chef_bar
+            for idx in range(old_bsz):
+                self._seen_proj_ids[idx] = old_seen_proj_ids[idx]
+
     def reset_slot(self, b: int) -> None:
         max_chg = self.registry.duchess_params["max_charges"]
         start_delay = self.registry.chef_params["start_delay_ms"]
@@ -229,19 +254,67 @@ class TowerResourceTracker:
         self._chef_bar[b] = 0.0
         self._seen_proj_ids[b].clear()
 
+    def snapshot_slot(self, slot_idx: int) -> dict[str, Any] | None:
+        """Return a defensive copy of slot `slot_idx`'s tracked tower-troop state."""
+        b = int(slot_idx)
+        if b < 0 or b >= self._bsz or int(self._last_tick[b]) < 0:
+            return None
+        return {
+            "last_tick": int(self._last_tick[b]),
+            "duchess_charges": self._duchess_charges[b].copy(),
+            "duchess_depleted": self._duchess_depleted[b].copy(),
+            "duchess_recharge_ms": self._duchess_recharge_ms[b].copy(),
+            "duchess_prev_atk_ms": self._duchess_prev_atk_ms[b].copy(),
+            "chef_delay_left_ms": self._chef_delay_left_ms[b].copy(),
+            "chef_bar": self._chef_bar[b].copy(),
+            "seen_proj_ids": set(self._seen_proj_ids[b]),
+        }
+
+    def seed_slots(self, bsz: int, snapshot: dict[str, Any] | None) -> None:
+        """Allocate `bsz` slots and seed every slot with `snapshot` (or reset if None)."""
+        b_cnt = max(1, int(bsz))
+        if b_cnt != self._bsz:
+            self._alloc(b_cnt)
+        if snapshot is None:
+            for b in range(b_cnt):
+                self.reset_slot(b)
+            return
+        self._last_tick[:] = int(snapshot["last_tick"])
+        self._duchess_charges[:] = snapshot["duchess_charges"]
+        self._duchess_depleted[:] = snapshot["duchess_depleted"]
+        self._duchess_recharge_ms[:] = snapshot["duchess_recharge_ms"]
+        self._duchess_prev_atk_ms[:] = snapshot["duchess_prev_atk_ms"]
+        self._chef_delay_left_ms[:] = snapshot["chef_delay_left_ms"]
+        self._chef_bar[:] = snapshot["chef_bar"]
+        seen = snapshot["seen_proj_ids"]
+        for b in range(b_cnt):
+            self._seen_proj_ids[b] = set(seen)
+
     def extract_and_step(
         self,
         obs: np.ndarray,
         tower_tiles: list[tuple[int, int, slice, slice]],
         *,
+        slot_ids: Sequence[int] | np.ndarray | None = None,
         exact_gauge_dropout_p: float = 0.0,
         gauge_mask_dropout_p: float = 0.0,
         rng: np.random.Generator | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Extract `v3.1` tower tensors from `(B, seat_ints)` FAIR observations."""
         bsz = int(obs.shape[0])
-        if bsz != self._bsz:
-            self._alloc(bsz)
+        if slot_ids is None:
+            if bsz != self._bsz:
+                self._alloc(bsz)
+            slot_seq: list[int] | None = None
+        else:
+            slot_seq = [int(s) for s in slot_ids]
+            if len(slot_seq) != bsz:
+                raise ValueError(
+                    f"slot_ids length ({len(slot_seq)}) must match obs batch size ({bsz})"
+                )
+            need = max(slot_seq, default=0) + 1
+            if need > self._bsz:
+                self._ensure_capacity(need)
 
         arch_ids = np.full((bsz, 2), ARCH_PRINCESS, dtype=np.int64)
         spec_stats = np.zeros((bsz, 2, TOWER_SPEC_STAT_DIM), dtype=np.float32)
@@ -267,15 +340,16 @@ class TowerResourceTracker:
         chef_full = max(1.0, chef_p["contribution_needed"] * chef_p["bar_scale"])
 
         for b in range(bsz):
+            sid = slot_seq[b] if slot_seq is not None else b
             cur_tick = int(ticks[b])
-            prev_tick = int(self._last_tick[b])
+            prev_tick = int(self._last_tick[sid])
             if cur_tick <= 1 or prev_tick < 0 or cur_tick < prev_tick:
-                self.reset_slot(b)
+                self.reset_slot(sid)
                 dt_ticks = 0
             else:
                 dt_ticks = cur_tick - prev_tick
             dt_ms = float(dt_ticks * 50)
-            self._last_tick[b] = cur_tick
+            self._last_tick[sid] = cur_tick
 
             n_ent = int(ent_counts[b])
             rows = (
@@ -301,9 +375,9 @@ class TowerResourceTracker:
                 proj_idx = np.flatnonzero(kinds == self._kind_proj)
                 for pi in proj_idx:
                     pid = int(e_ids[pi])
-                    if pid in self._seen_proj_ids[b]:
+                    if pid in self._seen_proj_ids[sid]:
                         continue
-                    self._seen_proj_ids[b].add(pid)
+                    self._seen_proj_ids[sid].add(pid)
                     pvid = int(row_vids[pi])
                     pside = int(sides[pi])
                     if pside not in (0, 1):
@@ -359,16 +433,16 @@ class TowerResourceTracker:
 
                 if arch == ARCH_DAGGER_DUCHESS and alive > 0.5:
                     # Also detect close-range zero-flight shots via attack_ms rising edge
-                    prev_a = int(self._duchess_prev_atk_ms[b, slot])
+                    prev_a = int(self._duchess_prev_atk_ms[sid, slot])
                     if duchess_shots[slot] > 0:
-                        self._duchess_charges[b, slot] = max(
-                            0.0, self._duchess_charges[b, slot] - float(duchess_shots[slot])
+                        self._duchess_charges[sid, slot] = max(
+                            0.0, self._duchess_charges[sid, slot] - float(duchess_shots[slot])
                         )
                     elif prev_a == 0 and atk_ms > 0:
-                        self._duchess_charges[b, slot] = max(
-                            0.0, self._duchess_charges[b, slot] - 1.0
+                        self._duchess_charges[sid, slot] = max(
+                            0.0, self._duchess_charges[sid, slot] - 1.0
                         )
-                    self._duchess_prev_atk_ms[b, slot] = atk_ms
+                    self._duchess_prev_atk_ms[sid, slot] = atk_ms
 
                     # Empty calibration when F_NO_ATTACK is active without stun buff
                     stunned = False
@@ -378,33 +452,33 @@ class TowerResourceTracker:
                             stunned = True
                             break
                     if (fl & self._flag_no_attack) and not stunned:
-                        self._duchess_charges[b, slot] = 0.0
-                        self._duchess_depleted[b, slot] = 1.0
-                    elif not is_atk and self._duchess_charges[b, slot] < max_chg and dt_ms > 0.0:
-                        self._duchess_recharge_ms[b, slot] += dt_ms * (p_slot_hsp[slot] / 100.0)
+                        self._duchess_charges[sid, slot] = 0.0
+                        self._duchess_depleted[sid, slot] = 1.0
+                    elif not is_atk and self._duchess_charges[sid, slot] < max_chg and dt_ms > 0.0:
+                        self._duchess_recharge_ms[sid, slot] += dt_ms * (p_slot_hsp[slot] / 100.0)
                         while (
-                            self._duchess_recharge_ms[b, slot] >= rech_time
-                            and self._duchess_charges[b, slot] < max_chg
+                            self._duchess_recharge_ms[sid, slot] >= rech_time
+                            and self._duchess_charges[sid, slot] < max_chg
                         ):
-                            self._duchess_recharge_ms[b, slot] -= rech_time
-                            self._duchess_charges[b, slot] = min(
-                                max_chg, self._duchess_charges[b, slot] + rech_inc
+                            self._duchess_recharge_ms[sid, slot] -= rech_time
+                            self._duchess_charges[sid, slot] = min(
+                                max_chg, self._duchess_charges[sid, slot] + rech_inc
                             )
-                        if self._duchess_charges[b, slot] >= max_chg:
-                            self._duchess_recharge_ms[b, slot] = 0.0
-                        if self._duchess_charges[b, slot] >= 2.0:
-                            self._duchess_depleted[b, slot] = 0.0
-                    if self._duchess_charges[b, slot] <= 0.0:
-                        self._duchess_depleted[b, slot] = 1.0
+                        if self._duchess_charges[sid, slot] >= max_chg:
+                            self._duchess_recharge_ms[sid, slot] = 0.0
+                        if self._duchess_charges[sid, slot] >= 2.0:
+                            self._duchess_depleted[sid, slot] = 0.0
+                    if self._duchess_charges[sid, slot] <= 0.0:
+                        self._duchess_depleted[sid, slot] = 1.0
 
                     princess_dyn[b, slot, 7] = 1.0  # res_known
                     princess_dyn[b, slot, 8] = 0.0  # res_is_exact (Tier-1 tracker)
                     princess_dyn[b, slot, 9] = float(
-                        np.clip(self._duchess_charges[b, slot] / max(1.0, max_chg), 0.0, 1.0)
+                        np.clip(self._duchess_charges[sid, slot] / max(1.0, max_chg), 0.0, 1.0)
                     )
-                    princess_dyn[b, slot, 10] = self._duchess_depleted[b, slot]
+                    princess_dyn[b, slot, 10] = self._duchess_depleted[sid, slot]
                     princess_dyn[b, slot, 11] = float(
-                        np.clip(self._duchess_recharge_ms[b, slot] / rech_time, 0.0, 1.0)
+                        np.clip(self._duchess_recharge_ms[sid, slot] / rech_time, 0.0, 1.0)
                     )
 
             # King towers & Chef cook timer
@@ -430,9 +504,9 @@ class TowerResourceTracker:
                 if side_arch[side] == ARCH_ROYAL_CHEF and alive > 0.5:
                     if dt_ms > 0.0:
                         rem_ms = dt_ms
-                        if self._chef_delay_left_ms[b, side] > 0.0:
-                            used = min(rem_ms, self._chef_delay_left_ms[b, side])
-                            self._chef_delay_left_ms[b, side] -= used
+                        if self._chef_delay_left_ms[sid, side] > 0.0:
+                            used = min(rem_ms, self._chef_delay_left_ms[sid, side])
+                            self._chef_delay_left_ms[sid, side] -= used
                             rem_ms -= used
                         if rem_ms > 0.0:
                             # Substep in 50ms chunks matching ChefCooking.java
@@ -451,22 +525,22 @@ class TowerResourceTracker:
                                     rate += chef_p["contribution_idle"] * (
                                         p_slot_hsp[sl_idx] / 100.0
                                     )
-                            self._chef_bar[b, side] = min(
+                            self._chef_bar[sid, side] = min(
                                 chef_full,
-                                self._chef_bar[b, side]
+                                self._chef_bar[sid, side]
                                 + rate * sub_sec * chef_p["bar_scale"] * n_sub,
                             )
                     if chef_throws[side] > 0:
-                        self._chef_bar[b, side] = max(
-                            0.0, self._chef_bar[b, side] - float(chef_throws[side]) * chef_full
+                        self._chef_bar[sid, side] = max(
+                            0.0, self._chef_bar[sid, side] - float(chef_throws[side]) * chef_full
                         )
-                    sup_prog = float(np.clip(self._chef_bar[b, side] / chef_full, 0.0, 1.0))
+                    sup_prog = float(np.clip(self._chef_bar[sid, side] / chef_full, 0.0, 1.0))
                     king_dyn[b, side, 4] = 1.0  # sup_known
                     king_dyn[b, side, 5] = 0.0  # sup_is_exact (Tier-1 tracker)
                     king_dyn[b, side, 6] = sup_prog
                     king_dyn[b, side, 7] = float(
                         np.clip(
-                            self._chef_delay_left_ms[b, side]
+                            self._chef_delay_left_ms[sid, side]
                             / max(1.0, chef_p["start_delay_ms"]),
                             0.0,
                             1.0,

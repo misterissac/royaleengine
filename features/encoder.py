@@ -309,6 +309,23 @@ class ObsEncoder:
         ]
 
         self._e = dict(s.entity)
+        self._e_id = self._e["id"]
+        self._e_kind = self._e["kind"]
+        self._e_side = self._e["side"]
+        self._e_flags = self._e["flags"]
+        self._e_row = self._e["row"]
+        self._e_x = self._e["x"]
+        self._e_y = self._e["y"]
+        self._e_hp = self._e["hp"]
+        self._e_max_hp = self._e["max_hp"]
+        self._e_shield = self._e["shield"]
+        self._e_dx = self._e["dx"]
+        self._e_dy = self._e["dy"]
+        self._e_deploy_ms = self._e["deploy_ms"]
+        self._e_spd_pct = self._e["speed_percent"]
+        self._e_hit_spd_pct = self._e["hit_speed_percent"]
+        self._e_target = self._e["target"]
+        self._tile_units_int = int(self._tile_units)
         self._kind_char = s.kinds["character"]
         self._kind_tower = s.kinds["tower"]
         self._kind_proj = s.kinds["projectile"]
@@ -327,6 +344,27 @@ class ObsEncoder:
         if self.tower_tracker is not None:
             for slot_idx in range(self.tower_tracker._bsz):
                 self.tower_tracker.reset_slot(slot_idx)
+
+    def snapshot_stream_state(self, stream_id: int, tower_slot: int = 0) -> dict[str, object]:
+        """Snapshot stateful trackers for `stream_id` and `tower_slot` without mutation."""
+        return {
+            "self_cycle": self.self_cycle_tracker.snapshot_stream(stream_id),
+            "tower": (
+                self.tower_tracker.snapshot_slot(tower_slot)
+                if self.tower_tracker is not None
+                else None
+            ),
+        }
+
+    def seed_from_snapshot(
+        self, stream_ids: Sequence[int], snapshot: dict[str, object] | None
+    ) -> None:
+        """Seed stateful trackers for all `stream_ids` from a snapshot (or reset if None)."""
+        sc_state = snapshot.get("self_cycle") if snapshot is not None else None
+        self.self_cycle_tracker.seed_streams(stream_ids, sc_state)  # type: ignore[arg-type]
+        if self.tower_tracker is not None:
+            tw_state = snapshot.get("tower") if snapshot is not None else None
+            self.tower_tracker.seed_slots(max(1, len(stream_ids)), tw_state)  # type: ignore[arg-type]
 
     @staticmethod
     def _to_emb_id(raw_ids: np.ndarray, vocab_size: int) -> np.ndarray:
@@ -420,10 +458,10 @@ class ObsEncoder:
                     tier_ids = np.full((bsz,), int(tier_arr), dtype=np.int64)
                 else:
                     tier_ids = tier_arr.astype(np.int64).reshape(bsz)
-                for b in range(bsz):
-                    tid = int(tier_ids[b])
-                    if 0 <= tid < OPP_TIER_DIM:
-                        priv[b, OPP_TIER_OFFSET + tid] = 1.0
+                valid_t = (tier_ids >= 0) & (tier_ids < OPP_TIER_DIM)
+                if np.any(valid_t):
+                    vb = np.flatnonzero(valid_t)
+                    priv[vb, OPP_TIER_OFFSET + tier_ids[vb]] = 1.0
 
         priv_hand_ids = self._to_emb_id(opp[:, self._h_hand_card], self.vocab_size)
         priv_next_id = self._to_emb_id(opp[:, self._h_next_card], self.vocab_size)
@@ -607,153 +645,229 @@ class ObsEncoder:
         sc_cuh_oh[b_idx_seen, s_idx_seen, sc_cuh_idx] = sc_pos_known.astype(np.float32)
         self_cycle_meta = np.concatenate([sc_base, sc_cuh_oh], axis=-1).astype(np.float32)
 
-        # Entity rasterization onto (32, 18) grid + king_awake + ability unit coordinates
+        # Vectorized entity rasterization onto (32, 18) grid + king_awake + ability coords
         ent_start = self.schema.header_ints
         ent_ints = self.schema.entity_ints
         max_ent = self.schema.max_entities
-        e = self._e
-        ent_counts = obs[:, self._h_ent_count]
+        ent_counts = np.minimum(np.maximum(obs[:, self._h_ent_count], 0), max_ent)
+        max_active = int(ent_counts.max()) if bsz > 0 else 0
 
-        # Track priority for dominant card ID per tile (character > area > projectile > tower)
-        friendly_prio = np.full((bsz, ARENA_ROWS, ARENA_COLS), -1.0, dtype=np.float32)
-        enemy_prio = np.full((bsz, ARENA_ROWS, ARENA_COLS), -1.0, dtype=np.float32)
         ab_unit_pos = np.zeros((bsz, 2, 3), dtype=np.float32)  # [alive, x_norm, y_norm]
 
-        for b in range(bsz):
-            n_ent = int(ent_counts[b])
-            if n_ent <= 0:
-                continue
-            rows = obs[b, ent_start : ent_start + min(n_ent, max_ent) * ent_ints].reshape(
-                -1, ent_ints
+        if max_active > 0:
+            ent_mat = obs[:, ent_start : ent_start + max_active * ent_ints].reshape(
+                bsz, max_active, ent_ints
             )
-            e_ids = rows[:, e["id"]]
-            kinds = rows[:, e["kind"]]
-            sides = rows[:, e["side"]]
-            flags = rows[:, e["flags"]]
-            row_vocab = rows[:, e["row"]]
+            valid_slot = np.arange(max_active, dtype=np.int32)[None, :] < ent_counts[:, None]
+            e_ids = ent_mat[:, :, self._e_id]
+            kinds = ent_mat[:, :, self._e_kind]
+            sides = ent_mat[:, :, self._e_side]
+            flags = ent_mat[:, :, self._e_flags]
+            row_vocab = ent_mat[:, :, self._e_row]
 
-            # Tower IDs (to detect targeting_tower flag) and King awake state
-            # crforge initializes King FLAG_AWAKE at tick 0 and tick 1; suppress until tick >= 2
-            is_tower = kinds == self._kind_tower
-            tower_id_set = set(e_ids[is_tower].tolist())
-            if ticks[b] >= 2:
-                king_rows = is_tower & ((flags & self._flag_king) != 0)
+            is_tower = valid_slot & (kinds == self._kind_tower)
+
+            # King awake state (crforge initializes FLAG_AWAKE at tick 0..1; suppress until >= 2)
+            t_ge2 = ticks >= 2
+            if np.any(t_ge2):
+                king_rows = is_tower & ((flags & self._flag_king) != 0) & t_ge2[:, None]
                 own_king = king_rows & (sides == 0)
-                enemy_king = king_rows & (sides == 1)
-                if np.any(own_king):
-                    g[b, 17] = float((flags[own_king][0] & self._flag_awake) != 0)
-                if np.any(enemy_king):
-                    g[b, 18] = float((flags[enemy_king][0] & self._flag_awake) != 0)
+                has_ok = own_king.any(axis=1)
+                if np.any(has_ok):
+                    kb = np.flatnonzero(has_ok)
+                    km = np.argmax(own_king[kb], axis=1)
+                    g[kb, 17] = ((flags[kb, km] & self._flag_awake) != 0).astype(np.float32)
+                en_king = king_rows & (sides == 1)
+                has_ek = en_king.any(axis=1)
+                if np.any(has_ek):
+                    kb = np.flatnonzero(has_ek)
+                    km = np.argmax(en_king[kb], axis=1)
+                    g[kb, 18] = ((flags[kb, km] & self._flag_awake) != 0).astype(np.float32)
 
             # Controlled Champion/Hero unit coordinates (tracks newest copy via ability_unit[k])
             for k in range(2):
-                uid = int(ab_unit[b, k])
-                if uid >= 0:
-                    matches = np.flatnonzero(e_ids == uid)
-                    if len(matches) > 0:
-                        m_idx = int(matches[0])
-                        ab_unit_pos[b, k, 0] = 1.0
-                        ab_unit_pos[b, k, 1] = float(
-                            np.clip(rows[m_idx, e["x"]] / self._width_units, 0.0, 1.0)
-                        )
-                        ab_unit_pos[b, k, 2] = float(
-                            np.clip(rows[m_idx, e["y"]] / self._height_units, 0.0, 1.0)
-                        )
+                uk = ab_unit[:, k : k + 1]
+                match_u = valid_slot & (uk >= 0) & (e_ids == uk)
+                has_u = match_u.any(axis=1)
+                if np.any(has_u):
+                    hb = np.flatnonzero(has_u)
+                    hm = np.argmax(match_u[hb], axis=1)
+                    ab_unit_pos[hb, k, 0] = 1.0
+                    ab_unit_pos[hb, k, 1] = np.clip(
+                        ent_mat[hb, hm, self._e_x].astype(np.float64) / self._width_units,
+                        0.0,
+                        1.0,
+                    ).astype(np.float32)
+                    ab_unit_pos[hb, k, 2] = np.clip(
+                        ent_mat[hb, hm, self._e_y].astype(np.float64) / self._height_units,
+                        0.0,
+                        1.0,
+                    ).astype(np.float32)
 
-            # Rasterize active non-tower entities onto 18x32 tiles
-            xs = rows[:, e["x"]]
-            ys = rows[:, e["y"]]
-            cols = np.clip((xs // int(self._tile_units)).astype(np.int64), 0, ARENA_COLS - 1)
-            t_rows = np.clip((ys // int(self._tile_units)).astype(np.int64), 0, ARENA_ROWS - 1)
+            # Rasterize active non-tower entities onto 18x32 tiles in lexicographical (b, i) order
+            active_mask = (
+                valid_slot
+                & (~is_tower)
+                & ((flags & self._flag_alive) != 0)
+                & ((sides == 0) | (sides == 1))
+            )
+            b_act, m_act = np.nonzero(active_mask)
 
-            hps = rows[:, e["hp"]].astype(np.float32)
-            max_hps = np.maximum(1.0, rows[:, e["max_hp"]].astype(np.float32))
-            shields = np.maximum(0.0, rows[:, e["shield"]].astype(np.float32))
-            dxs = np.clip(rows[:, e["dx"]].astype(np.float32) / 1000.0, -1.5, 1.5)
-            dys = np.clip(rows[:, e["dy"]].astype(np.float32) / 1000.0, -1.5, 1.5)
-            deploy_ms = np.clip(rows[:, e["deploy_ms"]].astype(np.float32) / 3000.0, 0.0, 1.0)
-            spd_pct = rows[:, e["speed_percent"]]
-            hit_spd_pct = rows[:, e["hit_speed_percent"]]
-            targets = rows[:, e["target"]]
+            if b_act.size > 0:
+                xs = ent_mat[b_act, m_act, self._e_x]
+                ys = ent_mat[b_act, m_act, self._e_y]
+                cols = np.clip(xs // self._tile_units_int, 0, ARENA_COLS - 1).astype(np.int64)
+                t_rows = np.clip(ys // self._tile_units_int, 0, ARENA_ROWS - 1).astype(np.int64)
+                cell = b_act * (ARENA_ROWS * ARENA_COLS) + t_rows * ARENA_COLS + cols
 
-            for i in range(len(rows)):
-                kind = int(kinds[i])
-                if kind == self._kind_tower:
-                    continue
-                fl = int(flags[i])
-                if not (fl & self._flag_alive):
-                    continue
-                side = int(sides[i])
-                if side not in (0, 1):
-                    continue
-                r_idx = int(t_rows[i])
-                c_idx = int(cols[i])
-                vid = int(row_vocab[i])
-                emb_id = vid + 1 if 0 <= vid < self.vocab_size else 0
-
-                hp_val = hps[i]
-                mhp = max_hps[i]
-                hp_frac = 1.0 if hp_val < 0.0 else float(np.clip(hp_val / mhp, 0.0, 1.0))
-                log_mhp = float(np.log1p(max(0.0, rows[i, e["max_hp"]])) / 10.0)
-                sh_frac = float(np.clip(shields[i] / mhp, 0.0, 1.0)) if hp_val >= 0.0 else 0.0
-
-                if side == 0:
-                    grid_base[b, 0, r_idx, c_idx] = min(
-                        1.0, grid_base[b, 0, r_idx, c_idx] + 0.25
-                    )
-                    grid_base[b, 2, r_idx, c_idx] = max(grid_base[b, 2, r_idx, c_idx], hp_frac)
-                    grid_base[b, 4, r_idx, c_idx] = max(grid_base[b, 4, r_idx, c_idx], log_mhp)
-                else:
-                    grid_base[b, 1, r_idx, c_idx] = min(
-                        1.0, grid_base[b, 1, r_idx, c_idx] + 0.25
-                    )
-                    grid_base[b, 3, r_idx, c_idx] = max(grid_base[b, 3, r_idx, c_idx], hp_frac)
-                    grid_base[b, 5, r_idx, c_idx] = max(grid_base[b, 5, r_idx, c_idx], log_mhp)
-
-                grid_base[b, 6, r_idx, c_idx] = max(grid_base[b, 6, r_idx, c_idx], sh_frac)
-
-                sp = int(spd_pct[i])
-                hsp = int(hit_spd_pct[i])
-                if kind == self._kind_char:
-                    if sp == 0 or hsp == 0:
-                        debuff = 1.0
-                    elif sp < 100 or hsp < 100:
-                        debuff = 0.5
-                    else:
-                        debuff = 0.0
-                    buff = 1.0 if (sp > 100 or hsp > 100) else 0.0
-                    grid_base[b, 7, r_idx, c_idx] = max(grid_base[b, 7, r_idx, c_idx], debuff)
-                    grid_base[b, 8, r_idx, c_idx] = max(grid_base[b, 8, r_idx, c_idx], buff)
-
-                grid_base[b, 9, r_idx, c_idx] = float(dxs[i])
-                grid_base[b, 10, r_idx, c_idx] = float(dys[i])
-                grid_base[b, 11, r_idx, c_idx] = max(
-                    grid_base[b, 11, r_idx, c_idx], float(deploy_ms[i])
+                a_kind = kinds[b_act, m_act]
+                a_side = sides[b_act, m_act]
+                a_flags = flags[b_act, m_act]
+                a_vid = row_vocab[b_act, m_act]
+                a_emb_id = np.where(
+                    (a_vid >= 0) & (a_vid < self.vocab_size), a_vid.astype(np.int64) + 1, 0
                 )
-                if int(targets[i]) in tower_id_set:
-                    grid_base[b, 12, r_idx, c_idx] = 1.0
-                if self._is_special_form[emb_id] > 0.5:
-                    grid_base[b, 13, r_idx, c_idx] = 1.0
-                if kind in (self._kind_proj, self._kind_area):
-                    grid_base[b, 14, r_idx, c_idx] = 1.0 if side == 0 else -1.0
-                if fl & self._flag_air:
-                    grid_base[b, 15, r_idx, c_idx] = 1.0
-                elif fl & (self._flag_underground | self._flag_hidden | self._flag_invisible):
-                    grid_base[b, 15, r_idx, c_idx] = -1.0
 
-                if kind == self._kind_char:
-                    kind_prio = 20.0
-                elif kind == self._kind_area:
-                    kind_prio = 10.0
-                else:
-                    kind_prio = 1.0
-                prio = kind_prio + log_mhp
-                if side == 0 and prio > friendly_prio[b, r_idx, c_idx]:
-                    friendly_prio[b, r_idx, c_idx] = prio
-                    grid_friendly_ids[b, r_idx, c_idx] = emb_id
-                elif side == 1 and prio > enemy_prio[b, r_idx, c_idx]:
-                    enemy_prio[b, r_idx, c_idx] = prio
-                    grid_enemy_ids[b, r_idx, c_idx] = emb_id
+                a_hp = ent_mat[b_act, m_act, self._e_hp].astype(np.float32)
+                a_raw_mhp = ent_mat[b_act, m_act, self._e_max_hp]
+                a_mhp = np.maximum(np.float32(1.0), a_raw_mhp.astype(np.float32))
+                a_hp_frac = np.where(
+                    a_hp < 0.0,
+                    np.float32(1.0),
+                    np.clip(a_hp / a_mhp, np.float32(0.0), np.float32(1.0)),
+                )
+                a_log_mhp_f64 = np.log1p(np.maximum(0.0, a_raw_mhp.astype(np.float64))) / 10.0
+                a_log_mhp = a_log_mhp_f64.astype(np.float32)
+                a_shields = np.maximum(
+                    np.float32(0.0), ent_mat[b_act, m_act, self._e_shield].astype(np.float32)
+                )
+                a_sh_frac = np.where(
+                    a_hp >= 0.0,
+                    np.clip(a_shields / a_mhp, np.float32(0.0), np.float32(1.0)),
+                    np.float32(0.0),
+                )
+
+                total_cells = bsz * ARENA_ROWS * ARENA_COLS
+                s0 = a_side == 0
+                s1 = ~s0
+                if np.any(s0):
+                    cnt0 = (
+                        np.bincount(cell[s0], minlength=total_cells).astype(np.float32)
+                        * np.float32(0.25)
+                    )
+                    grid_base[:, 0] = np.minimum(np.float32(1.0), cnt0).reshape(
+                        bsz, ARENA_ROWS, ARENA_COLS
+                    )
+                    np.maximum.at(
+                        grid_base, (b_act[s0], 2, t_rows[s0], cols[s0]), a_hp_frac[s0]
+                    )
+                    np.maximum.at(
+                        grid_base, (b_act[s0], 4, t_rows[s0], cols[s0]), a_log_mhp[s0]
+                    )
+                if np.any(s1):
+                    cnt1 = (
+                        np.bincount(cell[s1], minlength=total_cells).astype(np.float32)
+                        * np.float32(0.25)
+                    )
+                    grid_base[:, 1] = np.minimum(np.float32(1.0), cnt1).reshape(
+                        bsz, ARENA_ROWS, ARENA_COLS
+                    )
+                    np.maximum.at(
+                        grid_base, (b_act[s1], 3, t_rows[s1], cols[s1]), a_hp_frac[s1]
+                    )
+                    np.maximum.at(
+                        grid_base, (b_act[s1], 5, t_rows[s1], cols[s1]), a_log_mhp[s1]
+                    )
+
+                np.maximum.at(grid_base, (b_act, 6, t_rows, cols), a_sh_frac)
+
+                is_char = a_kind == self._kind_char
+                if np.any(is_char):
+                    c_b = b_act[is_char]
+                    c_r = t_rows[is_char]
+                    c_c = cols[is_char]
+                    sp = ent_mat[c_b, m_act[is_char], self._e_spd_pct]
+                    hsp = ent_mat[c_b, m_act[is_char], self._e_hit_spd_pct]
+                    debuff = np.where(
+                        (sp == 0) | (hsp == 0),
+                        np.float32(1.0),
+                        np.where((sp < 100) | (hsp < 100), np.float32(0.5), np.float32(0.0)),
+                    )
+                    buff = np.where((sp > 100) | (hsp > 100), np.float32(1.0), np.float32(0.0))
+                    np.maximum.at(grid_base, (c_b, 7, c_r, c_c), debuff)
+                    np.maximum.at(grid_base, (c_b, 8, c_r, c_c), buff)
+
+                a_dx = np.clip(
+                    ent_mat[b_act, m_act, self._e_dx].astype(np.float32) / np.float32(1000.0),
+                    np.float32(-1.5),
+                    np.float32(1.5),
+                )
+                a_dy = np.clip(
+                    ent_mat[b_act, m_act, self._e_dy].astype(np.float32) / np.float32(1000.0),
+                    np.float32(-1.5),
+                    np.float32(1.5),
+                )
+                a_dep = np.clip(
+                    ent_mat[b_act, m_act, self._e_deploy_ms].astype(np.float32)
+                    / np.float32(3000.0),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                grid_base[b_act, 9, t_rows, cols] = a_dx
+                grid_base[b_act, 10, t_rows, cols] = a_dy
+                np.maximum.at(grid_base, (b_act, 11, t_rows, cols), a_dep)
+
+                a_targets = ent_mat[b_act, m_act, self._e_target]
+                tgt_tower = (is_tower[b_act] & (e_ids[b_act] == a_targets[:, None])).any(axis=1)
+                if np.any(tgt_tower):
+                    grid_base[
+                        b_act[tgt_tower], 12, t_rows[tgt_tower], cols[tgt_tower]
+                    ] = np.float32(1.0)
+
+                spec_hit = self._is_special_form[a_emb_id] > 0.5
+                if np.any(spec_hit):
+                    grid_base[b_act[spec_hit], 13, t_rows[spec_hit], cols[spec_hit]] = np.float32(
+                        1.0
+                    )
+
+                is_pa = (a_kind == self._kind_proj) | (a_kind == self._kind_area)
+                if np.any(is_pa):
+                    grid_base[b_act[is_pa], 14, t_rows[is_pa], cols[is_pa]] = np.where(
+                        a_side[is_pa] == 0, np.float32(1.0), np.float32(-1.0)
+                    )
+
+                is_air = (a_flags & self._flag_air) != 0
+                is_sub = (~is_air) & (
+                    (
+                        a_flags
+                        & (self._flag_underground | self._flag_hidden | self._flag_invisible)
+                    )
+                    != 0
+                )
+                layer_mask = is_air | is_sub
+                if np.any(layer_mask):
+                    grid_base[
+                        b_act[layer_mask], 15, t_rows[layer_mask], cols[layer_mask]
+                    ] = np.where(is_air[layer_mask], np.float32(1.0), np.float32(-1.0))
+
+                # Dominant card ID per tile: character (20) > area (10) > projectile (1) + log_mhp.
+                # Lexsort ascending by priority & descending by index so earliest wins exact ties.
+                kind_prio = np.where(
+                    is_char, 20.0, np.where(a_kind == self._kind_area, 10.0, 1.0)
+                )
+                prio = (kind_prio + a_log_mhp_f64).astype(np.float32)
+                if np.any(s0):
+                    p0 = prio[s0]
+                    ord0 = np.lexsort((-np.arange(len(p0), dtype=np.int64), p0))
+                    grid_friendly_ids[b_act[s0][ord0], t_rows[s0][ord0], cols[s0][ord0]] = (
+                        a_emb_id[s0][ord0]
+                    )
+                if np.any(s1):
+                    p1 = prio[s1]
+                    ord1 = np.lexsort((-np.arange(len(p1), dtype=np.int64), p1))
+                    grid_enemy_ids[b_act[s1][ord1], t_rows[s1][ord1], cols[s1][ord1]] = a_emb_id[
+                        s1
+                    ][ord1]
 
         # Populate dual Champion/Hero ability slots [61..107]
         ab_scalars = np.stack(
@@ -777,21 +891,18 @@ class ObsEncoder:
         next_id = self._to_emb_id(obs[:, self._h_next_card], self.vocab_size)
         # Strict FoW queue_ids: next_id first, then remaining out-of-hand deck cards sorted
         # ascending (never reads obs[:, self._h_queue], which exposes hidden initial queue order).
-        queue_ids = np.zeros((bsz, HAND_SLOTS), dtype=np.int64)
-        for b in range(bsz):
-            in_h = {int(x) for x in hand_ids[b] if int(x) > 0}
-            nxt = int(next_id[b])
-            q_list: list[int] = []
-            if nxt > 0 and nxt not in in_h:
-                q_list.append(nxt)
-            rem = sorted(
-                int(x)
-                for x in self_cycle_ids[b]
-                if int(x) > 0 and int(x) not in in_h and int(x) != nxt
-            )
-            q_list.extend(rem)
-            for qi, qid in enumerate(q_list[:HAND_SLOTS]):
-                queue_ids[b, qi] = qid
+        big_id = self.vocab_size + 100
+        nxt_valid = (next_id > 0) & (~(hand_ids == next_id[:, None]).any(axis=1))
+        rem_mask = (
+            (self_cycle_ids > 0)
+            & (~(self_cycle_ids[:, :, None] == hand_ids[:, None, :]).any(axis=2))
+            & (self_cycle_ids != next_id[:, None])
+        )
+        rem_sorted = np.sort(np.where(rem_mask, self_cycle_ids, big_id), axis=1)
+        q_with_nxt = np.concatenate([next_id[:, None], rem_sorted[:, : HAND_SLOTS - 1]], axis=1)
+        q_no_nxt = rem_sorted[:, :HAND_SLOTS]
+        queue_ids = np.where(nxt_valid[:, None], q_with_nxt, q_no_nxt)
+        queue_ids = np.where(queue_ids >= big_id, 0, queue_ids).astype(np.int64)
 
         priv_tuple: tuple[np.ndarray | None, ...] = (None,) * 6
         if opp_obs is not None:
@@ -802,6 +913,7 @@ class ObsEncoder:
             tower_tuple = self.tower_tracker.extract_and_step(
                 obs,
                 self._tower_tiles,
+                slot_ids=stream_ids,
                 exact_gauge_dropout_p=self.exact_gauge_dropout_p,
                 gauge_mask_dropout_p=self.gauge_mask_dropout_p,
                 rng=self._tower_rng,

@@ -653,6 +653,21 @@ class DilatedResNetGRU(nn.Module):
             v_full = None
         return dist, v_obs, v_full, next_hx
 
+    def forward_value_step(
+        self,
+        batch: dict[str, torch.Tensor],
+        hx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-step value-only forward `(B, ...)` returning `(v_obs, p_win, next_hx)`."""
+        gru_in, _, _ = self._encode_trunk(batch)
+        gru_out_seq, next_hx = self.gru(gru_in.unsqueeze(0), hx)
+        gru_out = gru_out_seq.squeeze(0)
+        obs_in = gru_out.detach() if self.config.detach_v_obs else gru_out
+        p_win_logit = self.critic_head.forward_p_win_logit(obs_in)
+        self._last_p_win_logit = p_win_logit
+        v_obs = self.critic_head.forward_obs(obs_in)
+        return v_obs, torch.sigmoid(p_win_logit), next_hx
+
     def forward_sequence(
         self,
         seq_batch: dict[str, torch.Tensor],

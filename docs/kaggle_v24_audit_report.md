@@ -18,6 +18,9 @@
 >   - `metrics.jsonl` (`7f8556cb0a5fb66a`, `0.38 MB`, `250` rows `u1..u250`, exact byte parity between root output and `runs/phase2b_hog26_2p4m_v24/metrics.jsonl`).
 >   - `kaggle_phase2b_hog26_2p4m_v24.yaml` (`9ec7d2c423355b50`, `0.01 MB`) & `kaggle_u1_u250.log` (`7a41f4e60d30a6c9`, `0.82 MB`, `15,227` lines).
 
+> [!IMPORTANT]
+> **Macroscopic Project & Cross-Bot Audit:** For the project-wide strategic audit synthesizing `Phase 0 → v24` (`+ v25` prep) alongside architectural/training solutions from `FirstLight-Zero`, `FirstLight_CR`, `ClashAI`, and `RoyaleFish`, see [post_v24_project_audit_report.md](post_v24_project_audit_report.md) and the updated v2.0 master roadmap in [implementation_plan.md](implementation_plan.md).
+
 ---
 
 ## Executive Summary
