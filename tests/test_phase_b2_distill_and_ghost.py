@@ -1,0 +1,824 @@
+"""Phase B2 verification suite: zero-pro-replay v3.2 shard collector, Everlight RPC,
+100% offline TPU worker + CTDE critic warmup + contrastive OT EQ, offline Kaggle runner,
+and 8x counterfactual Ghost Review.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+from crforge_env import LadderConfig, SideSetup, VectorBattle
+
+from eval.gauntlet import PolicyWrapper
+from features.card_stats import CardStatsTable, build_is_eq_lut
+from features.encoder import (
+    ENCODER_VERSION_V32,
+    ENEMY_PLAY_META_DIM,
+    ENEMY_PLAY_ROWS,
+    ENEMY_SEEN_META_DIM,
+    ENTITY_BUFF_SLOTS,
+    ENTITY_DIR_DIM,
+    ENTITY_INV_FEAT_DIM,
+    GLOBAL_SCALAR_DIM,
+    GRID_BASE_CHANNELS,
+    GRID_V32_CHANNELS,
+    HAND_META_DIM,
+    MAX_ENTITY_TOKENS_V32,
+    PRIV_SCALAR_DIM,
+    SELF_CYCLE_META_DIM,
+)
+from features.mirror import mirror_dict_torch
+from features.tower_troop import (
+    TOWER_KING_DYN_DIM,
+    TOWER_PRINCESS_DYN_DIM,
+    TOWER_SPATIAL_CHANNELS,
+    TOWER_SPEC_STAT_DIM,
+)
+from models.entity_spatial_z2 import EntitySpatialZ2Config, swap_reg_halves
+from search.rollout_search import RolloutSearchConfig, RolloutSearchPolicy
+from sim.action_space import ACTION_PLAY_CARD, ACTION_WAIT, FIRST_ABILITY_ACTION, NUM_TILES
+from sim.crforge_snapshot import SnapshotManager, default_arena
+from sim.deck_pool import HOG_26_EQ, get_deck_pool
+from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
+from teachers.fl_royale_adapter import DEFAULT_EVERLIGHT_CHECKPOINT
+from teachers.search_teacher import SearchTeacher
+from training.bc_warmstart import actions_legal_mask
+from training.ghost_review import (
+    GhostReviewConfig,
+    LostMatchRecord,
+    ghost_review_match,
+    run_ghost_review,
+)
+from training.reward import tower_hp_potential
+from training.shard_collector import ShardCollectorConfig, collect_v32_shards
+from training.tpu_xla_worker import _compute_supervised_batch_loss, _ShardDataset
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _forbidden_jvm_imports(py_path: Path) -> list[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    bad: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if "jpype" in name or "crforge" in name:
+                    bad.append(name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if "jpype" in mod or "crforge" in mod:
+                bad.append(mod)
+    return bad
+
+
+def test_phase_b2_config_and_zero_jvm_offline_runner() -> None:
+    cfg_path = REPO_ROOT / "configs" / "phase_b2_pretrain_v32.yaml"
+    assert cfg_path.is_file()
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    mcfg = EntitySpatialZ2Config.from_dict(raw["model"])
+    assert mcfg.use_v32_obs is True
+    assert mcfg.exact_z2_equivariant is True
+
+    scfg = ShardCollectorConfig.from_yaml(cfg_path)
+    assert scfg.deck_pool == "expanded"
+    assert set(scfg.tower_troop_probs.keys()) == {
+        "King_PrincessTowers",
+        "King_CannonTowers",
+        "King_KnifeTowers",
+        "King_ChefTowers",
+    }
+
+    gcfg = GhostReviewConfig.from_yaml(cfg_path)
+    assert gcfg.num_ghosts == 8
+    assert len(gcfg.doctrine_fracs) == 8
+    assert len(gcfg.ghost_temperatures) == 8
+    assert raw["worker"]["use_tpu"] is True
+    assert raw["worker"]["contrastive_eq_coef"] > 0.0
+
+    # Zero jpype / crforge imports in offline trainer & Kaggle offline kernel script
+    assert _forbidden_jvm_imports(REPO_ROOT / "training" / "tpu_xla_worker.py") == []
+    assert (
+        _forbidden_jvm_imports(
+            REPO_ROOT / "scripts" / "kaggle_tpu_kernel" / "train_tpu_v32_offline.py"
+        )
+        == []
+    )
+
+    from scripts.kaggle_tpu_kernel.train_tpu_v32_offline import build_worker_command
+
+    cmd = build_worker_command(
+        python_exe=sys.executable,
+        shard_dir=Path("/tmp/shards"),
+        ckpt_in="none",
+        ckpt_out=Path("/tmp/out.pt"),
+        model_config_json=Path("/tmp/m.json"),
+        metrics_out=Path("/tmp/metrics.jsonl"),
+        worker_cfg=raw["worker"],
+    )
+    assert "--contrastive-eq-coef" in cmd
+    assert "--critic-warmup-epochs" in cmd
+    assert "--alpha-stage" in cmd
+    assert "--model-config-json" in cmd
+
+
+def test_zero_pro_replay_multi_deck_v32_collector_and_micro_drills(tmp_path: Path) -> None:
+    out_spec = tmp_path / "shards_specialist"
+    cfg_spec = ShardCollectorConfig(
+        mode="specialist_a",
+        deck_pool="expanded",
+        teacher="search_d0",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=2,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=500,
+        include_micro_drills=True,
+        micro_drill_repeats=1,
+        seed=101,
+    )
+    shards_spec = collect_v32_shards(cfg_spec, out_spec)
+    assert len(shards_spec) >= 1
+    assert (out_spec / "manifest.json").is_file()
+
+    sh = torch.load(shards_spec[0], map_location="cpu", weights_only=False)
+    meta = sh["metadata"]
+    assert meta["encoder_version"] == ENCODER_VERSION_V32
+    for key in (
+        "entity_ids",
+        "grid_v32",
+        "self_cycle_ids",
+        "enemy_play_ids",
+        "priv_scalars",
+        "phi_hp",
+        "contrastive_eq_sign",
+        "is_eq_play",
+        "is_spell_play",
+        "type_mask",
+        "slot_mask",
+        "tile_mask",
+        "actions",
+        "valid",
+    ):
+        assert key in sh, f"Missing v3.2 shard key {key}"
+
+    acts = sh["actions"].numpy()
+    valid = sh["valid"].numpy()
+    legal = actions_legal_mask(
+        acts, sh["type_mask"].numpy(), sh["slot_mask"].numpy(), sh["tile_mask"].numpy()
+    )
+    bad = valid & (~legal)
+    assert int(bad.sum()) == 0, f"Found {int(bad.sum())} illegal actions in collected shard"
+    assert torch.isfinite(sh["returns"]).all()
+    assert torch.isfinite(sh["phi_hp"]).all()
+
+    vocab_names = meta.get("vocab_names") or []
+    assert len(vocab_names) > 0
+    is_eq_lut = build_is_eq_lut(vocab_names, len(vocab_names) + 1)
+    play_mask = valid & (acts >= ACTION_PLAY_CARD) & (acts < FIRST_ABILITY_ACTION)
+    if np.any(play_mask):
+        slots = np.clip((acts[play_mask] - ACTION_PLAY_CARD) // NUM_TILES, 0, 3)
+        cids = np.clip(sh["hand_ids"].numpy()[play_mask, slots], 0, len(is_eq_lut) - 1)
+        expected_eq = is_eq_lut[cids]
+        recorded_eq = sh["is_eq_play"].numpy()[play_mask]
+        assert int(np.sum(expected_eq != recorded_eq)) == 0
+    assert int(sh["is_eq_play"].sum()) > 0, "Expected EQ plays from micro-drills"
+    assert int(sh["contrastive_eq_sign"].gt(0.5).sum()) > 0
+
+    # Generalist B collects both seats into multiple shards cleanly
+    out_gen = tmp_path / "shards_generalist"
+    cfg_gen = ShardCollectorConfig(
+        mode="generalist_b",
+        deck_pool="expanded",
+        teacher="search_d0",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=1,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=400,
+        include_micro_drills=False,
+        seed=202,
+    )
+    shards_gen = collect_v32_shards(cfg_gen, out_gen)
+    assert len(shards_gen) == 2
+
+
+def test_everlight_rpc_subprocess_collector_smoke(tmp_path: Path) -> None:
+    if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():
+        return
+    out_el = tmp_path / "shards_everlight"
+    cfg = ShardCollectorConfig(
+        mode="specialist_a",
+        deck_pool="expanded",
+        teacher="everlight",
+        everlight_device="cpu",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=2,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=400,
+        include_micro_drills=False,
+        seed=303,
+    )
+    shards = collect_v32_shards(cfg, out_el)
+    assert len(shards) == 1
+    manifest = json.loads((out_el / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["episodes"] == 2
+    assert manifest["faults"] == 0
+    sh = torch.load(shards[0], map_location="cpu", weights_only=False)
+    assert sh["metadata"]["encoder_version"] == ENCODER_VERSION_V32
+    assert int(sh["valid"].sum()) > 0
+
+
+def test_offline_tpu_worker_multishard_critic_warmup_and_z2_invariance(tmp_path: Path) -> None:
+    shard_dir = tmp_path / "shards"
+    cfg_col = ShardCollectorConfig(
+        mode="specialist_a",
+        deck_pool="core",
+        teacher="search_d0",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=1,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=350,
+        include_micro_drills=True,
+        micro_drill_repeats=1,
+        seed=404,
+    )
+    shards = collect_v32_shards(cfg_col, shard_dir)
+    assert len(shards) >= 2
+
+    # Ensure contrastive_eq_sign has both +1 and -1 samples across shards
+    sh2 = torch.load(shards[-1], map_location="cpu", weights_only=False)
+    eq_coords = torch.nonzero(sh2["is_eq_play"], as_tuple=False)
+    if eq_coords.numel() > 0:
+        n_idx = int(eq_coords[0, 0].item())
+        t_idx = int(eq_coords[0, 1].item())
+        sh2["contrastive_eq_sign"][n_idx, t_idx] = -1.0
+        torch.save(sh2, shards[-1])
+
+    smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model_json = tmp_path / "smoke_model.json"
+    model_json.write_text(json.dumps(smoke_cfg), encoding="utf-8")
+
+    ckpt_out = tmp_path / "v32_b2_ep2.pt"
+    metrics_out = tmp_path / "metrics.json"
+    cmd = [
+        sys.executable,
+        "-m",
+        "training.tpu_xla_worker",
+        "--shard",
+        str(shard_dir),
+        "--ckpt-in",
+        "none",
+        "--ckpt-out",
+        str(ckpt_out),
+        "--model-config-json",
+        str(model_json),
+        "--metrics-out",
+        str(metrics_out),
+        "--epochs",
+        "2",
+        "--critic-warmup-epochs",
+        "1",
+        "--batch-seqs",
+        "4",
+        "--burn-in",
+        "4",
+        "--lr",
+        "5e-4",
+        "--alpha-stage",
+        "1.0",
+        "--beta-hp",
+        "0.20",
+        "--contrastive-eq-coef",
+        "0.25",
+        "--mirror-augment",
+        "0",
+        "--use-tpu",
+        "0",
+        "--seed",
+        "42",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"tpu_xla_worker failed:\n{proc.stdout}\n{proc.stderr}"
+    assert ckpt_out.is_file()
+    assert metrics_out.is_file()
+    metrics_payload = json.loads(metrics_out.read_text(encoding="utf-8"))
+    lines = metrics_payload["history"]
+    assert len(lines) == 2
+    assert lines[0]["critic_only"] == 1.0
+    assert lines[1]["critic_only"] == 0.0
+    for entry in lines:
+        assert np.isfinite(entry["loss"])
+        assert np.isfinite(entry["ceq_loss"])
+
+    # Also test resume through offline Kaggle launcher (--no-hf --use-tpu 0)
+    offline_yaml = tmp_path / "offline_test.yaml"
+    offline_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "model": smoke_cfg,
+                "worker": {
+                    "epochs": 1,
+                    "batch_seqs": 4,
+                    "lr": 3.0e-4,
+                    "burn_in": 4,
+                    "alpha_stage": 1.0,
+                    "beta_hp": 0.20,
+                    "contrastive_eq_coef": 0.25,
+                    "critic_warmup_epochs": 0,
+                    "mirror_augment": False,
+                    "use_tpu": False,
+                    "seed": 43,
+                },
+                "checkpoint_sync": {"sync_backend": "hf"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    offline_out = tmp_path / "offline_run"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "kaggle_tpu_kernel" / "train_tpu_v32_offline.py"),
+            "--config",
+            str(offline_yaml),
+            "--workdir",
+            str(REPO_ROOT),
+            "--shard-dir",
+            str(shard_dir),
+            "--out-dir",
+            str(offline_out),
+            "--ckpt-in",
+            str(ckpt_out),
+            "--no-hf",
+            "--use-tpu",
+            "0",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, f"offline runner failed:\n{proc2.stdout}\n{proc2.stderr}"
+    ckpt_final = offline_out / "latest.pt"
+    assert ckpt_final.is_file()
+
+    # Load checkpoint and verify PolicyWrapper + RolloutSearchPolicy + Z2 equivariance post-training
+    ckpt_loaded = torch.load(ckpt_final, map_location="cpu", weights_only=False)
+    assert ckpt_loaded["encoder_version"] == ENCODER_VERSION_V32
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    pw = PolicyWrapper.from_checkpoint(ckpt_final, device="cpu")
+    with VectorBattle(
+        1,
+        2,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10, level=11, tower_level=11, max_ticks=600),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        pw.bind(vb)
+        model = pw._model
+        assert model is not None
+        model.eval()
+        assert pw._encoder is not None and pw._encoder.encoder_version == ENCODER_VERSION_V32
+
+        sh0 = torch.load(shards[0], map_location="cpu", weights_only=False)
+        ds = _ShardDataset(sh0, target_len=2)
+        batch = torch.utils.data.default_collate([ds[0], ds[1]])
+        batch_m = mirror_dict_torch(batch)
+        with torch.no_grad():
+            hx = model.init_hidden(2, torch.device("cpu"))
+            dist0, val0, _, _ = model.forward_step(
+                {k: v[:, 0] for k, v in batch.items() if torch.is_tensor(v) and v.ndim >= 2},
+                hx,
+                include_critic_full=True,
+            )
+            dist_m, val_m, _, _ = model.forward_step(
+                {k: v[:, 0] for k, v in batch_m.items() if torch.is_tensor(v) and v.ndim >= 2},
+                swap_reg_halves(hx),
+                include_critic_full=True,
+            )
+        assert torch.allclose(val0, val_m, atol=1e-5, rtol=1e-4)
+        tile_m = dist0.tile_logits.reshape(2, 4, 32, 18).flip(-1).reshape(2, 4, 576)
+        assert torch.allclose(dist_m.tile_logits, tile_m, atol=1e-5, rtol=1e-4)
+
+        sp = RolloutSearchPolicy.from_checkpoint(
+            ckpt_final,
+            config=RolloutSearchConfig(num_worlds=1, num_candidates=2, doctrine_frac=0.25),
+            device="cpu",
+        ).bind(vb)
+        try:
+            d0 = HOG_26_EQ
+            d1 = get_deck_pool("core")[0]
+            vb.reset(
+                [17],
+                list(d0.cards),
+                list(d1.cards),
+                slots0=list(d0.slots),
+                slots1=list(d1.slots),
+                setup0=SideSetup(towers=d0.tower_troop),
+                setup1=SideSetup(towers=d1.tower_troop),
+            )
+            a_pw = int(pw(vb.observations[0, 0], vb.masks[0, 0], np.random.default_rng(17)))
+            assert bool(vb.masks[0, 0, a_pw])
+            a = sp.act_with_vb(vb, 0, 0, np.random.default_rng(17), allow_search=True)
+            assert bool(vb.masks[0, 0, a]), f"Illegal search action {a}"
+        finally:
+            sp.close()
+
+
+def test_contrastive_eq_loss_direction() -> None:
+    _, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    dummy_mat = stats.build_vocab_matrix(["Empty", "HogRider", "Earthquake", "Cannon"])
+    from models import build_model_from_config
+
+    cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model = build_model_from_config(dummy_mat, cfg)
+    model.train()
+
+    bsz, seq_t = 2, 10
+    hand_ids = torch.zeros((bsz, seq_t, 4), dtype=torch.long)
+    hand_ids[:, :, 0] = 2  # Earthquake
+    actions = torch.zeros((bsz, seq_t), dtype=torch.long)
+    actions[:, 5] = ACTION_PLAY_CARD + 0 * NUM_TILES + (20 * 18 + 9)
+    type_mask = torch.ones((bsz, seq_t, 4), dtype=torch.bool)
+    slot_mask = torch.ones((bsz, seq_t, 4), dtype=torch.bool)
+    tile_mask = torch.ones((bsz, seq_t, 4, NUM_TILES), dtype=torch.bool)
+    ceq_sign = torch.zeros((bsz, seq_t), dtype=torch.float32)
+    ceq_sign[0, 5] = 1.0   # positive lethal EQ -> push UP
+    ceq_sign[1, 5] = -1.0  # negative wasteful EQ -> push DOWN
+
+    batch = {
+        "grid_base": torch.zeros((bsz, seq_t, GRID_BASE_CHANNELS, 32, 18), dtype=torch.float32),
+        "grid_friendly_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
+        "grid_enemy_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
+        "global_scalars": torch.zeros((bsz, seq_t, GLOBAL_SCALAR_DIM), dtype=torch.float32),
+        "hand_meta": torch.zeros((bsz, seq_t, 4, HAND_META_DIM), dtype=torch.float32),
+        "hand_ids": hand_ids,
+        "next_id": torch.zeros((bsz, seq_t), dtype=torch.long),
+        "queue_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "ability_champ_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "enemy_seen_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "enemy_seen_meta": torch.zeros((bsz, seq_t, 8, ENEMY_SEEN_META_DIM), dtype=torch.float32),
+        "self_cycle_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "self_cycle_meta": torch.zeros((bsz, seq_t, 8, SELF_CYCLE_META_DIM), dtype=torch.float32),
+        "tower_archetype_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "tower_spec_stats": torch.zeros((bsz, seq_t, 2, TOWER_SPEC_STAT_DIM), dtype=torch.float32),
+        "tower_princess_dyn": torch.zeros(
+            (bsz, seq_t, 4, TOWER_PRINCESS_DYN_DIM), dtype=torch.float32
+        ),
+        "tower_king_dyn": torch.zeros((bsz, seq_t, 2, TOWER_KING_DYN_DIM), dtype=torch.float32),
+        "tower_spatial": torch.zeros(
+            (bsz, seq_t, TOWER_SPATIAL_CHANNELS, 32, 18), dtype=torch.float32
+        ),
+        "grid_v32": torch.zeros((bsz, seq_t, GRID_V32_CHANNELS, 32, 18), dtype=torch.float32),
+        "entity_ids": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_mask": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.bool),
+        "entity_pos": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32, 2), dtype=torch.float32),
+        "entity_dir": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_DIR_DIM), dtype=torch.float32
+        ),
+        "entity_feats": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_INV_FEAT_DIM), dtype=torch.float32
+        ),
+        "entity_state_ids": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_buff_ids": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_BUFF_SLOTS), dtype=torch.long
+        ),
+        "enemy_play_ids": torch.zeros((bsz, seq_t, ENEMY_PLAY_ROWS), dtype=torch.long),
+        "enemy_play_meta": torch.zeros(
+            (bsz, seq_t, ENEMY_PLAY_ROWS, ENEMY_PLAY_META_DIM), dtype=torch.float32
+        ),
+        "priv_scalars": torch.zeros((bsz, seq_t, PRIV_SCALAR_DIM), dtype=torch.float32),
+        "priv_hand_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "priv_next_id": torch.zeros((bsz, seq_t), dtype=torch.long),
+        "priv_queue_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "priv_deck_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "priv_ability_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "type_mask": type_mask,
+        "slot_mask": slot_mask,
+        "tile_mask": tile_mask,
+        "actions": actions,
+        "dones": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "valid": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "returns": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "phi_hp": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "outcomes": torch.full((bsz, seq_t), 0.5, dtype=torch.float32),
+        "sample_weight": torch.ones((bsz, seq_t), dtype=torch.float32),
+        "value_mask": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "priv_valid": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "is_spell_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "is_eq_play": (actions > 0),
+        "is_wincon_bldg_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "is_ability_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "contrastive_eq_sign": ceq_sign,
+    }
+    loss, stats_d = _compute_supervised_batch_loss(
+        model,
+        batch,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        burn_in=2,
+        type_loss_weight=1.0,
+        slot_loss_weight=1.0,
+        tile_loss_weight=1.0,
+        value_coef=0.5,
+        v_obs_coef=0.25,
+        p_win_coef=0.25,
+        type_play_pos_weight=1.5,
+        slot_label_smoothing=0.0,
+        spell_weight=1.0,
+        eq_weight=2.0,
+        wb_weight=1.0,
+        ability_weight=1.0,
+        mirror_augment=False,
+        alpha_stage=1.0,
+        beta_hp=0.20,
+        contrastive_eq_coef=0.5,
+    )
+    assert torch.isfinite(loss)
+    assert torch.isfinite(stats_d["ceq_loss"])
+    assert float(stats_d["ceq_loss"].item()) > 0.0
+    loss.backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+
+def test_ghost_review_8x_counterfactual_replay(tmp_path: Path) -> None:
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    arena = default_arena(tbl)
+
+    # Deterministic lost-match record (seat 0 plays WAIT while SearchTeacher attacks)
+    with VectorBattle(
+        1,
+        2,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(
+            decision_ticks=10,
+            level=11,
+            tower_level=11,
+            max_ticks=600,
+            arena=arena,
+        ),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        card_stats_matrix = stats.build_vocab_matrix(vb.vocabulary)
+        opp_deck = get_deck_pool("core")[0]
+        vb.reset(
+            [99],
+            list(HOG_26_EQ.cards),
+            list(opp_deck.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(opp_deck.slots),
+            setup0=SideSetup(towers=HOG_26_EQ.tower_troop),
+            setup1=SideSetup(towers=opp_deck.tower_troop),
+        )
+        opp_teacher = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl).bind(vb)
+        opp_trace: dict[int, int] = {}
+        tick_col = vb.schema.info["tick"]
+        rng = np.random.default_rng(99)
+        while not bool(vb.dones[0]):
+            t_cur = int(vb.infos[0, tick_col])
+            a1 = int(opp_teacher(vb.observations[0, 1], vb.masks[0, 1], rng))
+            if not bool(vb.masks[0, 1, a1]):
+                a1 = ACTION_WAIT
+            opp_trace[t_cur] = a1
+            vb.actions[0, 0] = ACTION_WAIT
+            vb.actions[0, 1] = a1
+            vb.step()
+        opp_teacher.close()
+        replay_json = SnapshotManager.export_replay(vb, 0)
+        orig_phi = float(tower_hp_potential(vb.schema, vb.observations[0, 0]))
+
+    rec = LostMatchRecord(
+        replay_json=replay_json,
+        deck0=HOG_26_EQ,
+        deck1=opp_deck,
+        opp_action_trace=opp_trace,
+        start_tick=40,
+        orig_final_phi=orig_phi,
+        orig_crown_diff=-1,
+        orig_lost_chunks=[],
+    )
+
+    from models import build_model_from_config
+
+    smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model = build_model_from_config(card_stats_matrix, smoke_cfg)
+    ckpt_p = tmp_path / "ghost_model.pt"
+    torch.save(
+        {
+            "model_config": smoke_cfg,
+            "model_state": model.state_dict(),
+            "card_stats_matrix": card_stats_matrix,
+            "encoder_version": ENCODER_VERSION_V32,
+        },
+        ckpt_p,
+    )
+
+    gcfg = GhostReviewConfig(
+        num_ghosts=8,
+        use_search_ghosts=True,
+        search_ghost_indices=(0, 7),
+        search_num_worlds=1,
+        search_num_candidates=2,
+        min_phi_improvement=-999.0,  # force chunk emission for verification
+        seq_len=32,
+        burn_in=4,
+        max_ticks=600,
+        threads=2,
+        seed=505,
+    )
+    chunks, st = ghost_review_match(rec, model, gcfg)
+    assert st.faults == 0
+    assert st.matches_reviewed == 1
+    assert st.ghosts_per_match == 8
+    assert 0.0 <= st.high_anti_eq_cannon_rate <= 1.0
+    assert 0.0 <= st.ot_lethal_eq_rate <= 1.0
+    assert np.isfinite(st.mean_phi_gain)
+
+    out_dir = tmp_path / "ghost_out"
+    shard_p, agg_st = run_ghost_review(ckpt_p, out_dir, gcfg, records=[rec])
+    assert agg_st.faults == 0
+    assert agg_st.matches_reviewed == 1
+    assert shard_p is not None and shard_p.is_file()
+    sh = torch.load(shard_p, map_location="cpu", weights_only=False)
+    assert sh["metadata"]["encoder_version"] == ENCODER_VERSION_V32
+    acts = sh["actions"].numpy()
+    valid = sh["valid"].numpy()
+    legal = actions_legal_mask(
+        acts, sh["type_mask"].numpy(), sh["slot_mask"].numpy(), sh["tile_mask"].numpy()
+    )
+    bad = valid & (~legal)
+    assert int(bad.sum()) == 0
+
+
+def test_phase_b2_xla_autocast_compressed_shards_streaming_and_stage_routing(
+    tmp_path: Path,
+) -> None:
+    from models.action_heads import _autocast_device_type as ah_autocast
+    from models.entity_spatial_z2 import _autocast_device_type as ez_autocast
+    from scripts.kaggle_tpu_kernel.train_tpu_v32_offline import resolve_stage_settings
+    from training.shard_collector import load_v32_shard, save_v32_shard
+
+    xla_like = type("_XlaDev", (), {"type": "xla"})()
+    assert ez_autocast(xla_like) == "xla"
+    assert ah_autocast(xla_like) == "xla"
+
+    # Stage preset routing
+    sync_cfg = {
+        "shard_prefix_b": "royaleengine/shards_v32_b",
+        "shard_prefix_a": "royaleengine/shards_v32_a",
+        "shard_prefix_ghost": "royaleengine/shards_v32_ghost",
+        "sync_prefix_b": "royaleengine/phase_b2_v32_b",
+        "sync_prefix_a": "royaleengine/phase_b2_v32_a",
+        "sync_prefix_a_ghost": "royaleengine/phase_b2_v32_a_ghost",
+    }
+    w_b: dict[str, object] = {}
+    st_b = resolve_stage_settings("pretrain_b", sync_cfg, w_b)
+    assert st_b["shard_prefix"] == "royaleengine/shards_v32_b"
+    assert st_b["sync_prefix"] == "royaleengine/phase_b2_v32_b"
+    assert st_b["init_prefix"] == ""
+
+    w_a: dict[str, object] = {}
+    st_a = resolve_stage_settings("pretrain_a", sync_cfg, w_a)
+    assert st_a["shard_prefix"] == "royaleengine/shards_v32_a"
+    assert st_a["sync_prefix"] == "royaleengine/phase_b2_v32_a"
+    assert st_a["init_prefix"] == "royaleengine/phase_b2_v32_b"
+
+    w_g: dict[str, object] = {}
+    st_g = resolve_stage_settings("ghost_distill_a", sync_cfg, w_g)
+    assert st_g["shard_prefix"] == "royaleengine/shards_v32_ghost"
+    assert st_g["sync_prefix"] == "royaleengine/phase_b2_v32_a_ghost"
+    assert st_g["anchor_prefix"] == "royaleengine/shards_v32_a"
+    assert w_g["critic_warmup_epochs"] == 0
+    assert w_g["anchor_shards_per_group"] == 2
+
+    # Compressed .pt.gz collection + backwards-compatible .pt load + streaming shard-group training
+    main_dir = tmp_path / "shards_gz"
+    cfg_main = ShardCollectorConfig(
+        mode="specialist_a",
+        deck_pool="core",
+        teacher="search_d0",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=1,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=300,
+        include_micro_drills=False,
+        compress=True,
+        seed=606,
+    )
+    gz_shards = collect_v32_shards(cfg_main, main_dir)
+    assert len(gz_shards) == 2
+    assert all(p.name.endswith(".pt.gz") for p in gz_shards)
+    loaded_gz = load_v32_shard(gz_shards[0])
+    assert loaded_gz["metadata"]["encoder_version"] == ENCODER_VERSION_V32
+
+    plain_p = tmp_path / "plain.pt"
+    save_v32_shard(loaded_gz, plain_p, compress=False)
+    loaded_pt = load_v32_shard(plain_p)
+    assert torch.equal(loaded_gz["actions"], loaded_pt["actions"])
+
+    anc_dir = tmp_path / "anc"
+    anc_dir.mkdir()
+    save_v32_shard(loaded_gz, anc_dir / "anc_0000.pt.gz", compress=True)
+
+    # First train a tiny init checkpoint, then stream shard_group_size=1 + anchor + init-ckpt
+    smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model_json = tmp_path / "smoke_model.json"
+    model_json.write_text(json.dumps(smoke_cfg), encoding="utf-8")
+    init_ckpt = tmp_path / "init_b.pt"
+    from models import build_model_from_config
+
+    m_init = build_model_from_config(
+        np.asarray(loaded_gz["metadata"]["card_stats_matrix"], dtype=np.float32),
+        smoke_cfg,
+    )
+    torch.save(
+        {
+            "model_config": smoke_cfg,
+            "model_state": m_init.state_dict(),
+            "ema_model_state": m_init.state_dict(),
+            "card_stats_matrix": loaded_gz["metadata"]["card_stats_matrix"],
+            "encoder_version": ENCODER_VERSION_V32,
+        },
+        init_ckpt,
+    )
+
+    ckpt_out = tmp_path / "streamed_a.pt"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "training.tpu_xla_worker",
+            "--shard",
+            str(main_dir),
+            "--anchor-shard",
+            str(anc_dir),
+            "--anchor-shards-per-group",
+            "1",
+            "--shard-group-size",
+            "1",
+            "--ckpt-in",
+            "none",
+            "--init-ckpt",
+            str(init_ckpt),
+            "--ckpt-out",
+            str(ckpt_out),
+            "--model-config-json",
+            str(model_json),
+            "--epochs",
+            "1",
+            "--critic-warmup-epochs",
+            "0",
+            "--batch-seqs",
+            "2",
+            "--burn-in",
+            "4",
+            "--mirror-augment",
+            "0",
+            "--use-tpu",
+            "0",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Streaming tpu_xla_worker failed:\n{proc.stdout}\n{proc.stderr}"
+    assert ckpt_out.is_file()

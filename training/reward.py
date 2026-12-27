@@ -27,14 +27,21 @@ class RewardConfig:
     lambda_early_heavy_open: float = 0.0
     draw_tiebreak_coef: float = 0.05
     alpha_stage: float = 1.0
+    potential_mode: str = "legacy"
 
 
-def tower_hp_potential(schema: Schema, seat_obs: np.ndarray) -> np.ndarray:
+def tower_hp_potential(
+    schema: Schema,
+    seat_obs: np.ndarray,
+    *,
+    mode: str = "legacy",
+) -> np.ndarray:
     """Compute weighted normalized tower HP potential Phi_HP(s) in [-1, 1].
 
     Supports inputs of shape `(seat_ints,)`, `(N, seat_ints)`, or `(N, 2, seat_ints)`.
-    Princess towers carry 0.35 each + 0.15 on the lowest standing Princess tower (tiebreaker
-    sensitivity) + 0.15 on the King tower.
+    - ``mode='legacy'``: 0.35*(L+R) + 0.15*min(L,R) + 0.15*K.
+    - ``mode='hp_point_weighted'``: urgency-annealed tiebreaker weighting shifting weight from
+      split Princess HP toward `min(L, R)` as the match enters late-game / overtime.
     """
     obs = np.asarray(seat_obs, dtype=np.int32)
     orig_ndim = obs.ndim
@@ -53,8 +60,23 @@ def tower_hp_potential(schema: Schema, seat_obs: np.ndarray) -> np.ndarray:
     en_l = _ratio("enemy_left_hp", "enemy_left_max_hp")
     en_r = _ratio("enemy_right_hp", "enemy_right_max_hp")
 
-    own_score = 0.35 * (own_l + own_r) + 0.15 * np.minimum(own_l, own_r) + 0.15 * own_k
-    en_score = 0.35 * (en_l + en_r) + 0.15 * np.minimum(en_l, en_r) + 0.15 * en_k
+    mode_norm = str(mode).strip().lower()
+    if mode_norm == "legacy":
+        w_p: float | np.ndarray = 0.35
+        w_min: float | np.ndarray = 0.15
+        w_k = 0.15
+    elif mode_norm == "hp_point_weighted":
+        time_ms = obs[..., schema.header["time_ms"][0]].astype(np.float32)
+        overtime = obs[..., schema.header["overtime"][0]] > 0
+        urgency = np.where(overtime, np.float32(1.0), np.clip(time_ms / 180_000.0, 0.0, 1.0))
+        w_p = np.float32(0.30) - np.float32(0.10) * urgency
+        w_min = np.float32(0.25) + np.float32(0.20) * urgency
+        w_k = 0.15
+    else:
+        raise ValueError(f"Unknown tower_hp_potential mode: {mode!r}")
+
+    own_score = w_p * (own_l + own_r) + w_min * np.minimum(own_l, own_r) + w_k * own_k
+    en_score = w_p * (en_l + en_r) + w_min * np.minimum(en_l, en_r) + w_k * en_k
     phi = (own_score - en_score).astype(np.float32)
     return phi[0] if orig_ndim == 1 else phi
 
@@ -156,7 +178,9 @@ class RewardShaper:
 
     def reset(self, obs: np.ndarray) -> None:
         """Initialize potential and King-activation trackers from reset obs `(N, 2, ...)`."""
-        self._prev_phi = tower_hp_potential(self.schema, obs)
+        self._prev_phi = tower_hp_potential(
+            self.schema, obs, mode=self.config.potential_mode
+        )
         self._prev_en_king_awake.fill(False)
         self._king_penalized.fill(False)
         self._cum_leaked.fill(0.0)
@@ -177,7 +201,9 @@ class RewardShaper:
         unilateral_elixir_leaked: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Compute shaped rewards `(N, 2)` float32 and diagnostic components."""
-        cur_phi = tower_hp_potential(self.schema, next_obs)
+        cur_phi = tower_hp_potential(
+            self.schema, next_obs, mode=self.config.potential_mode
+        )
 
         invalid = (
             np.asarray(reset_flags, dtype=bool)

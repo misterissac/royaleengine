@@ -16,8 +16,10 @@ from crforge_env import LadderConfig, SideSetup, VectorBattle
 from features.card_stats import CardStatsTable, hero_or_evo_base_name
 from features.encoder import ObsEncoder
 from features.mirror import mirror_actions_np, mirror_encoder_batch_np
+from models import build_model_from_config
 from models.action_heads import ActionDist
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from models.entity_spatial_z2 import EntitySpatialZ2Config, EntitySpatialZ2Net
 from sim.action_space import (
     ACTION_ABILITY_0,
     ACTION_ABILITY_1,
@@ -265,7 +267,7 @@ class PolicyWrapper:
         self,
         backend: str,
         *,
-        model: DilatedResNetGRU | None = None,
+        model: DilatedResNetGRU | EntitySpatialZ2Net | None = None,
         ckpt_path: str | Path | None = None,
         onnx_path: str | Path | None = None,
         callable_fn: Callable[[np.ndarray, np.ndarray, np.random.Generator], int] | None = None,
@@ -346,7 +348,7 @@ class PolicyWrapper:
     @classmethod
     def from_model(
         cls,
-        model: DilatedResNetGRU,
+        model: DilatedResNetGRU | EntitySpatialZ2Net,
         *,
         device: str = "cpu",
         deterministic: bool = True,
@@ -385,6 +387,7 @@ class PolicyWrapper:
         stats = CardStatsTable(tbl)
         ckpt: dict[str, Any] | None = None
         use_tower_obs = False
+        use_v32_obs = False
         if self.backend == "torch":
             if self._model is None:
                 if self._ckpt_path is None:
@@ -395,14 +398,31 @@ class PolicyWrapper:
                     if isinstance(ckpt.get("ema_model_state"), dict)
                     else ckpt["model_state"]
                 )
-                mcfg = DilatedResNetGRUConfig.from_checkpoint(
-                    ckpt["model_config"], state_preview
+                raw_mcfg = ckpt["model_config"]
+                is_v32 = (
+                    str(raw_mcfg.get("arch", "")).strip().lower() == "entity_spatial_z2"
+                    or bool(raw_mcfg.get("use_v32_obs", False))
                 )
-                use_tower_obs = bool(mcfg.use_tower_troop_obs)
+                if is_v32:
+                    mcfg: DilatedResNetGRUConfig | EntitySpatialZ2Config = (
+                        EntitySpatialZ2Config.from_checkpoint(raw_mcfg, state_preview)
+                    )
+                    use_v32_obs = True
+                    use_tower_obs = True
+                else:
+                    mcfg = DilatedResNetGRUConfig.from_checkpoint(raw_mcfg, state_preview)
+                    use_tower_obs = bool(mcfg.use_tower_troop_obs)
             else:
-                use_tower_obs = bool(getattr(self._model.config, "use_tower_troop_obs", False))
+                use_v32_obs = bool(getattr(self._model.config, "use_v32_obs", False))
+                use_tower_obs = bool(
+                    getattr(self._model.config, "use_tower_troop_obs", False) or use_v32_obs
+                )
         self._encoder = ObsEncoder(
-            vb.schema, vb.vocabulary, stats, enable_tower_troop_obs=use_tower_obs
+            vb.schema,
+            vb.vocabulary,
+            stats,
+            enable_tower_troop_obs=use_tower_obs,
+            enable_v32_obs=use_v32_obs,
         )
 
         if self.backend == "torch":
@@ -413,9 +433,8 @@ class PolicyWrapper:
                     if isinstance(ckpt.get("ema_model_state"), dict)
                     else ckpt["model_state"]
                 )
-                mcfg = DilatedResNetGRUConfig.from_checkpoint(ckpt["model_config"], state)
-                self._model = DilatedResNetGRU(
-                    self._encoder.card_stats_matrix, mcfg
+                self._model = build_model_from_config(
+                    self._encoder.card_stats_matrix, ckpt["model_config"], state
                 ).to(self.device)
                 self._model.load_state_dict_compat(state, zero_init_new_branches=False)
             self._model.eval()

@@ -12,6 +12,8 @@ from features.encoder import (
     ABILITY_CTX_START,
     ABILITY_SLOT_DIM,
     EXTRA_PENDING_OFFSET,
+    GRID_V32_DX_CHANNEL,
+    MAX_ENTITY_TOKENS_V32,
     NATIVE_PENDING_OFFSET,
     PRIV_PENDING_OFFSET,
 )
@@ -48,6 +50,10 @@ _ABILITY_UNIT_STRIDE = ABILITY_SLOT_DIM
 _PRIV_PENDING_OFFSET = PRIV_PENDING_OFFSET
 _PRIV_PENDING_SLOTS = 4
 _PRIV_PENDING_STRIDE = 4
+_TOWER_SWAP_54_NP = np.array(
+    [0, 2, 1, 3, 5, 4, *range(6, MAX_ENTITY_TOKENS_V32)], dtype=np.int64
+)
+_TOWER_SWAP_54_LIST = _TOWER_SWAP_54_NP.tolist()
 
 
 def mirror_actions_np(actions: np.ndarray | int) -> np.ndarray | int:
@@ -154,6 +160,38 @@ def _mirror_tower_spatial(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr[..., ::-1])
 
 
+def _mirror_grid_v32(arr: np.ndarray) -> np.ndarray:
+    out = np.array(arr[..., ::-1], copy=True, order="C")
+    dx = out[..., GRID_V32_DX_CHANNEL, :, :]
+    out[..., GRID_V32_DX_CHANNEL, :, :] = np.where(dx != 0.0, -dx, 0.0)
+    return out
+
+
+def _mirror_entity_1d(arr: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(np.take(arr, _TOWER_SWAP_54_NP, axis=-1))
+
+
+def _mirror_entity_2d(arr: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(np.take(arr, _TOWER_SWAP_54_NP, axis=-2))
+
+
+def _mirror_entity_pos(arr: np.ndarray) -> np.ndarray:
+    out = np.array(np.take(arr, _TOWER_SWAP_54_NP, axis=-2), copy=True, order="C")
+    out[..., 0] = 1.0 - out[..., 0]
+    return out
+
+
+def _mirror_entity_dir(arr: np.ndarray) -> np.ndarray:
+    out = np.array(np.take(arr, _TOWER_SWAP_54_NP, axis=-2), copy=True, order="C")
+    return np.where(out != 0.0, -out, np.float32(0.0))
+
+
+def _mirror_enemy_play_meta(arr: np.ndarray) -> np.ndarray:
+    out = np.array(arr, copy=True, order="C")
+    out[..., 3] = 1.0 - out[..., 3]
+    return out
+
+
 _FIELD_MIRRORS = {
     "grid_base": _mirror_grid_base,
     "grid_friendly_ids": _mirror_id_grid,
@@ -163,6 +201,15 @@ _FIELD_MIRRORS = {
     "priv_scalars": _mirror_priv_scalars,
     "tower_princess_dyn": _mirror_tower_princess_dyn,
     "tower_spatial": _mirror_tower_spatial,
+    "grid_v32": _mirror_grid_v32,
+    "entity_ids": _mirror_entity_1d,
+    "entity_mask": _mirror_entity_1d,
+    "entity_pos": _mirror_entity_pos,
+    "entity_dir": _mirror_entity_dir,
+    "entity_feats": _mirror_entity_2d,
+    "entity_state_ids": _mirror_entity_1d,
+    "entity_buff_ids": _mirror_entity_2d,
+    "enemy_play_meta": _mirror_enemy_play_meta,
 }
 
 
@@ -219,6 +266,24 @@ def mirror_encoder_batch_np(
             updates["tower_princess_dyn"] = _mirror_tower_princess_dyn(batch.tower_princess_dyn)
         if batch.tower_spatial is not None:
             updates["tower_spatial"] = _mirror_tower_spatial(batch.tower_spatial)
+        if batch.grid_v32 is not None:
+            updates["grid_v32"] = _mirror_grid_v32(batch.grid_v32)
+        if batch.entity_ids is not None:
+            updates["entity_ids"] = _mirror_entity_1d(batch.entity_ids)
+        if batch.entity_mask is not None:
+            updates["entity_mask"] = _mirror_entity_1d(batch.entity_mask)
+        if batch.entity_pos is not None:
+            updates["entity_pos"] = _mirror_entity_pos(batch.entity_pos)
+        if batch.entity_dir is not None:
+            updates["entity_dir"] = _mirror_entity_dir(batch.entity_dir)
+        if batch.entity_feats is not None:
+            updates["entity_feats"] = _mirror_entity_2d(batch.entity_feats)
+        if batch.entity_state_ids is not None:
+            updates["entity_state_ids"] = _mirror_entity_1d(batch.entity_state_ids)
+        if batch.entity_buff_ids is not None:
+            updates["entity_buff_ids"] = _mirror_entity_2d(batch.entity_buff_ids)
+        if batch.enemy_play_meta is not None:
+            updates["enemy_play_meta"] = _mirror_enemy_play_meta(batch.enemy_play_meta)
         return replace(batch, **updates)
 
     mask_arr = np.asarray(mask, dtype=bool)
@@ -299,4 +364,52 @@ def mirror_dict_torch(obs_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tens
         )
     if "tower_spatial" in obs_dict:
         out["tower_spatial"] = obs_dict["tower_spatial"].flip(-1)
+    if "grid_v32" in obs_dict:
+        gv = obs_dict["grid_v32"].flip(-1).clone()
+        dx = gv[..., GRID_V32_DX_CHANNEL, :, :]
+        gv[..., GRID_V32_DX_CHANNEL, :, :] = torch.where(dx != 0.0, -dx, torch.zeros_like(dx))
+        out["grid_v32"] = gv
+    if any(
+        k in obs_dict
+        for k in (
+            "entity_ids",
+            "entity_mask",
+            "entity_pos",
+            "entity_dir",
+            "entity_feats",
+            "entity_state_ids",
+            "entity_buff_ids",
+        )
+    ):
+        ref_t = next(
+            obs_dict[k]
+            for k in (
+                "entity_ids",
+                "entity_mask",
+                "entity_pos",
+                "entity_dir",
+                "entity_feats",
+                "entity_state_ids",
+                "entity_buff_ids",
+            )
+            if k in obs_dict
+        )
+        swap_idx = torch.tensor(_TOWER_SWAP_54_LIST, dtype=torch.long, device=ref_t.device)
+        for k in ("entity_ids", "entity_mask", "entity_state_ids"):
+            if k in obs_dict:
+                out[k] = obs_dict[k].index_select(-1, swap_idx)
+        for k in ("entity_feats", "entity_buff_ids"):
+            if k in obs_dict:
+                out[k] = obs_dict[k].index_select(-2, swap_idx)
+        if "entity_pos" in obs_dict:
+            ep = obs_dict["entity_pos"].index_select(-2, swap_idx).clone()
+            ep[..., 0] = 1.0 - ep[..., 0]
+            out["entity_pos"] = ep
+        if "entity_dir" in obs_dict:
+            ed = obs_dict["entity_dir"].index_select(-2, swap_idx)
+            out["entity_dir"] = torch.where(ed != 0.0, -ed, torch.zeros_like(ed))
+    if "enemy_play_meta" in obs_dict:
+        epm = obs_dict["enemy_play_meta"].clone()
+        epm[..., 3] = 1.0 - epm[..., 3]
+        out["enemy_play_meta"] = epm
     return out

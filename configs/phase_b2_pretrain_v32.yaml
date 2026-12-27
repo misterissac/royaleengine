@@ -1,0 +1,139 @@
+# Phase B2: Zero-Pro-Replay v3.2 Pretraining, CTDE Critic Warmup & Ghost Review
+
+model:
+  arch: entity_spatial_z2
+  entity_dim_half: 64
+  entity_layers: 2
+  entity_heads_half: 2
+  scatter_half: 32
+  channels_half: 112
+  num_blocks: 8
+  dilations: [1, 2, 4, 1, 2, 4, 1, 2]
+  global_half: 160
+  gru_half: 256
+  pool_half: 32
+  hand_embed_dim: 96
+  tile_hidden: 64
+  spatial_grad_scale: 1.0
+  wait_bias: 0.0
+  critic_hidden: 256
+  v_scale: 1.5
+  use_tower_troop_obs: true
+  use_v32_obs: true
+  use_self_cycle_obs: true
+  exact_z2_equivariant: true
+
+collector:
+  mode: generalist_b
+  deck_pool: expanded
+  teacher: mixed
+  everlight_prob: 0.80
+  everlight_device: auto
+  num_envs: 8
+  threads: 4
+  decision_ticks: 10
+  fast_chain_ticks: 1
+  max_fast_chain: 3
+  max_ticks: 6000
+  level: 11
+  tower_level: 11
+  episodes_total: 2500
+  episodes_per_shard: 250
+  compress: true
+  seq_len: 64
+  burn_in: 8
+  gamma: 0.998
+  keep_policy: all_weighted
+  win_sample_weight: 1.5
+  loss_sample_weight: 0.5
+  enable_v32_obs: true
+  potential_mode: hp_point_weighted
+  exact_gauge_dropout_p: 0.25
+  gauge_mask_dropout_p: 0.10
+  include_micro_drills: true
+  micro_drill_repeats: 4
+  micro_drill_weight: 1.5
+  mine_contrastive_eq: true
+  lethal_eq_hp_threshold: 0.18
+  wasteful_eq_hp_threshold: 0.70
+  tower_troop_probs:
+    King_PrincessTowers: 0.60
+    King_CannonTowers: 0.15
+    King_KnifeTowers: 0.15
+    King_ChefTowers: 0.10
+  seed: 42
+
+ghost_review:
+  num_ghosts: 8
+  doctrine_fracs: [0.25, 0.20, 0.35, 0.50, 0.30, 0.40, 0.25, 0.45]
+  ghost_temperatures: [0.0, 0.45, 0.65, 0.85, 0.55, 0.75, 0.95, 0.35]
+  search_ghost_indices: [0, 7]
+  use_search_ghosts: true
+  search_num_worlds: 1
+  search_num_candidates: 4
+  min_phi_improvement: 0.05
+  ghost_sample_weight: 2.0
+  negative_eq_sample_weight: 1.5
+  seq_len: 64
+  burn_in: 8
+  gamma: 0.998
+  decision_ticks: 10
+  max_ticks: 6000
+  level: 11
+  tower_level: 11
+  threads: 4
+  potential_mode: hp_point_weighted
+  mine_contrastive_eq: true
+  lethal_eq_hp_threshold: 0.18
+  wasteful_eq_hp_threshold: 0.70
+  anti_eq_cannon_min_row: 12
+  pre_blunder_lead_ticks: 160
+  opp_mode: mixed
+  everlight_prob: 0.70
+  generalist_prob: 0.20
+  matches_per_shard: 100
+  compress: true
+  seed: 42
+
+worker:
+  epochs: 6
+  batch_seqs: 16
+  shard_group_size: 8
+  anchor_shards_per_group: 0
+  lr: 3.0e-4
+  lr_end: 5.0e-5
+  weight_decay: 1.0e-4
+  ema_decay: 0.995
+  burn_in: 8
+  type_loss_weight: 1.0
+  slot_loss_weight: 1.0
+  tile_loss_weight: 1.0
+  value_coef: 0.5
+  v_obs_coef: 0.25
+  p_win_coef: 0.25
+  type_play_pos_weight: 1.5
+  slot_label_smoothing: 0.02
+  spell_weight: 1.5
+  eq_weight: 2.0
+  wb_weight: 1.5
+  ability_weight: 1.5
+  alpha_stage: 1.0
+  beta_hp: 0.20
+  contrastive_eq_coef: 0.25
+  critic_warmup_epochs: 1
+  max_grad_norm: 1.0
+  mirror_augment: false
+  use_tpu: true
+  seed: 42
+
+checkpoint_sync:
+  sync_backend: hf
+  sync_hf_repo_id: "misterissac/royaleengine-ckpts"
+  sync_prefix: royaleengine/phase_b2_v32
+  shard_prefix: royaleengine/shards_v32
+  shard_prefix_b: royaleengine/shards_v32_b
+  shard_prefix_a: royaleengine/shards_v32_a
+  shard_prefix_ghost: royaleengine/shards_v32_ghost
+  sync_prefix_b: royaleengine/phase_b2_v32_b
+  sync_prefix_a: royaleengine/phase_b2_v32_a
+  sync_prefix_a_ghost: royaleengine/phase_b2_v32_a_ghost

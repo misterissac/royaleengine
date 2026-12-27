@@ -18,7 +18,9 @@ from eval.gauntlet import _factored_mirror_avg_probs, _greedy_from_factored_prob
 from features.card_stats import CardStatsTable, hero_or_evo_base_name
 from features.encoder import ObsEncoder
 from features.mirror import mirror_encoder_batch_np
-from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
+from models import build_model_from_config
+from models.dilated_resnet_gru import DilatedResNetGRU
+from models.entity_spatial_z2 import EntitySpatialZ2Net
 from sim.action_space import (
     ACTION_ABILITY_0,
     ACTION_ABILITY_1,
@@ -350,6 +352,7 @@ class RolloutSearchConfig:
     fair_determinize: bool = True
     scratch_threads: int = 4
     reseed_base: int = 4242
+    doctrine_frac: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -393,9 +396,9 @@ class RolloutSearchPolicy:
 
     def __init__(
         self,
-        model: DilatedResNetGRU,
+        model: DilatedResNetGRU | EntitySpatialZ2Net,
         *,
-        opp_model: DilatedResNetGRU | None = None,
+        opp_model: DilatedResNetGRU | EntitySpatialZ2Net | None = None,
         config: RolloutSearchConfig | None = None,
         device: str | torch.device = "cpu",
         deck_pool: Sequence[DeckSpec] | None = None,
@@ -415,7 +418,16 @@ class RolloutSearchPolicy:
         if self.opp_model is not self.model:
             self.opp_model.to(self.device).eval()
 
-        self._use_tower_obs = bool(getattr(self.model.config, "use_tower_troop_obs", False))
+        self._use_v32_obs = bool(getattr(self.model.config, "use_v32_obs", False))
+        self._use_tower_obs = bool(
+            getattr(self.model.config, "use_tower_troop_obs", False) or self._use_v32_obs
+        )
+        self._exact_z2 = bool(getattr(self.model.config, "exact_z2_equivariant", False))
+        self._opp_use_v32_obs = bool(getattr(self.opp_model.config, "use_v32_obs", False))
+        self._opp_use_tower_obs = bool(
+            getattr(self.opp_model.config, "use_tower_troop_obs", False)
+            or self._opp_use_v32_obs
+        )
         self._card_stats: CardStatsTable | None = None
         self._root_encoders: dict[int, ObsEncoder] = {}
         self._own_scratch_encoder: ObsEncoder | None = None
@@ -457,10 +469,9 @@ class RolloutSearchPolicy:
             if isinstance(ckpt.get("ema_model_state"), dict)
             else ckpt["model_state"]
         )
-        mcfg = DilatedResNetGRUConfig.from_checkpoint(ckpt["model_config"], state)
         with VectorBattle(1, 1, install=inst, tables=tbl, jvm_args=default_jvm_args()) as vb_tmp:
             mat = stats.build_vocab_matrix(vb_tmp.vocabulary)
-        model = DilatedResNetGRU(mat, mcfg).to(dev)
+        model = build_model_from_config(mat, ckpt["model_config"], state).to(dev)
         model.load_state_dict_compat(state, zero_init_new_branches=False)
         model.eval()
 
@@ -474,8 +485,7 @@ class RolloutSearchPolicy:
                 if isinstance(ockpt.get("ema_model_state"), dict)
                 else ockpt["model_state"]
             )
-            omcfg = DilatedResNetGRUConfig.from_checkpoint(ockpt["model_config"], ostate)
-            opp_model = DilatedResNetGRU(mat, omcfg).to(dev)
+            opp_model = build_model_from_config(mat, ockpt["model_config"], ostate).to(dev)
             opp_model.load_state_dict_compat(ostate, zero_init_new_branches=False)
             opp_model.eval()
 
@@ -492,9 +502,9 @@ class RolloutSearchPolicy:
     @classmethod
     def from_model(
         cls,
-        model: DilatedResNetGRU,
+        model: DilatedResNetGRU | EntitySpatialZ2Net,
         *,
-        opp_model: DilatedResNetGRU | None = None,
+        opp_model: DilatedResNetGRU | EntitySpatialZ2Net | None = None,
         config: RolloutSearchConfig | None = None,
         device: str | torch.device = "cpu",
         deck_pool: Sequence[DeckSpec] | None = None,
@@ -511,14 +521,29 @@ class RolloutSearchPolicy:
             tables_dir=tables_dir,
         )
 
-    def _make_encoder(self) -> ObsEncoder:
+    def _make_encoder(self, *, for_opp: bool = False) -> ObsEncoder:
         assert self._bound_schema is not None and self._card_stats is not None
+        use_tower = self._opp_use_tower_obs if for_opp else self._use_tower_obs
+        use_v32 = self._opp_use_v32_obs if for_opp else self._use_v32_obs
         return ObsEncoder(
             self._bound_schema,
             self._bound_vocab,
             self._card_stats,
-            enable_tower_troop_obs=self._use_tower_obs,
+            enable_tower_troop_obs=use_tower,
+            enable_v32_obs=use_v32,
         )
+
+    def _forward_own_step(
+        self, batch_t: dict[str, torch.Tensor], hx: torch.Tensor
+    ) -> tuple[Any, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        if isinstance(self.model, EntitySpatialZ2Net):
+            return self.model.forward_step(
+                batch_t,
+                hx,
+                include_critic_full=False,
+                doctrine_frac=self.config.doctrine_frac,
+            )
+        return self.model.forward_step(batch_t, hx, include_critic_full=False)
 
     def _get_root_encoder(self, env_idx: int) -> ObsEncoder:
         enc = self._root_encoders.get(int(env_idx))
@@ -544,7 +569,7 @@ class RolloutSearchPolicy:
         self._bound_vocab = tuple(vb.vocabulary)
         self._root_encoders = {0: self._make_encoder()}
         self._own_scratch_encoder = self._make_encoder()
-        self._opp_scratch_encoder = self._make_encoder()
+        self._opp_scratch_encoder = self._make_encoder(for_opp=True)
         self._determinizer = BayesianDeckDeterminizer(
             self.deck_pool, vocab_names=self._bound_vocab
         )
@@ -637,15 +662,15 @@ class RolloutSearchPolicy:
             hx_mir = self.model.init_hidden(1, self.device)
 
         with torch.no_grad():
-            dist, v_obs0, _, next_hx = self.model.forward_step(
-                batch.to_torch(self.device), hx, include_critic_full=False
+            dist, v_obs0, _, next_hx = self._forward_own_step(
+                batch.to_torch(self.device), hx
             )
             p_win0 = float(self.model.last_p_win().item())
 
-            if self.config.mirror_average_root:
+            if self.config.mirror_average_root and not self._exact_z2:
                 mir_batch = mirror_encoder_batch_np(batch)
-                dist_mir, v_obs1, _, next_hx_mir = self.model.forward_step(
-                    mir_batch.to_torch(self.device), hx_mir, include_critic_full=False
+                dist_mir, v_obs1, _, next_hx_mir = self._forward_own_step(
+                    mir_batch.to_torch(self.device), hx_mir
                 )
                 p_win1 = float(self.model.last_p_win().item())
                 self._hx_slots[env_idx] = next_hx
@@ -967,8 +992,8 @@ class RolloutSearchPolicy:
                 stream_ids=active_2,
             )
             with torch.no_grad():
-                dist_fup, _, _, next_hx_fup = self.model.forward_step(
-                    enc_fup.to_torch(self.device), hx_f2[:, active_2], include_critic_full=False
+                dist_fup, _, _, next_hx_fup = self._forward_own_step(
+                    enc_fup.to_torch(self.device), hx_f2[:, active_2]
                 )
                 fup_acts = (
                     self.model.action_head.greedy(dist_fup).cpu().numpy().astype(np.int32)

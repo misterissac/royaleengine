@@ -1,0 +1,18 @@
+{
+  "id": "izyghk/royaleengine-tpu-v32-offline",
+  "title": "RoyaleEngine TPU v3.2 Offline",
+  "code_file": "royaleengine_tpu_v32_offline.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "izyghk/royaleengine-secrets"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "machine_shape": "TpuV5E8"
+}
