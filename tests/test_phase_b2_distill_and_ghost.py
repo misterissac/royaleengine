@@ -214,6 +214,25 @@ def test_zero_pro_replay_multi_deck_v32_collector_and_micro_drills(tmp_path: Pat
     shards_gen = collect_v32_shards(cfg_gen, out_gen)
     assert len(shards_gen) == 2
 
+    # Mixed search_d1 + search_d0 path (verifies teacher_d1.act_batch in shard_collector)
+    out_d1 = tmp_path / "shards_d1"
+    cfg_d1 = ShardCollectorConfig(
+        mode="generalist_b",
+        deck_pool="core",
+        teacher="search_d1",
+        num_envs=2,
+        threads=2,
+        episodes_total=2,
+        episodes_per_shard=2,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=250,
+        include_micro_drills=False,
+        seed=203,
+    )
+    shards_d1 = collect_v32_shards(cfg_d1, out_d1)
+    assert len(shards_d1) == 1
+
 
 def test_everlight_rpc_subprocess_collector_smoke(tmp_path: Path) -> None:
     if not DEFAULT_EVERLIGHT_CHECKPOINT.is_file():

@@ -1038,6 +1038,8 @@ def collect_v32_shards(
             actions_mat = np.full((n_envs, 2), ACTION_WAIT, dtype=np.int32)
             fl_items: list[tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]] = []
             fl_keys: list[tuple[int, int]] = []
+            d1_envs: list[int] = []
+            d1_seats: list[int] = []
             encoded_rows: dict[tuple[int, int], dict[str, np.ndarray]] = {}
 
             for seat_i in (0, 1):
@@ -1068,9 +1070,8 @@ def collect_v32_shards(
                         )
                         fl_keys.append((env_i, seat_i))
                     elif role == "search_d1" and teacher_d1 is not None:
-                        actions_mat[env_i, seat_i] = int(
-                            teacher_d1.act_with_vb(vb, env_i, seat_i, rng)
-                        )
+                        d1_envs.append(env_i)
+                        d1_seats.append(seat_i)
                     else:
                         assert teacher_d0 is not None
                         actions_mat[env_i, seat_i] = int(
@@ -1080,6 +1081,19 @@ def collect_v32_shards(
                                 rng,
                             )
                         )
+
+            if d1_envs and teacher_d1 is not None:
+                d1_acts = teacher_d1.act_batch(
+                    vb,
+                    np.asarray(d1_envs, dtype=np.int32),
+                    np.asarray(d1_seats, dtype=np.int32),
+                    rng,
+                )
+                for env_i, seat_i, act_i in zip(d1_envs, d1_seats, d1_acts, strict=True):
+                    if bool(vb.masks[env_i, seat_i, int(act_i)]):
+                        actions_mat[env_i, seat_i] = int(act_i)
+                    else:
+                        actions_mat[env_i, seat_i] = ACTION_WAIT
 
             if fl_items and fl_runner is not None:
                 fl_acts = fl_runner.step_batch(fl_items, sample=False)
