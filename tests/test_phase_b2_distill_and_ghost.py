@@ -841,3 +841,54 @@ def test_phase_b2_xla_autocast_compressed_shards_streaming_and_stage_routing(
     )
     assert proc.returncode == 0, f"Streaming tpu_xla_worker failed:\n{proc.stdout}\n{proc.stderr}"
     assert ckpt_out.is_file()
+
+
+def test_multi_worker_shard_collector_disjoint_outputs(tmp_path: Path) -> None:
+    from training.shard_collector import _parse_shard_index
+
+    assert _parse_shard_index("shard_0000.pt.gz", worker_id=-1) == 0
+    assert _parse_shard_index("shard_w0_0003.pt.gz", worker_id=-1) is None
+    assert _parse_shard_index("shard_w2_0003.pt.gz", worker_id=2) == 3
+    assert _parse_shard_index("shard_w1_0003.pt.gz", worker_id=2) is None
+    assert _parse_shard_index("ghost_shard_w0_0001.pt.gz", worker_id=0) == 1
+
+    out_dir = tmp_path / "mw_shards"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "training.shard_collector",
+            "--mode",
+            "generalist_b",
+            "--deck-pool",
+            "core",
+            "--teacher",
+            "search_d0",
+            "--episodes",
+            "2",
+            "--episodes-per-shard",
+            "1",
+            "--num-workers",
+            "2",
+            "--num-envs",
+            "1",
+            "--threads",
+            "1",
+            "--seq-len",
+            "32",
+            "--compress",
+            "--out-dir",
+            str(out_dir),
+            "--seed",
+            "707",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Multi-worker failed:\n{proc.stdout}\n{proc.stderr}"
+    assert (out_dir / "w0" / "shard_w0_0000.pt.gz").is_file()
+    assert (out_dir / "w1" / "shard_w1_0000.pt.gz").is_file()
+    assert (out_dir / "w0" / "manifest_w0.json").is_file()
+    assert (out_dir / "w1" / "manifest_w1.json").is_file()

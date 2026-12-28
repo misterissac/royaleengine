@@ -12,7 +12,11 @@ import argparse
 import gzip
 import json
 import os
+import random
 import re
+import subprocess
+import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -177,6 +181,7 @@ class ShardCollectorConfig:
     hf_shard_prefix: str = ""
     delete_after_upload: bool = False
     resume: bool = False
+    worker_id: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -448,15 +453,30 @@ def load_v32_shard(path: str | Path) -> dict[str, Any]:
     return torch.load(src, map_location="cpu", weights_only=False)
 
 
-_SHARD_IDX_RE = re.compile(r"(?:shard|ghost_shard)_(\d+)\.pt(?:\.gz)?$")
+_SHARD_IDX_RE = re.compile(r"(?:shard|ghost_shard)(?:_w(\d+))?_(\d+)\.pt(?:\.gz)?$")
 
 
-def _parse_shard_index(name: str) -> int | None:
+def _parse_shard_index(name: str, worker_id: int | None = None) -> int | None:
     m = _SHARD_IDX_RE.search(Path(name).name)
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    w_str, idx_str = m.group(1), m.group(2)
+    if worker_id is not None:
+        if worker_id >= 0:
+            if w_str != str(worker_id):
+                return None
+        elif w_str is not None:
+            return None
+    return int(idx_str)
 
 
-def _list_remote_shard_indices(repo_id: str, prefix: str, token: str) -> list[int]:
+def _list_remote_shard_indices(
+    repo_id: str,
+    prefix: str,
+    token: str,
+    *,
+    worker_id: int | None = None,
+) -> list[int]:
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
@@ -466,7 +486,7 @@ def _list_remote_shard_indices(repo_id: str, prefix: str, token: str) -> list[in
     for f in files:
         if clean_prefix and not f.startswith(f"{clean_prefix}/"):
             continue
-        idx = _parse_shard_index(f)
+        idx = _parse_shard_index(f, worker_id=worker_id)
         if idx is not None:
             out.append(idx)
     return sorted(set(out))
@@ -558,14 +578,31 @@ def _upload_file_to_hf(
     api = HfApi(token=token)
     clean_prefix = remote_prefix.strip("/")
     remote_path = f"{clean_prefix}/{local_path.name}" if clean_prefix else local_path.name
-    api.upload_file(
-        path_or_fileobj=str(local_path),
-        path_in_repo=remote_path,
-        repo_id=repo_id,
-        repo_type="model",
-        commit_message=commit_message,
-    )
-    return remote_path
+    delays = (2.0, 5.0, 10.0, 20.0)
+    last_exc: Exception | None = None
+    for attempt in range(len(delays) + 1):
+        try:
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=remote_path,
+                repo_id=repo_id,
+                repo_type="model",
+                commit_message=commit_message,
+            )
+            return remote_path
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= len(delays):
+                break
+            wait_s = delays[attempt] + random.uniform(0.2, 1.5)
+            print(
+                f"[HFUpload] retry {attempt + 1}/{len(delays)} for {remote_path} "
+                f"in {wait_s:.1f}s ({exc})",
+                flush=True,
+            )
+            time.sleep(wait_s)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _build_priv_zero_templates(
@@ -786,15 +823,19 @@ def collect_v32_shards(
     hf_prefix = cfg.hf_shard_prefix.strip("/")
     use_hf = bool(hf_repo_id and hf_prefix and hf_token)
 
+    worker_id = int(cfg.worker_id)
     start_shard_idx = 0
     if cfg.resume:
         local_indices = [
             idx
             for p in out_path.iterdir()
-            if p.is_file() and (idx := _parse_shard_index(p.name)) is not None
+            if p.is_file()
+            and (idx := _parse_shard_index(p.name, worker_id=worker_id)) is not None
         ]
         remote_indices = (
-            _list_remote_shard_indices(hf_repo_id, hf_prefix, hf_token) if use_hf else []
+            _list_remote_shard_indices(hf_repo_id, hf_prefix, hf_token, worker_id=worker_id)
+            if use_hf
+            else []
         )
         all_indices = local_indices + remote_indices
         if all_indices:
@@ -802,8 +843,10 @@ def collect_v32_shards(
 
     ep_per_shard = max(1, int(cfg.episodes_per_shard))
     n_episodes_target = max(1, int(cfg.episodes_total))
-    resumed_eps = (
-        min(
+    if start_shard_idx > 0 and worker_id >= 0:
+        resumed_eps = min(n_episodes_target, start_shard_idx * ep_per_shard)
+    elif start_shard_idx > 0:
+        resumed_eps = min(
             n_episodes_target,
             _count_existing_shard_episodes(
                 out_path,
@@ -815,10 +858,10 @@ def collect_v32_shards(
                 start_shard_idx=start_shard_idx,
             ),
         )
-        if start_shard_idx > 0
-        else 0
-    )
-    rng = np.random.default_rng(int(cfg.seed) + start_shard_idx * 1009)
+    else:
+        resumed_eps = 0
+    eff_seed = int(cfg.seed) + (worker_id * 100_003 if worker_id >= 0 else 0)
+    rng = np.random.default_rng(eff_seed + start_shard_idx * 1009)
     if cfg.resume and resumed_eps >= n_episodes_target:
         print(
             f"[ShardCollector] Resume found {start_shard_idx} shard(s) covering "
@@ -882,7 +925,7 @@ def collect_v32_shards(
             enable_v32_obs=cfg.enable_v32_obs,
             exact_gauge_dropout_p=cfg.exact_gauge_dropout_p,
             gauge_mask_dropout_p=cfg.gauge_mask_dropout_p,
-            seed=int(cfg.seed),
+            seed=eff_seed,
         )
         teacher_d0 = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl).bind(vb)
         if cfg.teacher == "search_d1" or (
@@ -910,12 +953,15 @@ def collect_v32_shards(
         ext = ".pt.gz" if cfg.compress else ".pt"
         t_start = time.perf_counter()
 
+        include_drills_here = bool(cfg.include_micro_drills) and (worker_id <= 0)
+
         def _write_and_upload_manifest() -> None:
             elapsed_now = time.perf_counter() - t_start
             manifest = {
                 "mode": cfg.mode,
                 "deck_pool": cfg.deck_pool,
                 "teacher": cfg.teacher,
+                "worker_id": worker_id,
                 "episodes": collected_eps,
                 "seat0_wins": total_wins,
                 "faults": total_faults,
@@ -923,21 +969,22 @@ def collect_v32_shards(
                 "shards": [p.name for p in shard_paths],
                 "elapsed_sec": round(elapsed_now, 2),
             }
-            manifest_path = out_path / "manifest.json"
+            m_name = f"manifest_w{worker_id}.json" if worker_id >= 0 else "manifest.json"
+            manifest_path = out_path / m_name
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-            if use_hf:
+            if use_hf and worker_id < 0:
                 _upload_file_to_hf(
                     manifest_path,
                     repo_id=hf_repo_id,
                     remote_prefix=hf_prefix,
                     token=hf_token,
-                    commit_message=f"Update {cfg.mode} manifest.json ({collected_eps} eps)",
+                    commit_message=f"Update {cfg.mode} {m_name} ({collected_eps} eps)",
                 )
 
         def _flush_shard(force_drills: bool = False) -> None:
             nonlocal shard_chunks, shard_eps_count, drills_appended
             nonlocal total_chunks_saved, next_shard_idx
-            if force_drills and cfg.include_micro_drills and not drills_appended:
+            if force_drills and include_drills_here and not drills_appended:
                 drills_appended = True
                 drill_chunks = convert_micro_drills_v32(
                     encoder,
@@ -947,14 +994,19 @@ def collect_v32_shards(
                     repeats=cfg.micro_drill_repeats,
                     install=inst,
                     tables=tbl,
-                    seed=int(cfg.seed) + 77,
+                    seed=eff_seed + 77,
                 )
                 shard_chunks.extend(drill_chunks)
             if not shard_chunks:
                 return
             shard_idx = next_shard_idx
             next_shard_idx += 1
-            sp = out_path / f"shard_{shard_idx:04d}{ext}"
+            s_name = (
+                f"shard_w{worker_id}_{shard_idx:04d}{ext}"
+                if worker_id >= 0
+                else f"shard_{shard_idx:04d}{ext}"
+            )
+            sp = out_path / s_name
             meta = {
                 "encoder_version": ENCODER_VERSION_V32 if cfg.enable_v32_obs else "v3.1",
                 "mode": cfg.mode,
@@ -1066,7 +1118,7 @@ def collect_v32_shards(
                         )
                     slot_deck0[i] = d0
                     slot_deck1[i] = d1
-                    seed_i = int(cfg.seed) + ep_idx * 37 + 1
+                    seed_i = eff_seed + ep_idx * 37 + 1
                     seeds.append(seed_i)
                     decks0_cards.append(list(d0.cards))
                     decks1_cards.append(list(d1.cards))
@@ -1080,7 +1132,7 @@ def collect_v32_shards(
                     slot_done[i] = True
                     d_ph0 = HOG_26_EQ
                     d_ph1 = decks[0]
-                    seeds.append(int(cfg.seed) + 99999 + i)
+                    seeds.append(eff_seed + 99999 + i)
                     decks0_cards.append(list(d_ph0.cards))
                     decks1_cards.append(list(d_ph1.cards))
                     slots0_list.append(list(d_ph0.slots))
@@ -1364,7 +1416,82 @@ def collect_v32_shards(
             fl_runner.close()
 
 
+def _strip_cli_flags(argv: Sequence[str], flags: set[str]) -> list[str]:
+    out: list[str] = []
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        matched_eq = any(tok.startswith(f"{fl}=") for fl in flags)
+        if matched_eq:
+            continue
+        if tok in flags:
+            skip_next = True
+            continue
+        out.append(tok)
+    return out
+
+
+def _run_parallel_subprocesses(
+    module_name: str,
+    raw_argv: Sequence[str],
+    *,
+    num_workers: int,
+    out_dir: str,
+    per_worker_extra: list[list[str]],
+    strip_flags: set[str],
+) -> int:
+    base_args = _strip_cli_flags(raw_argv, strip_flags)
+    procs: list[tuple[int, subprocess.Popen[str]]] = []
+    threads: list[threading.Thread] = []
+    print_lock = threading.Lock()
+
+    def _pump(w_id: int, pipe: Any) -> None:
+        assert pipe is not None
+        for line in pipe:
+            with print_lock:
+                print(f"[W{w_id}] {line}", end="", flush=True)
+
+    for w in range(num_workers):
+        w_out = str(Path(out_dir) / f"w{w}")
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            module_name,
+            *base_args,
+            "--out-dir",
+            w_out,
+            "--worker-id",
+            str(w),
+            *per_worker_extra[w],
+        ]
+        p = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        procs.append((w, p))
+        t = threading.Thread(target=_pump, args=(w, p.stdout), daemon=True)
+        t.start()
+        threads.append(t)
+
+    failed_rc = 0
+    for w, p in procs:
+        rc = p.wait()
+        if rc != 0 and failed_rc == 0:
+            failed_rc = rc
+            print(f"[MultiWorker] Worker {w} exited with status {rc}", flush=True)
+    for t in threads:
+        t.join(timeout=5.0)
+    return failed_rc
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Zero-pro-replay v3.2 multi-deck shard collector")
     parser.add_argument("--config", default=None, help="Optional YAML config path")
     parser.add_argument("--out-dir", required=True)
@@ -1378,6 +1505,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--everlight-prob", type=float, default=None)
     parser.add_argument("--search-d1-prob", type=float, default=None)
     parser.add_argument("--everlight-device", default=None)
     parser.add_argument("--compress", dest="compress", action="store_true", default=None)
@@ -1386,8 +1514,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hf-shard-prefix", default=None)
     parser.add_argument("--delete-after-upload", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument("--worker-id", type=int, default=-1)
     parser.add_argument("--seed", type=int, default=None)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     cfg = (
         ShardCollectorConfig.from_yaml(args.config)
@@ -1410,6 +1540,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.num_envs = int(args.num_envs)
     if args.threads is not None:
         cfg.threads = int(args.threads)
+    if args.everlight_prob is not None:
+        cfg.everlight_prob = float(args.everlight_prob)
     if args.search_d1_prob is not None:
         cfg.search_d1_prob = float(args.search_d1_prob)
     if args.everlight_device is not None:
@@ -1424,8 +1556,30 @@ def main(argv: list[str] | None = None) -> int:
         cfg.delete_after_upload = True
     if args.resume:
         cfg.resume = True
+    cfg.worker_id = int(args.worker_id)
     if args.seed is not None:
         cfg.seed = int(args.seed)
+
+    if int(args.num_workers) > 1 and cfg.worker_id < 0:
+        n_w = int(args.num_workers)
+        base_ep, rem = divmod(int(cfg.episodes_total), n_w)
+        extras = [
+            ["--episodes", str(base_ep + (1 if w < rem else 0))]
+            for w in range(n_w)
+        ]
+        print(
+            f"[ShardCollector] Launching {n_w} parallel workers for "
+            f"{cfg.episodes_total} total episodes...",
+            flush=True,
+        )
+        return _run_parallel_subprocesses(
+            "training.shard_collector",
+            raw_argv,
+            num_workers=n_w,
+            out_dir=args.out_dir,
+            per_worker_extra=extras,
+            strip_flags={"--num-workers", "--worker-id", "--out-dir", "--episodes"},
+        )
 
     shards = collect_v32_shards(cfg, args.out_dir)
     print(f"[ShardCollector] Wrote {len(shards)} shard(s) to {args.out_dir}", flush=True)

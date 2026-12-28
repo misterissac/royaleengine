@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -53,6 +54,7 @@ from training.shard_collector import (
     _list_remote_shard_indices,
     _parse_shard_index,
     _resolve_everlight_device,
+    _run_parallel_subprocesses,
     _upload_file_to_hf,
     episode_to_v32_chunks,
     pack_v32_shard,
@@ -101,6 +103,7 @@ class GhostReviewConfig:
     hf_shard_prefix: str = ""
     delete_after_upload: bool = False
     resume: bool = False
+    worker_id: int = -1
     seed: int = 42
     device: str = "cpu"
     tables: str | None = None
@@ -1043,15 +1046,20 @@ def run_ghost_review(
         hf_prefix = cfg.hf_shard_prefix.strip("/")
         use_hf = bool(hf_repo_id and hf_prefix and hf_token)
 
+        worker_id = int(cfg.worker_id)
+        eff_seed = int(cfg.seed) + (worker_id * 100_003 if worker_id >= 0 else 0)
         start_shard_idx = 0
         if cfg.resume:
             local_indices = [
                 idx
                 for p in out_path.iterdir()
-                if p.is_file() and (idx := _parse_shard_index(p.name)) is not None
+                if p.is_file()
+                and (idx := _parse_shard_index(p.name, worker_id=worker_id)) is not None
             ]
             remote_indices = (
-                _list_remote_shard_indices(hf_repo_id, hf_prefix, hf_token) if use_hf else []
+                _list_remote_shard_indices(hf_repo_id, hf_prefix, hf_token, worker_id=worker_id)
+                if use_hf
+                else []
             )
             all_indices = local_indices + remote_indices
             if all_indices:
@@ -1064,7 +1072,12 @@ def run_ghost_review(
             else 0
         )
         agg = GhostReviewStats(ghosts_per_match=int(cfg.num_ghosts))
-        stats_path = out_path / "ghost_review_stats.json"
+        stats_name = (
+            f"ghost_review_stats_w{worker_id}.json"
+            if worker_id >= 0
+            else "ghost_review_stats.json"
+        )
+        stats_path = out_path / stats_name
 
         if records is None and cfg.resume and resumed_matches >= max_matches:
             print(
@@ -1093,6 +1106,8 @@ def run_ghost_review(
                 return
             if single_legacy and not cfg.compress and not use_hf and next_shard_idx == 0:
                 sp = out_path / "ghost_review_shard.pt"
+            elif worker_id >= 0:
+                sp = out_path / f"ghost_shard_w{worker_id}_{next_shard_idx:04d}{ext}"
             else:
                 sp = out_path / f"ghost_shard_{next_shard_idx:04d}{ext}"
             next_shard_idx += 1
@@ -1215,7 +1230,7 @@ def run_ghost_review(
                             max_matches=w_matches,
                             max_episodes=w_eps,
                             deck_pool_name=deck_pool_name,
-                            seed_offset=wave_idx * 10007,
+                            seed_offset=(eff_seed - int(cfg.seed)) + wave_idx * 10007,
                             fl_runner=fl_runner,
                             fl_catalog=fl_catalog,
                             generalist_model=generalist_model,
@@ -1262,6 +1277,7 @@ def run_ghost_review(
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Self-generated 8x Counterfactual Ghost Review")
     parser.add_argument("--ckpt-in", required=True)
     parser.add_argument("--out-dir", required=True)
@@ -1285,8 +1301,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hf-shard-prefix", default=None)
     parser.add_argument("--delete-after-upload", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument("--worker-id", type=int, default=-1)
     parser.add_argument("--seed", type=int, default=None)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     cfg = GhostReviewConfig.from_yaml(args.config) if args.config else GhostReviewConfig()
     if args.num_ghosts is not None:
@@ -1311,8 +1329,42 @@ def main(argv: list[str] | None = None) -> int:
         cfg.delete_after_upload = True
     if args.resume:
         cfg.resume = True
+    cfg.worker_id = int(args.worker_id)
     if args.seed is not None:
         cfg.seed = int(args.seed)
+
+    if int(args.num_workers) > 1 and cfg.worker_id < 0:
+        n_w = int(args.num_workers)
+        m_base, m_rem = divmod(int(args.max_matches), n_w)
+        e_base, e_rem = divmod(int(args.max_episodes), n_w)
+        extras = [
+            [
+                "--max-matches",
+                str(m_base + (1 if w < m_rem else 0)),
+                "--max-episodes",
+                str(e_base + (1 if w < e_rem else 0)),
+            ]
+            for w in range(n_w)
+        ]
+        print(
+            f"[GhostReview] Launching {n_w} parallel workers for "
+            f"{args.max_matches} target matches...",
+            flush=True,
+        )
+        return _run_parallel_subprocesses(
+            "training.ghost_review",
+            raw_argv,
+            num_workers=n_w,
+            out_dir=args.out_dir,
+            per_worker_extra=extras,
+            strip_flags={
+                "--num-workers",
+                "--worker-id",
+                "--out-dir",
+                "--max-matches",
+                "--max-episodes",
+            },
+        )
 
     shard_p, stats = run_ghost_review(
         args.ckpt_in,

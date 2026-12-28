@@ -27,11 +27,11 @@ collector:
   mode: generalist_b
   deck_pool: expanded
   teacher: mixed
-  everlight_prob: 0.85
+  everlight_prob: 0.75
   search_d1_prob: 0.0
   everlight_device: auto
-  num_envs: 16
-  threads: 8
+  num_envs: 8
+  threads: 2
   decision_ticks: 10
   fast_chain_ticks: 1
   max_fast_chain: 3
@@ -92,7 +92,7 @@ ghost_review:
   opp_mode: mixed
   everlight_prob: 0.70
   generalist_prob: 0.20
-  matches_per_shard: 100
+  matches_per_shard: 50
   compress: true
   seed: 42
 
