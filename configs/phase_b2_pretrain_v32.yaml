@@ -39,7 +39,7 @@ collector:
   level: 11
   tower_level: 11
   episodes_total: 2500
-  episodes_per_shard: 125
+  episodes_per_shard: 50
   compress: true
   seq_len: 64
   burn_in: 8
