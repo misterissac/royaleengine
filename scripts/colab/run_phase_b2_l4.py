@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Headless Colab L4 runner for Phase B2 (executed via `google-colab-cli`).
+
+Supports `--stage check_hf | collect_b | collect_a | ghost_review | eval_gate` (or
+`ROYALE_L4_STAGE` env var) with streamed stdout, automatic JDK 21 + crforge +
+Everlight v15 setup, resumable Hugging Face shard streaming, and zero printed secrets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+REPO_URL = "https://github.com/misterissac/royaleengine.git"
+WORKDIR = Path("/content/royaleengine")
+ASSETS = Path("/content/assets")
+
+
+def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> int:
+    print("+", " ".join(cmd), flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return rc
+
+
+def _ensure_java21() -> None:
+    has_java21 = False
+    if shutil.which("java"):
+        proc = subprocess.run(["java", "-version"], capture_output=True, text=True)
+        has_java21 = 'version "21.' in (proc.stderr + proc.stdout)
+    if not has_java21:
+        _run(["apt-get", "update", "-qq"])
+        _run(["apt-get", "install", "-y", "-qq", "openjdk-21-jdk-headless"])
+    java_21 = Path("/usr/lib/jvm/java-21-openjdk-amd64")
+    if java_21.is_dir():
+        os.environ["JAVA_HOME"] = str(java_21)
+    elif not os.environ.get("JAVA_HOME") and shutil.which("java"):
+        os.environ["JAVA_HOME"] = str(Path(shutil.which("java")).resolve().parent.parent)
+    print("JAVA_HOME =", os.environ.get("JAVA_HOME", ""), flush=True)
+
+
+def _ensure_repo_and_deps(branch: str) -> None:
+    if not (WORKDIR / ".git").is_dir():
+        _run(["git", "clone", "--depth", "1", "--branch", branch, REPO_URL, str(WORKDIR)])
+    else:
+        _run(["git", "-C", str(WORKDIR), "fetch", "--depth", "1", "origin", branch])
+        _run(["git", "-C", str(WORKDIR), "checkout", "-B", branch, f"origin/{branch}"])
+
+    _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."], cwd=WORKDIR)
+    needed = (
+        ("jpype", "jpype1"),
+        ("gymnasium", "gymnasium"),
+        ("pettingzoo", "pettingzoo"),
+        ("yaml", "pyyaml"),
+        ("huggingface_hub", "huggingface_hub"),
+        ("einops", "einops"),
+        ("orjson", "orjson"),
+        ("tqdm", "tqdm"),
+        ("kaggle", "kaggle"),
+    )
+    missing = [pkg for mod, pkg in needed if importlib.util.find_spec(mod) is None]
+    if missing:
+        _run([sys.executable, "-m", "pip", "install", "-q", *missing], cwd=WORKDIR)
+
+
+def _setup_secrets_and_assets(repo_id: str, *, need_sim: bool) -> tuple[str, str]:
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    hf_repo = os.environ.get("HF_REPO_ID", "").strip() or repo_id
+
+    if os.environ.get("KAGGLE_API_TOKEN"):
+        _run([sys.executable, "-m", "pip", "install", "-q", "-U", "kaggle"], cwd=WORKDIR)
+
+    has_kaggle = (
+        bool(os.environ.get("KAGGLE_API_TOKEN"))
+        or (Path.home() / ".kaggle" / "kaggle.json").is_file()
+        or Path("/root/.kaggle/kaggle.json").is_file()
+        or (
+            bool(os.environ.get("KAGGLE_USERNAME"))
+            and bool(os.environ.get("KAGGLE_KEY"))
+        )
+    )
+
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    crforge_dir = ASSETS / "crforge"
+    everlight_dir = ASSETS / "everlight"
+    secrets_dir = ASSETS / "secrets"
+
+    if has_kaggle:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+
+        api = KaggleApi()
+        api.authenticate()
+        if not hf_token:
+            secrets_dir.mkdir(parents=True, exist_ok=True)
+            api.dataset_download_files(
+                "izyghk/royaleengine-secrets", path=str(secrets_dir), unzip=True
+            )
+            for name in ("secrets.json", "hf_secrets.json"):
+                p = secrets_dir / name
+                if p.is_file():
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    hf_token = str(data.get("HF_TOKEN", "")).strip() or hf_token
+                    hf_repo = str(data.get("HF_REPO_ID", "")).strip() or hf_repo
+        if need_sim and not (crforge_dir / "env" / "lib").is_dir():
+            crforge_dir.mkdir(parents=True, exist_ok=True)
+            api.dataset_download_files(
+                "izyghk/crforge-prebuilt-17456-261210", path=str(crforge_dir), unzip=True
+            )
+            tgz = crforge_dir / "crforge-prebuilt-17456-261210.tar.gz"
+            if tgz.is_file():
+                with tarfile.open(tgz, "r:gz") as tf:
+                    tf.extractall(crforge_dir)
+        if need_sim and not (everlight_dir / "native_runner").is_dir():
+            everlight_dir.mkdir(parents=True, exist_ok=True)
+            api.dataset_download_files(
+                "izyghk/firstlight-everlight-v15", path=str(everlight_dir), unzip=True
+            )
+            tgz = everlight_dir / "firstlight-everlight-v15.tar.gz"
+            if tgz.is_file():
+                with tarfile.open(tgz, "r:gz") as tf:
+                    tf.extractall(everlight_dir)
+    elif need_sim and hf_token:
+        from huggingface_hub import hf_hub_download
+
+        if not (crforge_dir / "env" / "lib").is_dir():
+            crforge_dir.mkdir(parents=True, exist_ok=True)
+            p = hf_hub_download(
+                repo_id=hf_repo,
+                filename="royaleengine/assets/crforge-prebuilt-17456-261210.tar.gz",
+                repo_type="model",
+                token=hf_token,
+            )
+            with tarfile.open(p, "r:gz") as tf:
+                tf.extractall(crforge_dir)
+        if not (everlight_dir / "native_runner").is_dir():
+            everlight_dir.mkdir(parents=True, exist_ok=True)
+            p = hf_hub_download(
+                repo_id=hf_repo,
+                filename="royaleengine/assets/firstlight-everlight-v15.tar.gz",
+                repo_type="model",
+                token=hf_token,
+            )
+            with tarfile.open(p, "r:gz") as tf:
+                tf.extractall(everlight_dir)
+
+    if not hf_token:
+        raise RuntimeError(
+            "Missing HF_TOKEN (upload ~/.kaggle/kaggle.json to /root/.kaggle/kaggle.json "
+            "or pass HF_TOKEN env var)."
+        )
+
+    os.environ["HF_TOKEN"] = hf_token
+    os.environ["HF_REPO_ID"] = hf_repo
+
+    if need_sim:
+        os.environ["CRFORGE_INSTALL"] = str(crforge_dir / "env")
+        os.environ["CRFORGE_TABLES"] = str(crforge_dir / "tables")
+        os.environ["CRFORGE_PYTHON"] = str(crforge_dir / "python")
+        os.environ["FIRSTLIGHT_DIR"] = str(everlight_dir)
+        os.environ["EVERLIGHT_CHECKPOINT"] = str(
+            everlight_dir / "checkpoints" / "Everlight" / "v15-general-il100-kl5e-2-v80.pt"
+        )
+        _run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-deps",
+                os.environ["CRFORGE_PYTHON"],
+            ],
+            cwd=WORKDIR,
+        )
+        print("EVERLIGHT_CKPT ok =", Path(os.environ["EVERLIGHT_CHECKPOINT"]).is_file(), flush=True)
+
+    return hf_token, hf_repo
+
+
+def _check_hf(repo_id: str, token: str) -> None:
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    files = api.list_repo_files(repo_id=repo_id, repo_type="model")
+    prefixes = (
+        "royaleengine/shards_v32_b/",
+        "royaleengine/shards_v32_a/",
+        "royaleengine/shards_v32_ghost/",
+        "royaleengine/phase_b2_v32_b/",
+        "royaleengine/phase_b2_v32_a/",
+        "royaleengine/phase_b2_v32_a_ghost/",
+        "royaleengine/phase_b2_eval/",
+    )
+    print(f"=== HF Repo Snapshot: {repo_id} ===", flush=True)
+    for pref in prefixes:
+        matched = sorted(f for f in files if f.startswith(pref))
+        shards = [f for f in matched if f.endswith(".pt") or f.endswith(".pt.gz")]
+        others = [Path(f).name for f in matched if f not in shards]
+        print(
+            f"  {pref:<34} total={len(matched):3d} shards={len(shards):3d} others={others}",
+            flush=True,
+        )
+        if shards:
+            print(f"    first={Path(shards[0]).name}  last={Path(shards[-1]).name}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Headless Colab L4 Phase B2 runner")
+    parser.add_argument(
+        "--stage",
+        default=os.environ.get("ROYALE_L4_STAGE", "check_hf"),
+        choices=("check_hf", "collect_b", "collect_a", "ghost_review", "eval_gate"),
+    )
+    parser.add_argument("--branch", default=os.environ.get("ROYALE_BRANCH", "phase-b2"))
+    parser.add_argument(
+        "--repo-id",
+        default=os.environ.get("HF_REPO_ID", "misterissac/royaleengine-ckpts"),
+    )
+    parser.add_argument("--b-episodes", type=int, default=2450)
+    parser.add_argument("--a-episodes", type=int, default=2500)
+    parser.add_argument("--episodes-per-shard", type=int, default=50)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--ghost-max-matches", type=int, default=1000)
+    parser.add_argument("--ghost-max-episodes", type=int, default=3500)
+    parser.add_argument("--ghost-matches-per-shard", type=int, default=50)
+    parser.add_argument("--eval-games", type=int, default=152)
+    args = parser.parse_args(argv)
+
+    os.environ["PYTHONUNBUFFERED"] = "1"
+    need_sim = args.stage != "check_hf"
+    if need_sim:
+        import torch
+
+        assert torch.cuda.is_available(), "CUDA GPU required! Provision with --gpu L4."
+        print(
+            f"Active GPU: {torch.cuda.get_device_name(0)}, "
+            f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB",
+            flush=True,
+        )
+        _ensure_java21()
+
+    _ensure_repo_and_deps(args.branch)
+    hf_token, hf_repo = _setup_secrets_and_assets(args.repo_id, need_sim=need_sim)
+
+    if args.stage == "check_hf":
+        _check_hf(hf_repo, hf_token)
+        return 0
+
+    if args.stage in ("collect_b", "collect_a"):
+        is_b = args.stage == "collect_b"
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "training.shard_collector",
+            "--config",
+            "configs/phase_b2_pretrain_v32.yaml",
+            "--mode",
+            "generalist_b" if is_b else "specialist_a",
+            "--episodes",
+            str(args.b_episodes if is_b else args.a_episodes),
+            "--episodes-per-shard",
+            str(args.episodes_per_shard),
+            "--num-workers",
+            str(args.num_workers),
+            "--num-envs",
+            "8",
+            "--threads",
+            "2",
+            "--everlight-prob",
+            "0.75",
+            "--everlight-device",
+            "cuda",
+            "--compress",
+            "--out-dir",
+            "/content/shards_b" if is_b else "/content/shards_a",
+            "--hf-repo-id",
+            hf_repo,
+            "--hf-shard-prefix",
+            "royaleengine/shards_v32_b" if is_b else "royaleengine/shards_v32_a",
+            "--delete-after-upload",
+            "--resume",
+        ]
+        _run(cmd, cwd=WORKDIR)
+        _check_hf(hf_repo, hf_token)
+        return 0
+
+    if args.stage == "ghost_review":
+        from huggingface_hub import hf_hub_download
+
+        ckpt_dir = Path("/content/ckpts")
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        a_ckpt = ckpt_dir / "a_latest.pt"
+        b_ckpt = ckpt_dir / "b_latest.pt"
+        shutil.copy2(
+            hf_hub_download(
+                repo_id=hf_repo,
+                filename="royaleengine/phase_b2_v32_a/latest.pt",
+                repo_type="model",
+                token=hf_token,
+                force_download=True,
+            ),
+            a_ckpt,
+        )
+        shutil.copy2(
+            hf_hub_download(
+                repo_id=hf_repo,
+                filename="royaleengine/phase_b2_v32_b/latest.pt",
+                repo_type="model",
+                token=hf_token,
+                force_download=True,
+            ),
+            b_ckpt,
+        )
+        cmd = [
+            sys.executable,
+            "-u",
+            "-m",
+            "training.ghost_review",
+            "--config",
+            "configs/phase_b2_pretrain_v32.yaml",
+            "--ckpt-in",
+            str(a_ckpt),
+            "--generalist-ckpt",
+            str(b_ckpt),
+            "--opp-mode",
+            "mixed",
+            "--device",
+            "cuda",
+            "--everlight-device",
+            "cuda",
+            "--num-workers",
+            str(args.num_workers),
+            "--max-matches",
+            str(args.ghost_max_matches),
+            "--max-episodes",
+            str(args.ghost_max_episodes),
+            "--matches-per-shard",
+            str(args.ghost_matches_per_shard),
+            "--compress",
+            "--out-dir",
+            "/content/shards_ghost",
+            "--hf-repo-id",
+            hf_repo,
+            "--hf-shard-prefix",
+            "royaleengine/shards_v32_ghost",
+            "--delete-after-upload",
+            "--resume",
+        ]
+        _run(cmd, cwd=WORKDIR)
+        _check_hf(hf_repo, hf_token)
+        return 0
+
+    if args.stage == "eval_gate":
+        from huggingface_hub import HfApi, hf_hub_download
+
+        eval_dir = Path("/content/eval_b2")
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        api = HfApi(token=hf_token)
+        remote_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="model"))
+        targets = (
+            ("b", "royaleengine/phase_b2_v32_b/latest.pt"),
+            ("a", "royaleengine/phase_b2_v32_a/latest.pt"),
+            ("a_ghost", "royaleengine/phase_b2_v32_a_ghost/latest.pt"),
+        )
+        for tag, remote in targets:
+            if remote not in remote_files:
+                print(f"Skipping {tag}: {remote} not on HF yet.", flush=True)
+                continue
+            ckpt_p = eval_dir / f"{tag}_latest.pt"
+            shutil.copy2(
+                hf_hub_download(
+                    repo_id=hf_repo,
+                    filename=remote,
+                    repo_type="model",
+                    token=hf_token,
+                    force_download=True,
+                ),
+                ckpt_p,
+            )
+            out_json = eval_dir / f"rl_gate_{tag}.json"
+            cmd = [
+                sys.executable,
+                "-u",
+                "-m",
+                "eval.rl_gate",
+                "--candidate",
+                str(ckpt_p),
+                "--opponent",
+                "everlight",
+                "--games",
+                str(args.eval_games),
+                "--min-games",
+                "150",
+                "--device",
+                "cuda",
+                "--everlight-device",
+                "cuda",
+                "--no-mirror-average",
+                "--batch-envs",
+                "8",
+                "--threads",
+                "4",
+                "--out-json",
+                str(out_json),
+            ]
+            print(f"\n=== Evaluating {tag} ({args.eval_games}g vs Everlight v15) ===", flush=True)
+            _run(cmd, cwd=WORKDIR, check=False)
+
+            probe_code = (
+                "from eval.gauntlet import PolicyWrapper; "
+                "from eval.micro_tests import MicroTestSuite; "
+                f"pw = PolicyWrapper.from_checkpoint({str(ckpt_p)!r}, "
+                "device='cuda', deterministic=True, mirror_average=False); "
+                "res = MicroTestSuite().run(pw); "
+                "print('MicroTests:', f'{res.passed}/{res.total} ({res.pass_rate:.1%})', "
+                "res.by_category)"
+            )
+            _run([sys.executable, "-c", probe_code], cwd=WORKDIR)
+            if out_json.is_file():
+                api.upload_file(
+                    path_or_fileobj=str(out_json),
+                    path_in_repo=f"royaleengine/phase_b2_eval/{out_json.name}",
+                    repo_id=hf_repo,
+                    repo_type="model",
+                    commit_message=f"Upload {out_json.name}",
+                )
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
