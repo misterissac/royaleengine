@@ -701,6 +701,11 @@ def ghost_review_match(
         ]
 
         done_flags = np.zeros(n_ghosts, dtype=bool)
+        term_fault = [0] * n_ghosts
+        term_win = [0] * n_ghosts
+        term_cd = [0] * n_ghosts
+        term_phi = [0.0] * n_ghosts
+
         while not bool(np.all(done_flags)):
             active = [g for g in range(n_ghosts) if not done_flags[g]]
             if not active:
@@ -857,7 +862,22 @@ def ghost_review_match(
                 bufs[g]["valid"].append(pre_valid[g])
                 bufs[g]["phi_hp"].append(pre_phi[g])
                 if done_g or fault_g != 0:
+                    term_fault[g] = fault_g
+                    term_win[g] = 1 if int(vb_ghosts.infos[g, winner_col]) == 0 else 0
+                    term_cd[g] = int(vb_ghosts.infos[g, c0_col]) - int(
+                        vb_ghosts.infos[g, c1_col]
+                    )
+                    term_phi[g] = float(
+                        tower_hp_potential(
+                            s, vb_ghosts.observations[g, 0], mode=cfg.potential_mode
+                        )
+                    )
                     done_flags[g] = True
+
+            if not bool(np.all(done_flags)):
+                for g in range(n_ghosts):
+                    if bool(vb_ghosts.dones[g]):
+                        vb_ghosts.reset_env(g, int(cfg.seed) + 800_000 + g)
 
         # Score each ghost and distill winning or phi-improved counterfactual trajectories
         best_g: int | None = None
@@ -870,14 +890,12 @@ def ghost_review_match(
         lethal_hits = 0
 
         for g in range(n_ghosts):
-            if int(vb_ghosts.infos[g, fault_col]) != 0:
+            if term_fault[g] != 0:
                 faults += 1
                 continue
-            win_g = 1 if int(vb_ghosts.infos[g, winner_col]) == 0 else 0
-            cd_g = int(vb_ghosts.infos[g, c0_col]) - int(vb_ghosts.infos[g, c1_col])
-            phi_g = float(
-                tower_hp_potential(s, vb_ghosts.observations[g, 0], mode=cfg.potential_mode)
-            )
+            win_g = term_win[g]
+            cd_g = term_cd[g]
+            phi_g = term_phi[g]
             cf_wins += win_g
             total_cannons += bufs[g]["cannons"]
             high_cannons += bufs[g]["high_cannons"]

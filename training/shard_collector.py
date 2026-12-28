@@ -1207,10 +1207,16 @@ def collect_v32_shards(
                         )
                     slot_done[env_i] = True
                     for seat_i in (0, 1):
+                        slot_bufs.pop((env_i, seat_i), None)
                         old_sid = slot_sids.pop((env_i, seat_i), None)
                         if old_sid is not None and fl_runner is not None:
                             fl_runner.end_session(old_sid)
                         slot_adapters.pop((env_i, seat_i), None)
+
+            if not bool(np.all(slot_done)):
+                for i in range(n_envs):
+                    if bool(vb.dones[i]):
+                        vb.reset_env(i, int(cfg.seed) + 900_000 + i)
 
         _flush_shard(force_drills=(cfg.mode == "specialist_a"))
         elapsed_s = time.perf_counter() - t_start
