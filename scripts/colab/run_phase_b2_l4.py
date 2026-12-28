@@ -243,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ghost-max-episodes", type=int, default=3500)
     parser.add_argument("--ghost-matches-per-shard", type=int, default=50)
     parser.add_argument("--eval-games", type=int, default=152)
-    args = parser.parse_args(argv)
+    args, _ = parser.parse_known_args(argv)
 
     os.environ["PYTHONUNBUFFERED"] = "1"
     need_sim = args.stage != "check_hf"
