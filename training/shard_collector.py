@@ -131,6 +131,7 @@ class ShardCollectorConfig:
     deck_pool: Literal["core", "expanded"] = "expanded"
     teacher: Literal["everlight", "search_d0", "search_d1", "mixed"] = "mixed"
     everlight_prob: float = 0.80
+    search_d1_prob: float = 0.0
     everlight_device: str = "auto"
     everlight_firstlight_dir: str | None = None
     everlight_checkpoint: str | None = None
@@ -471,6 +472,79 @@ def _list_remote_shard_indices(repo_id: str, prefix: str, token: str) -> list[in
     return sorted(set(out))
 
 
+def _try_read_remote_manifest(repo_id: str, prefix: str, token: str) -> dict[str, Any] | None:
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi(token=token)
+    clean_prefix = prefix.strip("/")
+    remote_p = f"{clean_prefix}/manifest.json" if clean_prefix else "manifest.json"
+    try:
+        files = api.list_repo_files(repo_id=repo_id, repo_type="model")
+        if remote_p not in files:
+            return None
+        cached = Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=remote_p,
+                repo_type="model",
+                token=token,
+                force_download=True,
+            )
+        )
+        return json.loads(cached.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _count_existing_shard_episodes(
+    out_path: Path,
+    *,
+    use_hf: bool,
+    hf_repo_id: str,
+    hf_prefix: str,
+    hf_token: str,
+    ep_per_shard: int,
+    start_shard_idx: int,
+) -> int:
+    local_manifest = out_path / "manifest.json"
+    if local_manifest.is_file():
+        try:
+            data = json.loads(local_manifest.read_text(encoding="utf-8"))
+            if "episodes" in data:
+                return int(data["episodes"])
+        except Exception:
+            pass
+    if use_hf:
+        remote_manifest = _try_read_remote_manifest(hf_repo_id, hf_prefix, hf_token)
+        if remote_manifest and "episodes" in remote_manifest:
+            return int(remote_manifest["episodes"])
+        # Fallback if a prior run flushed shard_0000 before manifest.json was uploaded per-shard
+        try:
+            from huggingface_hub import HfApi, hf_hub_download
+
+            api = HfApi(token=hf_token)
+            clean_prefix = hf_prefix.strip("/")
+            files = sorted(
+                f
+                for f in api.list_repo_files(repo_id=hf_repo_id, repo_type="model")
+                if f.startswith(f"{clean_prefix}/") and _parse_shard_index(f) is not None
+            )
+            total = 0
+            for rf in files:
+                cached = Path(
+                    hf_hub_download(
+                        repo_id=hf_repo_id, filename=rf, repo_type="model", token=hf_token
+                    )
+                )
+                sh = load_v32_shard(cached)
+                total += int((sh.get("metadata") or {}).get("episodes", ep_per_shard))
+            if total > 0:
+                return total
+        except Exception:
+            pass
+    return start_shard_idx * ep_per_shard
+
+
 def _upload_file_to_hf(
     local_path: Path,
     *,
@@ -728,7 +802,22 @@ def collect_v32_shards(
 
     ep_per_shard = max(1, int(cfg.episodes_per_shard))
     n_episodes_target = max(1, int(cfg.episodes_total))
-    resumed_eps = min(n_episodes_target, start_shard_idx * ep_per_shard)
+    resumed_eps = (
+        min(
+            n_episodes_target,
+            _count_existing_shard_episodes(
+                out_path,
+                use_hf=use_hf,
+                hf_repo_id=hf_repo_id,
+                hf_prefix=hf_prefix,
+                hf_token=hf_token,
+                ep_per_shard=ep_per_shard,
+                start_shard_idx=start_shard_idx,
+            ),
+        )
+        if start_shard_idx > 0
+        else 0
+    )
     rng = np.random.default_rng(int(cfg.seed) + start_shard_idx * 1009)
     if cfg.resume and resumed_eps >= n_episodes_target:
         print(
@@ -796,7 +885,9 @@ def collect_v32_shards(
             seed=int(cfg.seed),
         )
         teacher_d0 = SearchTeacher(depth=0, card_stats=stats, install=inst, tables=tbl).bind(vb)
-        if cfg.teacher == "search_d1" or cfg.teacher == "mixed":
+        if cfg.teacher == "search_d1" or (
+            cfg.teacher == "mixed" and float(cfg.search_d1_prob) > 0.0
+        ):
             teacher_d1 = SearchTeacher(
                 depth=1, horizon_ticks=25, card_stats=stats, install=inst, tables=tbl
             ).bind(vb)
@@ -808,6 +899,7 @@ def collect_v32_shards(
         n_episodes_target = max(1, int(cfg.episodes_total))
         ep_per_shard = max(1, int(cfg.episodes_per_shard))
         collected_eps = resumed_eps
+        session_eps = 0
         shard_chunks: list[dict[str, np.ndarray]] = []
         shard_eps_count = 0
         drills_appended = start_shard_idx > 0
@@ -817,6 +909,30 @@ def collect_v32_shards(
         next_shard_idx = start_shard_idx
         ext = ".pt.gz" if cfg.compress else ".pt"
         t_start = time.perf_counter()
+
+        def _write_and_upload_manifest() -> None:
+            elapsed_now = time.perf_counter() - t_start
+            manifest = {
+                "mode": cfg.mode,
+                "deck_pool": cfg.deck_pool,
+                "teacher": cfg.teacher,
+                "episodes": collected_eps,
+                "seat0_wins": total_wins,
+                "faults": total_faults,
+                "chunks_saved": total_chunks_saved,
+                "shards": [p.name for p in shard_paths],
+                "elapsed_sec": round(elapsed_now, 2),
+            }
+            manifest_path = out_path / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            if use_hf:
+                _upload_file_to_hf(
+                    manifest_path,
+                    repo_id=hf_repo_id,
+                    remote_prefix=hf_prefix,
+                    token=hf_token,
+                    commit_message=f"Update {cfg.mode} manifest.json ({collected_eps} eps)",
+                )
 
         def _flush_shard(force_drills: bool = False) -> None:
             nonlocal shard_chunks, shard_eps_count, drills_appended
@@ -877,6 +993,7 @@ def collect_v32_shards(
                 )
                 if cfg.delete_after_upload and sp.is_file():
                     sp.unlink()
+                _write_and_upload_manifest()
             shard_chunks = []
             shard_eps_count = 0
 
@@ -901,7 +1018,13 @@ def collect_v32_shards(
                 return "search_d1"
             if fl_runner is not None and float(rng.random()) < float(cfg.everlight_prob):
                 return "everlight"
-            return "search_d1" if (teacher_d1 is not None and rng.random() < 0.35) else "search_d0"
+            if (
+                teacher_d1 is not None
+                and float(cfg.search_d1_prob) > 0.0
+                and float(rng.random()) < float(cfg.search_d1_prob)
+            ):
+                return "search_d1"
+            return "search_d0"
 
         def _reset_wave() -> bool:
             nonlocal next_ep_counter
@@ -1144,6 +1267,15 @@ def collect_v32_shards(
 
                 if done_i or fault_i != 0:
                     collected_eps += 1
+                    session_eps += 1
+                    if session_eps % 25 == 0 or session_eps == n_envs:
+                        elapsed_now = max(1e-3, time.perf_counter() - t_start)
+                        rate_m = float(session_eps) * 60.0 / elapsed_now
+                        print(
+                            f"[ShardCollector] progress: {collected_eps}/{n_episodes_target} eps "
+                            f"({rate_m:.1f} eps/min, {elapsed_now:.1f}s)",
+                            flush=True,
+                        )
                     if fault_i != 0:
                         total_faults += 1
                     if win_seat == 0:
@@ -1219,28 +1351,7 @@ def collect_v32_shards(
                         vb.reset_env(i, int(cfg.seed) + 900_000 + i)
 
         _flush_shard(force_drills=(cfg.mode == "specialist_a"))
-        elapsed_s = time.perf_counter() - t_start
-        manifest = {
-            "mode": cfg.mode,
-            "deck_pool": cfg.deck_pool,
-            "teacher": cfg.teacher,
-            "episodes": collected_eps,
-            "seat0_wins": total_wins,
-            "faults": total_faults,
-            "chunks_saved": total_chunks_saved,
-            "shards": [p.name for p in shard_paths],
-            "elapsed_sec": round(elapsed_s, 2),
-        }
-        manifest_path = out_path / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        if use_hf:
-            _upload_file_to_hf(
-                manifest_path,
-                repo_id=hf_repo_id,
-                remote_prefix=hf_prefix,
-                token=hf_token,
-                commit_message=f"Upload {cfg.mode} manifest.json",
-            )
+        _write_and_upload_manifest()
         return shard_paths
     finally:
         if teacher_d0 is not None:
@@ -1267,6 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--search-d1-prob", type=float, default=None)
     parser.add_argument("--everlight-device", default=None)
     parser.add_argument("--compress", dest="compress", action="store_true", default=None)
     parser.add_argument("--no-compress", dest="compress", action="store_false")
@@ -1298,6 +1410,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.num_envs = int(args.num_envs)
     if args.threads is not None:
         cfg.threads = int(args.threads)
+    if args.search_d1_prob is not None:
+        cfg.search_d1_prob = float(args.search_d1_prob)
     if args.everlight_device is not None:
         cfg.everlight_device = str(args.everlight_device)
     if args.compress is not None:
