@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         os.chdir(args.firstlight_dir)
     dev = torch.device(args.device)
     if dev.type == "cuda":
-        torch.cuda.set_device(dev)
+        torch.cuda.set_device(0 if dev.index is None else dev.index)
     torch.set_num_threads(1)
     try:
         torch.set_num_interop_threads(1)
