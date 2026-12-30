@@ -279,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     need_sim = args.stage in ("collect_b", "collect_a", "ghost_review", "eval_gate")
     need_gpu = args.stage != "check_hf"
     has_tpu = False
+    sys_ram_gb = 0.0
     if need_gpu:
         import torch
 
@@ -327,6 +328,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage in ("pretrain_b", "pretrain_a", "ghost_distill_a"):
         shard_dir = Path(f"/content/shards_{args.stage}")
         out_dir = Path(f"/content/runs/phase_b2_v32_{args.stage}")
+        eff_shard_group = int(args.train_shard_group_size)
+        if 0 < sys_ram_gb < 20:
+            eff_shard_group = min(eff_shard_group, 2)
+        elif 0 < sys_ram_gb < 40:
+            eff_shard_group = min(eff_shard_group, 3)
+        print(
+            f"[Colab-Runner] stage={args.stage} batch={args.train_batch_seqs} "
+            f"accum={args.train_grad_accum} shard_group_size={eff_shard_group} "
+            f"(sys_ram={sys_ram_gb:.1f} GB)",
+            flush=True,
+        )
         cmd = [
             sys.executable,
             "-u",
@@ -350,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
             "--grad-accum-steps",
             str(args.train_grad_accum),
             "--shard-group-size",
-            str(args.train_shard_group_size),
+            str(eff_shard_group),
         ]
         if args.train_epochs > 0:
             cmd.extend(["--epochs", str(args.train_epochs)])

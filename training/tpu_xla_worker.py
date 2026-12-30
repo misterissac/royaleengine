@@ -137,6 +137,7 @@ def _compute_supervised_batch_loss(
     beta_hp: float = 0.20,
     contrastive_eq_coef: float = 0.0,
     critic_only: bool = False,
+    amp_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Branchless static-shape sequence loss compatible with XLA / CUDA / MPS / CPU."""
     # Batch tensors are stored as (B, T, ...); transpose to (T, B, ...)
@@ -191,12 +192,14 @@ def _compute_supervised_batch_loss(
         valid[:eff_burn] = False
 
     hx0 = model.init_hidden(bsz, device)
-    ac_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    eff_amp_dtype = amp_dtype if amp_dtype is not None else (torch.bfloat16 if use_bf16 else None)
+    ac_enabled = eff_amp_dtype is not None
+    ac_dtype = eff_amp_dtype if eff_amp_dtype is not None else torch.float32
     ac_dev_type = "xla" if device.type == "xla" else ("cuda" if device.type == "cuda" else "cpu")
     with torch.autocast(
         device_type=ac_dev_type,
         dtype=ac_dtype,
-        enabled=use_bf16,
+        enabled=ac_enabled,
     ):
         dist_raw, v_obs_t, v_full_t, _ = model.forward_sequence(
             seq_obs, hx0, dones, include_critic_full=has_priv
@@ -528,18 +531,27 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             else xm.is_master_ordinal(local=False)
         )
         use_bf16 = True
+        use_fp16 = False
+        amp_dtype: torch.dtype | None = torch.bfloat16
     else:
         if torch.cuda.is_available():
             device = torch.device("cuda")
-            use_bf16 = bool(torch.cuda.is_bf16_supported())
+            major, minor = torch.cuda.get_device_capability(device)
+            use_bf16 = (major >= 8) and bool(torch.cuda.is_bf16_supported())
+            use_fp16 = not use_bf16
+            amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
             torch.set_float32_matmul_precision("high")
             torch.backends.cudnn.benchmark = True
         elif torch.backends.mps.is_available():
             device = torch.device("mps")
             use_bf16 = False
+            use_fp16 = False
+            amp_dtype = None
         else:
             device = torch.device("cpu")
             use_bf16 = False
+            use_fp16 = False
+            amp_dtype = None
         world_size = 1
         global_rank = rank
         is_master = True
@@ -645,6 +657,14 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, total_steps), eta_min=lr_min
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    if (not use_tpu) and device.type == "cuda" and is_master:
+        major, minor = torch.cuda.get_device_capability(device)
+        print(
+            f"[GPU-Worker] device={torch.cuda.get_device_name(device)} cap={major}.{minor} "
+            f"amp={amp_dtype} batch={batch_seqs} accum={grad_accum_steps}",
+            flush=True,
+        )
 
     ema_decay = float(flags["ema_decay"])
     param_names = {n for n, _ in model.named_parameters()}
@@ -777,20 +797,34 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                     beta_hp=float(flags.get("beta_hp", 0.20)),
                     contrastive_eq_coef=float(flags.get("contrastive_eq_coef", 0.0)),
                     critic_only=critic_only,
+                    amp_dtype=amp_dtype,
                 )
-                (loss / float(grad_accum_steps)).backward()
+                scaled_loss = loss / float(grad_accum_steps)
+                if use_fp16:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
                 if ((b_idx + 1) % grad_accum_steps) == 0:
+                    if use_fp16:
+                        scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(
                         [p for p in model.parameters() if p.requires_grad],
                         float(flags["max_grad_norm"]),
                     )
+                    step_applied = True
                     if use_tpu:
                         xm.optimizer_step(optimizer)
+                    elif use_fp16:
+                        prev_scale = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        step_applied = scaler.get_scale() >= prev_scale
                     else:
                         optimizer.step()
-                    scheduler.step()
+                    if step_applied:
+                        scheduler.step()
                     epoch_opt_steps += 1
-                    if not use_tpu and not critic_only:
+                    if not use_tpu and not critic_only and step_applied:
                         eff_decay = (
                             min(ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
                             if src_ckpt is None
