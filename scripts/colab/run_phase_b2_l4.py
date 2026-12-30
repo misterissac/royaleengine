@@ -253,9 +253,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--a-episodes", type=int, default=2500)
     parser.add_argument("--episodes-per-shard", type=int, default=50)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--train-batch-seqs", type=int, default=32)
-    parser.add_argument("--train-grad-accum", type=int, default=4)
-    parser.add_argument("--train-shard-group-size", type=int, default=6)
+    parser.add_argument(
+        "--train-batch-seqs",
+        type=int,
+        default=int(os.environ.get("ROYALE_TRAIN_BATCH_SEQS", "32")),
+    )
+    parser.add_argument(
+        "--train-grad-accum",
+        type=int,
+        default=int(os.environ.get("ROYALE_TRAIN_GRAD_ACCUM", "4")),
+    )
+    parser.add_argument(
+        "--train-shard-group-size",
+        type=int,
+        default=int(os.environ.get("ROYALE_TRAIN_SHARD_GROUP_SIZE", "6")),
+    )
     parser.add_argument("--train-epochs", type=int, default=0)
     parser.add_argument("--ghost-max-matches", type=int, default=1000)
     parser.add_argument("--ghost-max-episodes", type=int, default=3500)
@@ -266,21 +278,42 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["PYTHONUNBUFFERED"] = "1"
     need_sim = args.stage in ("collect_b", "collect_a", "ghost_review", "eval_gate")
     need_gpu = args.stage != "check_hf"
+    has_tpu = False
     if need_gpu:
         import torch
 
-        assert torch.cuda.is_available(), "CUDA GPU required! Provision with --gpu L4."
+        has_cuda = torch.cuda.is_available()
         sys_ram_gb = (
             os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
             if hasattr(os, "sysconf")
             else 0.0
         )
-        print(
-            f"Active GPU: {torch.cuda.get_device_name(0)}, "
-            f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB, "
-            f"RAM: {sys_ram_gb:.1f} GB",
-            flush=True,
-        )
+        if need_sim:
+            assert has_cuda, "CUDA GPU required! Provision with --gpu L4."
+        else:
+            has_tpu = (not has_cuda) and (
+                importlib.util.find_spec("torch_xla") is not None
+                or bool(
+                    os.environ.get("COLAB_TPU_ADDR")
+                    or os.environ.get("TPU_NAME")
+                    or os.environ.get("XRT_TPU_CONFIG")
+                )
+                or Path("/dev/accel0").exists()
+                or Path("/dev/vfio/0").exists()
+            )
+            assert has_cuda or has_tpu, (
+                "CUDA GPU or TPU required! Provision with --tpu V6E1 / --gpu L4."
+            )
+
+        if has_cuda:
+            print(
+                f"Active GPU: {torch.cuda.get_device_name(0)}, "
+                f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB, "
+                f"RAM: {sys_ram_gb:.1f} GB",
+                flush=True,
+            )
+        else:
+            print(f"Active accelerator: TPU (PJRT), RAM: {sys_ram_gb:.1f} GB", flush=True)
     if need_sim:
         _ensure_java21()
 
@@ -307,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             "--workdir",
             str(WORKDIR),
             "--use-tpu",
-            "0",
+            "1" if has_tpu else "0",
             "--shard-dir",
             str(shard_dir),
             "--out-dir",
