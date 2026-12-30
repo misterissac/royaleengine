@@ -13,6 +13,8 @@ import json
 import os
 import sys
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -477,6 +479,23 @@ def _build_epoch_groups(
     return groups
 
 
+def _iter_compact_batches(
+    dataset: _ShardDataset,
+    batch_size: int,
+    *,
+    seed: int,
+) -> Iterator[dict[str, torch.Tensor]]:
+    """Yield shuffled batches in compact shard dtypes without per-item Python upcasting."""
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+    total_len = len(dataset)
+    perm = torch.randperm(total_len, generator=gen) % int(dataset.raw_len)
+    bsz = max(1, int(batch_size))
+    for start in range(0, total_len - bsz + 1, bsz):
+        idx = perm[start : start + bsz]
+        yield {k: v.index_select(0, idx) for k, v in dataset.data.items()}
+
+
 def _save_checkpoint(
     *,
     out_path: Path,
@@ -541,7 +560,6 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             use_fp16 = not use_bf16
             amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
             torch.set_float32_matmul_precision("high")
-            torch.backends.cudnn.benchmark = True
         elif torch.backends.mps.is_available():
             device = torch.device("mps")
             use_bf16 = False
@@ -566,17 +584,32 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     grad_accum_steps = max(1, int(flags.get("grad_accum_steps", 1)))
     eff_batch = batch_seqs * world_size * grad_accum_steps
 
-    # Inspect shard chunk counts once (low RAM) to determine metadata & exact total LR steps
+    # On TPU we scan all shards so 8 cores agree on exact LR steps; on GPU/CPU scan 1 shard.
     shard_counts: dict[Path, int] = {}
     first_metadata: dict[str, Any] = {}
-    for p in shard_paths + anchor_paths:
-        if p in shard_counts:
-            continue
-        sh = _load_shard_file(p)
-        if not first_metadata and isinstance(sh.get("metadata"), dict):
-            first_metadata = dict(sh["metadata"])
-        shard_counts[p] = int(sh["actions"].shape[0])
-        del sh
+    if (not use_tpu) and len(shard_paths) > 1:
+        sh0 = _load_shard_file(shard_paths[0])
+        if isinstance(sh0.get("metadata"), dict):
+            first_metadata = dict(sh0["metadata"])
+        est_n = int(sh0["actions"].shape[0])
+        del sh0
+        for p in shard_paths:
+            shard_counts[p] = est_n
+        if anchor_paths:
+            anc0 = _load_shard_file(anchor_paths[0])
+            anc_n = int(anc0["actions"].shape[0])
+            del anc0
+            for p in anchor_paths:
+                shard_counts[p] = anc_n
+    else:
+        for p in shard_paths + anchor_paths:
+            if p in shard_counts:
+                continue
+            sh = _load_shard_file(p)
+            if not first_metadata and isinstance(sh.get("metadata"), dict):
+                first_metadata = dict(sh["metadata"])
+            shard_counts[p] = int(sh["actions"].shape[0])
+            del sh
     gc.collect()
 
     ckpt_in_arg = str(flags.get("ckpt_in") or "").strip()
@@ -717,6 +750,13 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             for k, v in cur_s.items()
         }
 
+    def _load_group_dataset(grp: list[Path]) -> _ShardDataset:
+        ds = _ShardDataset(grp, target_len=0)
+        ds.target_len = max(
+            eff_batch, ((ds.raw_len + eff_batch - 1) // eff_batch) * eff_batch
+        )
+        return ds
+
     for ep in range(1, epochs + 1):
         ep_t0 = time.monotonic()
         critic_only = ep <= warmup_eps
@@ -736,131 +776,150 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         epoch_opt_steps = 0
 
         groups = epoch_groups_list[ep - 1]
-        for grp_idx, grp in enumerate(groups):
-            if is_single_static_group and single_group_cache is not None:
-                dataset = single_group_cache
-            else:
-                grp_raw = sum(shard_counts[p] for p in grp)
-                grp_pad = max(
-                    eff_batch, ((grp_raw + eff_batch - 1) // eff_batch) * eff_batch
-                )
-                dataset = _ShardDataset(grp, target_len=grp_pad)
-                if is_single_static_group:
-                    single_group_cache = dataset
-
-            if world_size > 1:
-                sampler = torch.utils.data.distributed.DistributedSampler(
-                    dataset,
-                    num_replicas=world_size,
-                    rank=global_rank,
-                    shuffle=True,
-                    drop_last=True,
-                )
-                sampler.set_epoch(ep * 100 + grp_idx)
-            else:
-                sampler = None
-
-            loader = torch.utils.data.DataLoader(
-                dataset,
-                batch_size=batch_seqs,
-                sampler=sampler,
-                shuffle=(sampler is None),
-                drop_last=True,
-                pin_memory=(device.type == "cuda"),
-            )
-
-            it = pl.MpDeviceLoader(loader, device) if use_tpu else loader
-            for b_idx, batch in enumerate(it):
-                if (b_idx % grad_accum_steps) == 0:
-                    optimizer.zero_grad(set_to_none=True)
-                mir_aug = bool(flags["mirror_augment"]) and (((ep + b_idx) % 2) == 1)
-                loss, st = _compute_supervised_batch_loss(
-                    model,
-                    batch,
-                    device=device,
-                    use_bf16=use_bf16,
-                    burn_in=int(flags["burn_in"]),
-                    type_loss_weight=float(flags["type_loss_weight"]),
-                    slot_loss_weight=float(flags["slot_loss_weight"]),
-                    tile_loss_weight=float(flags["tile_loss_weight"]),
-                    value_coef=float(flags["value_coef"]),
-                    v_obs_coef=float(flags["v_obs_coef"]),
-                    p_win_coef=float(flags["p_win_coef"]),
-                    type_play_pos_weight=float(flags["type_play_pos_weight"]),
-                    slot_label_smoothing=float(flags["slot_label_smoothing"]),
-                    spell_weight=float(flags["spell_weight"]),
-                    eq_weight=float(flags["eq_weight"]),
-                    wb_weight=float(flags["wb_weight"]),
-                    ability_weight=float(flags["ability_weight"]),
-                    mirror_augment=mir_aug,
-                    alpha_stage=float(flags.get("alpha_stage", 0.0)),
-                    beta_hp=float(flags.get("beta_hp", 0.20)),
-                    contrastive_eq_coef=float(flags.get("contrastive_eq_coef", 0.0)),
-                    critic_only=critic_only,
-                    amp_dtype=amp_dtype,
-                )
-                scaled_loss = loss / float(grad_accum_steps)
-                if use_fp16:
-                    scaler.scale(scaled_loss).backward()
-                else:
-                    scaled_loss.backward()
-                if ((b_idx + 1) % grad_accum_steps) == 0:
-                    if use_fp16:
-                        scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad],
-                        float(flags["max_grad_norm"]),
-                    )
-                    step_applied = True
-                    if use_tpu:
-                        xm.optimizer_step(optimizer)
-                    elif use_fp16:
-                        prev_scale = scaler.get_scale()
-                        scaler.step(optimizer)
-                        scaler.update()
-                        step_applied = scaler.get_scale() >= prev_scale
+        use_prefetch = (
+            (not use_tpu)
+            and (not is_single_static_group)
+            and len(groups) > 1
+            and shard_group_size >= 3
+        )
+        pool = ThreadPoolExecutor(max_workers=1) if use_prefetch else None
+        try:
+            next_fut = pool.submit(_load_group_dataset, groups[0]) if pool is not None else None
+            for grp_idx, grp in enumerate(groups):
+                if is_single_static_group and single_group_cache is not None:
+                    dataset = single_group_cache
+                elif next_fut is not None:
+                    dataset = next_fut.result()
+                    if grp_idx + 1 < len(groups):
+                        next_fut = pool.submit(_load_group_dataset, groups[grp_idx + 1])
                     else:
-                        optimizer.step()
-                    if step_applied:
-                        scheduler.step()
-                    epoch_opt_steps += 1
-                    if not use_tpu and not critic_only and step_applied:
-                        eff_decay = (
-                            min(ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
-                            if src_ckpt is None
-                            else ema_decay
+                        next_fut = None
+                else:
+                    dataset = _load_group_dataset(grp)
+                    if is_single_static_group:
+                        single_group_cache = dataset
+
+                sampler = None
+                loader = None
+                if use_tpu:
+                    if world_size > 1:
+                        sampler = torch.utils.data.distributed.DistributedSampler(
+                            dataset,
+                            num_replicas=world_size,
+                            rank=global_rank,
+                            shuffle=True,
+                            drop_last=True,
                         )
-                        with torch.no_grad():
-                            for p_name, p_param in model.named_parameters():
-                                if p_param.is_floating_point() and p_name in ema_params:
-                                    ema_params[p_name].mul_(eff_decay).add_(
-                                        p_param.detach().float(), alpha=1.0 - eff_decay
-                                    )
-                        ema_step += 1
+                        sampler.set_epoch(ep * 100 + grp_idx)
+                    loader = torch.utils.data.DataLoader(
+                        dataset,
+                        batch_size=batch_seqs,
+                        sampler=sampler,
+                        shuffle=(sampler is None),
+                        drop_last=True,
+                    )
+                    it: Any = pl.MpDeviceLoader(loader, device)
+                else:
+                    it = _iter_compact_batches(
+                        dataset,
+                        batch_seqs,
+                        seed=int(flags["seed"]) + ep * 1000 + grp_idx,
+                    )
 
-                ep_loss = ep_loss + st["loss"]
-                ep_type = ep_type + st["type_nll"]
-                ep_slot = ep_slot + st["slot_nll"]
-                ep_tile = ep_tile + st["tile_nll"]
-                ep_ceq = ep_ceq + st["ceq_loss"]
-                n_batches += 1
+                for b_idx, batch in enumerate(it):
+                    if (b_idx % grad_accum_steps) == 0:
+                        optimizer.zero_grad(set_to_none=True)
+                    mir_aug = bool(flags["mirror_augment"]) and (((ep + b_idx) % 2) == 1)
+                    loss, st = _compute_supervised_batch_loss(
+                        model,
+                        batch,
+                        device=device,
+                        use_bf16=use_bf16,
+                        burn_in=int(flags["burn_in"]),
+                        type_loss_weight=float(flags["type_loss_weight"]),
+                        slot_loss_weight=float(flags["slot_loss_weight"]),
+                        tile_loss_weight=float(flags["tile_loss_weight"]),
+                        value_coef=float(flags["value_coef"]),
+                        v_obs_coef=float(flags["v_obs_coef"]),
+                        p_win_coef=float(flags["p_win_coef"]),
+                        type_play_pos_weight=float(flags["type_play_pos_weight"]),
+                        slot_label_smoothing=float(flags["slot_label_smoothing"]),
+                        spell_weight=float(flags["spell_weight"]),
+                        eq_weight=float(flags["eq_weight"]),
+                        wb_weight=float(flags["wb_weight"]),
+                        ability_weight=float(flags["ability_weight"]),
+                        mirror_augment=mir_aug,
+                        alpha_stage=float(flags.get("alpha_stage", 0.0)),
+                        beta_hp=float(flags.get("beta_hp", 0.20)),
+                        contrastive_eq_coef=float(flags.get("contrastive_eq_coef", 0.0)),
+                        critic_only=critic_only,
+                        amp_dtype=amp_dtype,
+                    )
+                    scaled_loss = loss / float(grad_accum_steps)
+                    if use_fp16:
+                        scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
+                    if ((b_idx + 1) % grad_accum_steps) == 0:
+                        if use_fp16:
+                            scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(
+                            [p for p in model.parameters() if p.requires_grad],
+                            float(flags["max_grad_norm"]),
+                        )
+                        step_applied = True
+                        if use_tpu:
+                            xm.optimizer_step(optimizer)
+                        elif use_fp16:
+                            prev_scale = scaler.get_scale()
+                            scaler.step(optimizer)
+                            scaler.update()
+                            step_applied = scaler.get_scale() >= prev_scale
+                        else:
+                            optimizer.step()
+                        if step_applied and (use_tpu or scheduler.last_epoch < total_steps):
+                            scheduler.step()
+                        epoch_opt_steps += 1
+                        if not use_tpu and not critic_only and step_applied:
+                            eff_decay = (
+                                min(ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
+                                if src_ckpt is None
+                                else ema_decay
+                            )
+                            with torch.no_grad():
+                                for p_name, p_param in model.named_parameters():
+                                    if p_param.is_floating_point() and p_name in ema_params:
+                                        ema_params[p_name].mul_(eff_decay).add_(
+                                            p_param.detach().float(), alpha=1.0 - eff_decay
+                                        )
+                            ema_step += 1
 
-            if not use_tpu and is_master:
-                inv_cur = 1.0 / float(max(1, n_batches))
-                print(
-                    f"[GPU-Worker] ep={ep}/{epochs} grp={grp_idx + 1}/{len(groups)} "
-                    f"loss={float(ep_loss.cpu().item()) * inv_cur:.4f} "
-                    f"type={float(ep_type.cpu().item()) * inv_cur:.4f} "
-                    f"slot={float(ep_slot.cpu().item()) * inv_cur:.4f} "
-                    f"tile={float(ep_tile.cpu().item()) * inv_cur:.4f} "
-                    f"elapsed={time.monotonic() - ep_t0:.1f}s",
-                    flush=True,
-                )
+                    ep_loss = ep_loss + st["loss"]
+                    ep_type = ep_type + st["type_nll"]
+                    ep_slot = ep_slot + st["slot_nll"]
+                    ep_tile = ep_tile + st["tile_nll"]
+                    ep_ceq = ep_ceq + st["ceq_loss"]
+                    n_batches += 1
 
-            del loader, sampler, it
-            if not is_single_static_group:
-                del dataset
-                gc.collect()
+                if not use_tpu and is_master:
+                    inv_cur = 1.0 / float(max(1, n_batches))
+                    print(
+                        f"[GPU-Worker] ep={ep}/{epochs} grp={grp_idx + 1}/{len(groups)} "
+                        f"loss={float(ep_loss.cpu().item()) * inv_cur:.4f} "
+                        f"type={float(ep_type.cpu().item()) * inv_cur:.4f} "
+                        f"slot={float(ep_slot.cpu().item()) * inv_cur:.4f} "
+                        f"tile={float(ep_tile.cpu().item()) * inv_cur:.4f} "
+                        f"elapsed={time.monotonic() - ep_t0:.1f}s",
+                        flush=True,
+                    )
+
+                del loader, sampler, it
+                if not is_single_static_group:
+                    del dataset
+                    gc.collect()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         if use_tpu:
             xm.mark_step()
@@ -922,6 +981,35 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                     last_metrics=last_metrics,
                     history=history,
                 )
+                hf_repo = str(flags.get("hf_upload_repo") or "").strip()
+                hf_prefix = str(flags.get("hf_upload_prefix") or "").strip("/")
+                hf_tok = os.environ.get("HF_TOKEN", "").strip()
+                if hf_repo and hf_tok:
+                    try:
+                        from huggingface_hub import HfApi
+
+                        hf_api = HfApi(token=hf_tok)
+                        m_path = Path(metrics_out) if metrics_out else None
+                        for src_p, dst_name in ((out_p, "latest.pt"), (m_path, "metrics.json")):
+                            if src_p is not None and src_p.is_file():
+                                remote_p = f"{hf_prefix}/{dst_name}" if hf_prefix else dst_name
+                                hf_api.upload_file(
+                                    path_or_fileobj=str(src_p),
+                                    path_in_repo=remote_p,
+                                    repo_id=hf_repo,
+                                    repo_type="model",
+                                    commit_message=f"Phase B2 ep {ep}/{epochs} upload {dst_name}",
+                                )
+                        print(
+                            f"[GPU-Worker] Uploaded epoch {ep}/{epochs} to "
+                            f"hf://{hf_repo}/{hf_prefix}/",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[GPU-Worker] Warning: per-epoch HF upload failed: {exc}",
+                            flush=True,
+                        )
 
     for p_name, p_param in model.named_parameters():
         p_param.requires_grad_(orig_req_grad[p_name])
@@ -985,6 +1073,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-grad-norm", type=float, default=2.0)
     parser.add_argument("--mirror-augment", type=int, default=1)
     parser.add_argument("--use-tpu", type=int, default=1)
+    parser.add_argument("--hf-upload-repo", default="")
+    parser.add_argument("--hf-upload-prefix", default="")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -1034,6 +1124,8 @@ def main(argv: list[str] | None = None) -> int:
         "max_grad_norm": float(args.max_grad_norm),
         "mirror_augment": bool(args.mirror_augment),
         "use_tpu": use_tpu,
+        "hf_upload_repo": str(args.hf_upload_repo),
+        "hf_upload_prefix": str(args.hf_upload_prefix),
         "seed": int(args.seed),
     }
 

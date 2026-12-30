@@ -565,6 +565,15 @@ def main(argv: list[str] | None = None) -> int:
         init_ckpt=init_ckpt,
         anchor_shard=anchor_shard_arg,
     )
+    if not args.no_hf and repo_id and hf_token and not worker_cfg.get("use_tpu", True):
+        cmd.extend(
+            [
+                "--hf-upload-repo",
+                str(repo_id),
+                "--hf-upload-prefix",
+                str(sync_prefix),
+            ]
+        )
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
