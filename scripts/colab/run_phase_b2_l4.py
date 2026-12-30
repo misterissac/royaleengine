@@ -58,7 +58,7 @@ def _ensure_java21() -> None:
     print("JAVA_HOME =", os.environ.get("JAVA_HOME", ""), flush=True)
 
 
-def _ensure_repo_and_deps(branch: str) -> None:
+def _ensure_repo_and_deps(branch: str, *, need_sim: bool) -> None:
     if not (WORKDIR / ".git").is_dir():
         _run(["git", "clone", "--depth", "1", "--branch", branch, REPO_URL, str(WORKDIR)])
     else:
@@ -66,18 +66,23 @@ def _ensure_repo_and_deps(branch: str) -> None:
         _run(["git", "-C", str(WORKDIR), "checkout", "-B", branch, f"origin/{branch}"])
 
     _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."], cwd=WORKDIR)
-    needed = (
-        ("jpype", "jpype1"),
-        ("gymnasium", "gymnasium"),
-        ("pettingzoo", "pettingzoo"),
+    deps: list[tuple[str, str]] = [
         ("yaml", "pyyaml"),
         ("huggingface_hub", "huggingface_hub"),
         ("einops", "einops"),
         ("orjson", "orjson"),
         ("tqdm", "tqdm"),
         ("kaggle", "kaggle"),
-    )
-    missing = [pkg for mod, pkg in needed if importlib.util.find_spec(mod) is None]
+    ]
+    if need_sim:
+        deps.extend(
+            [
+                ("jpype", "jpype1"),
+                ("gymnasium", "gymnasium"),
+                ("pettingzoo", "pettingzoo"),
+            ]
+        )
+    missing = [pkg for mod, pkg in deps if importlib.util.find_spec(mod) is None]
     if missing:
         _run([sys.executable, "-m", "pip", "install", "-q", *missing], cwd=WORKDIR)
 
@@ -228,7 +233,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--stage",
         default=os.environ.get("ROYALE_L4_STAGE", "check_hf"),
-        choices=("check_hf", "collect_b", "collect_a", "ghost_review", "eval_gate"),
+        choices=(
+            "check_hf",
+            "collect_b",
+            "collect_a",
+            "pretrain_b",
+            "pretrain_a",
+            "ghost_distill_a",
+            "ghost_review",
+            "eval_gate",
+        ),
     )
     parser.add_argument("--branch", default=os.environ.get("ROYALE_BRANCH", "phase-b2"))
     parser.add_argument(
@@ -239,6 +253,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--a-episodes", type=int, default=2500)
     parser.add_argument("--episodes-per-shard", type=int, default=50)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--train-batch-seqs", type=int, default=32)
+    parser.add_argument("--train-grad-accum", type=int, default=4)
+    parser.add_argument("--train-shard-group-size", type=int, default=6)
+    parser.add_argument("--train-epochs", type=int, default=0)
     parser.add_argument("--ghost-max-matches", type=int, default=1000)
     parser.add_argument("--ghost-max-episodes", type=int, default=3500)
     parser.add_argument("--ghost-matches-per-shard", type=int, default=50)
@@ -246,22 +264,110 @@ def main(argv: list[str] | None = None) -> int:
     args, _ = parser.parse_known_args(argv)
 
     os.environ["PYTHONUNBUFFERED"] = "1"
-    need_sim = args.stage != "check_hf"
-    if need_sim:
+    need_sim = args.stage in ("collect_b", "collect_a", "ghost_review", "eval_gate")
+    need_gpu = args.stage != "check_hf"
+    if need_gpu:
         import torch
 
         assert torch.cuda.is_available(), "CUDA GPU required! Provision with --gpu L4."
+        sys_ram_gb = (
+            os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+            if hasattr(os, "sysconf")
+            else 0.0
+        )
         print(
             f"Active GPU: {torch.cuda.get_device_name(0)}, "
-            f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB",
+            f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB, "
+            f"RAM: {sys_ram_gb:.1f} GB",
             flush=True,
         )
+    if need_sim:
         _ensure_java21()
 
-    _ensure_repo_and_deps(args.branch)
+    _ensure_repo_and_deps(args.branch, need_sim=need_sim)
     hf_token, hf_repo = _setup_secrets_and_assets(args.repo_id, need_sim=need_sim)
 
     if args.stage == "check_hf":
+        _check_hf(hf_repo, hf_token)
+        return 0
+
+    if args.stage in ("pretrain_b", "pretrain_a", "ghost_distill_a"):
+        shard_dir = Path(f"/content/shards_{args.stage}")
+        out_dir = Path(f"/content/runs/phase_b2_v32_{args.stage}")
+        cmd = [
+            sys.executable,
+            "-u",
+            "scripts/kaggle_tpu_kernel/train_tpu_v32_offline.py",
+            "--config",
+            "configs/phase_b2_pretrain_v32.yaml",
+            "--branch",
+            args.branch,
+            "--stage",
+            args.stage,
+            "--workdir",
+            str(WORKDIR),
+            "--use-tpu",
+            "0",
+            "--shard-dir",
+            str(shard_dir),
+            "--out-dir",
+            str(out_dir),
+            "--batch-seqs",
+            str(args.train_batch_seqs),
+            "--grad-accum-steps",
+            str(args.train_grad_accum),
+            "--shard-group-size",
+            str(args.train_shard_group_size),
+        ]
+        if args.train_epochs > 0:
+            cmd.extend(["--epochs", str(args.train_epochs)])
+        _run(cmd, cwd=WORKDIR)
+
+        metrics_p = out_dir / "metrics.json"
+        if metrics_p.is_file():
+            print(f"\n=== {args.stage} metrics.json ===", flush=True)
+            print(metrics_p.read_text(encoding="utf-8"), flush=True)
+
+        verify_code = (
+            "from pathlib import Path; import numpy as np, torch; "
+            "from features.mirror import mirror_actions_torch, mirror_dict_torch; "
+            "from models import build_model_from_config; "
+            "from training.tpu_xla_worker import ("
+            "_ACTOR_SHARD_KEYS, _INT64_ID_KEYS, _load_shard_file); "
+            f"ckpt_p = Path({str(out_dir / 'latest.pt')!r}); "
+            "ck = torch.load(ckpt_p, map_location='cpu', weights_only=False); "
+            "ms, es = ck['model_state'], ck['ema_model_state']; "
+            "diffs = [float((ms[k].float() - es[k].float()).abs().mean()) "
+            "for k in ms if k in es and ms[k].is_floating_point()]; "
+            "max_diff = max(diffs) if diffs else 0.0; "
+            "mean_diff = float(np.mean(diffs)) if diffs else 0.0; "
+            "print(f'EMA vs model_state mean_abs_diff={mean_diff:.6f} max={max_diff:.6f} "
+            "tensors={len(diffs)}'); "
+            f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*')); "
+            "sh = _load_shard_file(shards[0]); "
+            "obs = {}; "
+            "for k in _ACTOR_SHARD_KEYS:\n"
+            "  if k in sh:\n"
+            "    t = torch.as_tensor(sh[k][:2, :4]); "
+            "    t = t.long() if k in _INT64_ID_KEYS else "
+            "(t.float() if t.dtype == torch.float16 else t); "
+            "    obs[k] = t.transpose(0, 1).contiguous(); "
+            "dones = torch.as_tensor(sh['dones'][:2, :4]).float().transpose(0, 1).contiguous(); "
+            "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32); "
+            "m = build_model_from_config(csm, ck['model_config'], es).eval(); "
+            "with torch.no_grad():\n"
+            "  hx = m.init_hidden(2, torch.device('cpu')); "
+            "  d1, v1, _, _ = m.forward_sequence(obs, hx, dones); "
+            "  d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones); "
+            "  p1 = m.action_head.flat_log_probs(d1).exp(); "
+            "  p2 = m.action_head.flat_log_probs(d2).exp(); "
+            "  idx = torch.arange(p1.shape[-1], dtype=torch.long); "
+            "  perm = mirror_actions_torch(idx); "
+            "  tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean()); "
+            "  vd = float((v1 - v2).abs().max()); "
+            "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f}')"
+        )
+        _run([sys.executable, "-c", verify_code], cwd=WORKDIR)
         _check_hf(hf_repo, hf_token)
         return 0
 

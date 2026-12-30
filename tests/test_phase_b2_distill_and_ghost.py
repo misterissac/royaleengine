@@ -892,3 +892,150 @@ def test_multi_worker_shard_collector_disjoint_outputs(tmp_path: Path) -> None:
     assert (out_dir / "w1" / "shard_w1_0000.pt.gz").is_file()
     assert (out_dir / "w0" / "manifest_w0.json").is_file()
     assert (out_dir / "w1" / "manifest_w1.json").is_file()
+
+
+def test_tpu_worker_grad_accum_and_ema_from_scratch(tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model_json = tmp_path / "smoke_model.json"
+    model_json.write_text(json.dumps(smoke_cfg), encoding="utf-8")
+
+    n_seq, t_len = 8, 10
+    card_stats_matrix = np.zeros((128, 24), dtype=np.float32)
+    hand_ids = np.ones((n_seq, t_len, 4), dtype=np.int16)
+    type_mask = np.ones((n_seq, t_len, 4), dtype=bool)
+    slot_mask = np.ones((n_seq, t_len, 4), dtype=bool)
+    tile_mask = np.ones((n_seq, t_len, 4, NUM_TILES), dtype=bool)
+    actions = np.full((n_seq, t_len), ACTION_PLAY_CARD + 5, dtype=np.int16)
+
+    shard = {
+        "grid_base": rng.normal(0.0, 0.1, (n_seq, t_len, GRID_BASE_CHANNELS, 32, 18)).astype(
+            np.float16
+        ),
+        "grid_friendly_ids": np.zeros((n_seq, t_len, 32, 18), dtype=np.int16),
+        "grid_enemy_ids": np.zeros((n_seq, t_len, 32, 18), dtype=np.int16),
+        "global_scalars": rng.normal(0.0, 0.1, (n_seq, t_len, GLOBAL_SCALAR_DIM)).astype(
+            np.float32
+        ),
+        "hand_meta": np.zeros((n_seq, t_len, 4, HAND_META_DIM), dtype=np.float32),
+        "hand_ids": hand_ids,
+        "next_id": np.ones((n_seq, t_len), dtype=np.int16),
+        "queue_ids": np.ones((n_seq, t_len, 4), dtype=np.int16),
+        "ability_champ_ids": np.zeros((n_seq, t_len, 2), dtype=np.int16),
+        "enemy_seen_ids": np.zeros((n_seq, t_len, 8), dtype=np.int16),
+        "enemy_seen_meta": np.zeros((n_seq, t_len, 8, ENEMY_SEEN_META_DIM), dtype=np.float32),
+        "self_cycle_ids": np.zeros((n_seq, t_len, 8), dtype=np.int16),
+        "self_cycle_meta": np.zeros((n_seq, t_len, 8, SELF_CYCLE_META_DIM), dtype=np.float32),
+        "type_mask": type_mask,
+        "slot_mask": slot_mask,
+        "tile_mask": tile_mask,
+        "tower_archetype_ids": np.zeros((n_seq, t_len, 2), dtype=np.int16),
+        "tower_spec_stats": np.zeros((n_seq, t_len, 2, TOWER_SPEC_STAT_DIM), dtype=np.float32),
+        "tower_princess_dyn": np.zeros(
+            (n_seq, t_len, 4, TOWER_PRINCESS_DYN_DIM), dtype=np.float32
+        ),
+        "tower_king_dyn": np.zeros((n_seq, t_len, 2, TOWER_KING_DYN_DIM), dtype=np.float32),
+        "tower_spatial": np.zeros((n_seq, t_len, TOWER_SPATIAL_CHANNELS, 32, 18), dtype=np.float16),
+        "grid_v32": np.zeros((n_seq, t_len, GRID_V32_CHANNELS, 32, 18), dtype=np.float16),
+        "entity_ids": np.zeros((n_seq, t_len, MAX_ENTITY_TOKENS_V32), dtype=np.int16),
+        "entity_mask": np.zeros((n_seq, t_len, MAX_ENTITY_TOKENS_V32), dtype=bool),
+        "entity_pos": np.zeros((n_seq, t_len, MAX_ENTITY_TOKENS_V32, 2), dtype=np.float16),
+        "entity_dir": np.zeros(
+            (n_seq, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_DIR_DIM), dtype=np.float16
+        ),
+        "entity_feats": np.zeros(
+            (n_seq, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_INV_FEAT_DIM), dtype=np.float16
+        ),
+        "entity_state_ids": np.zeros((n_seq, t_len, MAX_ENTITY_TOKENS_V32), dtype=np.int16),
+        "entity_buff_ids": np.zeros(
+            (n_seq, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_BUFF_SLOTS), dtype=np.int16
+        ),
+        "enemy_play_ids": np.zeros((n_seq, t_len, ENEMY_PLAY_ROWS), dtype=np.int16),
+        "enemy_play_meta": np.zeros(
+            (n_seq, t_len, ENEMY_PLAY_ROWS, ENEMY_PLAY_META_DIM), dtype=np.float32
+        ),
+        "priv_scalars": np.zeros((n_seq, t_len, PRIV_SCALAR_DIM), dtype=np.float32),
+        "priv_hand_ids": np.ones((n_seq, t_len, 4), dtype=np.int16),
+        "priv_next_id": np.ones((n_seq, t_len), dtype=np.int16),
+        "priv_queue_ids": np.ones((n_seq, t_len, 4), dtype=np.int16),
+        "priv_deck_ids": np.ones((n_seq, t_len, 8), dtype=np.int16),
+        "priv_ability_ids": np.zeros((n_seq, t_len, 2), dtype=np.int16),
+        "actions": actions,
+        "dones": np.zeros((n_seq, t_len), dtype=np.float32),
+        "valid": np.ones((n_seq, t_len), dtype=bool),
+        "returns": np.full((n_seq, t_len), 0.5, dtype=np.float32),
+        "outcomes": np.ones((n_seq, t_len), dtype=np.float32),
+        "sample_weight": np.ones((n_seq, t_len), dtype=np.float32),
+        "is_spell_play": np.zeros((n_seq, t_len), dtype=bool),
+        "is_eq_play": np.zeros((n_seq, t_len), dtype=bool),
+        "is_wincon_bldg_play": np.zeros((n_seq, t_len), dtype=bool),
+        "is_ability_play": np.zeros((n_seq, t_len), dtype=bool),
+        "phi_hp": np.zeros((n_seq, t_len), dtype=np.float32),
+        "metadata": {
+            "card_stats_matrix": card_stats_matrix,
+            "encoder_version": ENCODER_VERSION_V32,
+        },
+    }
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    torch.save(shard, shard_dir / "shard_0000.pt")
+
+    ckpt_out = tmp_path / "accum_out.pt"
+    metrics_out = tmp_path / "metrics.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "training.tpu_xla_worker",
+            "--shard",
+            str(shard_dir),
+            "--ckpt-in",
+            "none",
+            "--ckpt-out",
+            str(ckpt_out),
+            "--model-config-json",
+            str(model_json),
+            "--metrics-out",
+            str(metrics_out),
+            "--epochs",
+            "2",
+            "--critic-warmup-epochs",
+            "1",
+            "--batch-seqs",
+            "2",
+            "--grad-accum-steps",
+            "2",
+            "--burn-in",
+            "2",
+            "--lr",
+            "5e-3",
+            "--ema-decay",
+            "0.995",
+            "--mirror-augment",
+            "0",
+            "--use-tpu",
+            "0",
+            "--seed",
+            "42",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"grad_accum worker failed:\n{proc.stdout}\n{proc.stderr}"
+    ck = torch.load(ckpt_out, map_location="cpu", weights_only=False)
+    ms = ck["model_state"]
+    es = ck["ema_model_state"]
+    # Zero-initialized biases should move during training and EMA should closely track them
+    moved_biases = [
+        k
+        for k, v in ms.items()
+        if k.endswith(".bias") and v.is_floating_point() and float(v.abs().max()) > 1e-4
+    ]
+    assert len(moved_biases) > 0
+    for k in moved_biases:
+        ratio = float(es[k].abs().sum() / ms[k].abs().sum().clamp_min(1e-8))
+        assert ratio > 0.5, f"EMA stayed stuck near init for {k}: ratio={ratio:.4f}"
+    hist = json.loads(metrics_out.read_text(encoding="utf-8"))["history"]
+    assert len(hist) == 2 and hist[0]["critic_only"] == 1.0 and hist[1]["critic_only"] == 0.0

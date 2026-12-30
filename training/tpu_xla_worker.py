@@ -12,6 +12,7 @@ import gzip
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,7 @@ def _compute_supervised_batch_loss(
     """Branchless static-shape sequence loss compatible with XLA / CUDA / MPS / CPU."""
     # Batch tensors are stored as (B, T, ...); transpose to (T, B, ...)
     bsz, t_len = batch["actions"].shape[:2]
+    nb = device.type == "cuda"
     has_priv = "priv_scalars" in batch
     seq_obs: dict[str, torch.Tensor] = {}
     for k in _ACTOR_SHARD_KEYS + (_PRIV_SHARD_KEYS if has_priv else ()):
@@ -147,27 +149,37 @@ def _compute_supervised_batch_loss(
             t_v = batch[k]
             if k in _INT64_ID_KEYS and t_v.dtype != torch.int64:
                 t_v = t_v.long()
-            t_v = t_v.to(device)
+            t_v = t_v.to(device, non_blocking=nb)
             if t_v.dtype == torch.float16:
                 t_v = t_v.float()
             if t_v.ndim >= 2:
                 t_v = t_v.transpose(0, 1).contiguous()
             seq_obs[k] = t_v
 
-    acts = batch["actions"].long().to(device).transpose(0, 1).contiguous()
-    dones = batch["dones"].to(device).transpose(0, 1).float().contiguous()
-    valid = batch["valid"].to(device).transpose(0, 1).bool().contiguous()
-    rets = batch["returns"].to(device).transpose(0, 1).float().contiguous()
-    outcomes = batch["outcomes"].to(device).transpose(0, 1).float().contiguous()
-    sample_w = batch["sample_weight"].to(device).transpose(0, 1).float().contiguous()
-    is_spell = batch["is_spell_play"].to(device).transpose(0, 1).bool().contiguous()
+    acts = batch["actions"].long().to(device, non_blocking=nb).transpose(0, 1).contiguous()
+    dones = batch["dones"].to(device, non_blocking=nb).transpose(0, 1).float().contiguous()
+    valid = batch["valid"].to(device, non_blocking=nb).transpose(0, 1).bool().contiguous()
+    rets = batch["returns"].to(device, non_blocking=nb).transpose(0, 1).float().contiguous()
+    outcomes = batch["outcomes"].to(device, non_blocking=nb).transpose(0, 1).float().contiguous()
+    sample_w = (
+        batch["sample_weight"].to(device, non_blocking=nb).transpose(0, 1).float().contiguous()
+    )
+    is_spell = (
+        batch["is_spell_play"].to(device, non_blocking=nb).transpose(0, 1).bool().contiguous()
+    )
     is_eq = (
-        batch["is_eq_play"].to(device).transpose(0, 1).bool().contiguous()
+        batch["is_eq_play"].to(device, non_blocking=nb).transpose(0, 1).bool().contiguous()
         if "is_eq_play" in batch
         else torch.zeros_like(is_spell)
     )
-    is_wb = batch["is_wincon_bldg_play"].to(device).transpose(0, 1).bool().contiguous()
-    is_ab = batch["is_ability_play"].to(device).transpose(0, 1).bool().contiguous()
+    is_wb = (
+        batch["is_wincon_bldg_play"]
+        .to(device, non_blocking=nb)
+        .transpose(0, 1)
+        .bool()
+        .contiguous()
+    )
+    is_ab = batch["is_ability_play"].to(device, non_blocking=nb).transpose(0, 1).bool().contiguous()
 
     if mirror_augment and not bool(getattr(model.config, "exact_z2_equivariant", False)):
         seq_obs = mirror_dict_torch(seq_obs)
@@ -198,7 +210,7 @@ def _compute_supervised_batch_loss(
     valid_f = valid_flat.float()
     sw_flat = sample_w.reshape(n_flat) * valid_f
     val_mask_f = (
-        batch["value_mask"].to(device).transpose(0, 1).float().reshape(n_flat)
+        batch["value_mask"].to(device, non_blocking=nb).transpose(0, 1).float().reshape(n_flat)
         if "value_mask" in batch
         else torch.ones_like(valid_f)
     )
@@ -270,7 +282,7 @@ def _compute_supervised_batch_loss(
     vo_loss = 0.5 * ((vo_flat - rets_flat.clamp(-1.0, 1.0)).pow(2) * vw_flat).sum() / vw_sum
     if has_priv and v_full_t is not None:
         priv_mask_f = (
-            batch["priv_valid"].to(device).transpose(0, 1).float().reshape(n_flat)
+            batch["priv_valid"].to(device, non_blocking=nb).transpose(0, 1).float().reshape(n_flat)
             if "priv_valid" in batch
             else torch.ones_like(valid_f)
         )
@@ -279,7 +291,13 @@ def _compute_supervised_batch_loss(
         if float(alpha_stage) != 0.0 and "phi_hp" in batch and hasattr(
             model.critic_head, "combine_v_eff"
         ):
-            phi_flat = batch["phi_hp"].to(device).transpose(0, 1).float().reshape(n_flat)
+            phi_flat = (
+                batch["phi_hp"]
+                .to(device, non_blocking=nb)
+                .transpose(0, 1)
+                .float()
+                .reshape(n_flat)
+            )
             vf_flat = vf_flat + float(alpha_stage) * float(beta_hp) * phi_flat
         vf_loss = 0.5 * ((vf_flat - rets_flat).pow(2) * pv_w).sum() / pv_w.sum().clamp_min(1.0)
     else:
@@ -290,7 +308,13 @@ def _compute_supervised_batch_loss(
     pw_loss = (pw_bce * vw_flat).sum() / vw_sum
 
     if float(contrastive_eq_coef) > 0.0 and "contrastive_eq_sign" in batch:
-        eq_sign = batch["contrastive_eq_sign"].to(device).transpose(0, 1).float().reshape(n_flat)
+        eq_sign = (
+            batch["contrastive_eq_sign"]
+            .to(device, non_blocking=nb)
+            .transpose(0, 1)
+            .float()
+            .reshape(n_flat)
+        )
         joint_lp = lp_t + lp_s + lp_tl
         ceq_pos_m = (is_play & (eq_sign > 0.5)).float()
         ceq_neg_m = (is_play & (eq_sign < -0.5)).float()
@@ -450,12 +474,42 @@ def _build_epoch_groups(
     return groups
 
 
+def _save_checkpoint(
+    *,
+    out_path: Path,
+    metrics_out: str,
+    model: nn.Module,
+    ema_state_cpu: dict[str, torch.Tensor],
+    out_model_config: dict[str, Any],
+    card_stats_matrix: np.ndarray,
+    out_enc_ver: str,
+    last_metrics: dict[str, float],
+    history: list[dict[str, float]],
+) -> None:
+    cur_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+    out_payload = {
+        "model_state": cur_state,
+        "ema_model_state": ema_state_cpu,
+        "model_config": out_model_config,
+        "card_stats_matrix": card_stats_matrix,
+        "encoder_version": out_enc_ver,
+        "metrics": last_metrics,
+        "history": history,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(out_payload, out_path)
+    if metrics_out:
+        mp = Path(metrics_out)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(json.dumps({"history": history, "last": last_metrics}, indent=2))
+
+
 def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
-    os.environ["ROYALE_STATIC_GRU_UNROLL"] = "1"
     use_tpu = bool(flags["use_tpu"])
     xm = None
     pl = None
     if use_tpu:
+        os.environ["ROYALE_STATIC_GRU_UNROLL"] = "1"
         import torch_xla  # type: ignore[import-not-found]
         import torch_xla.core.xla_model as xm  # type: ignore[import-not-found]
         import torch_xla.distributed.parallel_loader as pl  # type: ignore[import-not-found]
@@ -477,14 +531,18 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     else:
         if torch.cuda.is_available():
             device = torch.device("cuda")
+            use_bf16 = bool(torch.cuda.is_bf16_supported())
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
         elif torch.backends.mps.is_available():
             device = torch.device("mps")
+            use_bf16 = False
         else:
             device = torch.device("cpu")
+            use_bf16 = False
         world_size = 1
         global_rank = rank
         is_master = True
-        use_bf16 = False
 
     torch.manual_seed(int(flags["seed"]) + global_rank)
     shard_paths = _resolve_shard_paths(str(flags["shard"]))
@@ -493,7 +551,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     anchors_per_group = max(0, int(flags.get("anchor_shards_per_group", 0)))
     shard_group_size = max(0, int(flags.get("shard_group_size", 8)))
     batch_seqs = max(1, int(flags["batch_seqs"]))
-    global_batch = batch_seqs * world_size
+    grad_accum_steps = max(1, int(flags.get("grad_accum_steps", 1)))
+    eff_batch = batch_seqs * world_size * grad_accum_steps
 
     # Inspect shard chunk counts once (low RAM) to determine metadata & exact total LR steps
     shard_counts: dict[Path, int] = {}
@@ -573,9 +632,9 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         for grp in groups:
             grp_raw = sum(shard_counts[p] for p in grp)
             grp_pad = max(
-                global_batch, ((grp_raw + global_batch - 1) // global_batch) * global_batch
+                eff_batch, ((grp_raw + eff_batch - 1) // eff_batch) * eff_batch
             )
-            total_steps += grp_pad // global_batch
+            total_steps += grp_pad // eff_batch
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -587,6 +646,32 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         optimizer, T_max=max(1, total_steps), eta_min=lr_min
     )
 
+    ema_decay = float(flags["ema_decay"])
+    param_names = {n for n, _ in model.named_parameters()}
+    ema_params: dict[str, torch.Tensor] = {}
+    ema_step = 0
+    if not use_tpu:
+        ema_params = {
+            n: ema_state[n].to(device=device, dtype=torch.float32)
+            for n, p in model.named_parameters()
+            if p.is_floating_point() and n in ema_state
+        }
+
+    default_enc_ver = (
+        "v3.2"
+        if bool(getattr(model.config, "use_v32_obs", False))
+        else (
+            "v3.1" if bool(getattr(model.config, "use_tower_troop_obs", False)) else "v3.0"
+        )
+    )
+    out_enc_ver = (
+        src_ckpt.get("encoder_version", default_enc_ver)
+        if src_ckpt is not None
+        else first_metadata.get("encoder_version", default_enc_ver)
+    )
+    out_p = Path(flags["ckpt_out"])
+    metrics_out = str(flags.get("metrics_out") or "").strip()
+
     warmup_eps = max(0, int(flags.get("critic_warmup_epochs", 0)))
     orig_req_grad = {n: p.requires_grad for n, p in model.named_parameters()}
     last_metrics: dict[str, float] = {}
@@ -596,7 +681,24 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         shard_group_size <= 0 or shard_group_size >= len(shard_paths)
     ) and not (anchor_paths and anchors_per_group > 0)
 
+    def _collect_ema_cpu() -> dict[str, torch.Tensor]:
+        if not use_tpu:
+            return {
+                k: (
+                    ema_params[k].detach().cpu().float()
+                    if k in ema_params
+                    else v.detach().cpu().clone()
+                )
+                for k, v in model.state_dict().items()
+            }
+        cur_s = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+        return {
+            k: (ema_state[k].clone() if k in ema_state else v.clone())
+            for k, v in cur_s.items()
+        }
+
     for ep in range(1, epochs + 1):
+        ep_t0 = time.monotonic()
         critic_only = ep <= warmup_eps
         for p_name, p_param in model.named_parameters():
             if critic_only:
@@ -611,6 +713,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         ep_tile = torch.zeros((), device=device)
         ep_ceq = torch.zeros((), device=device)
         n_batches = 0
+        epoch_opt_steps = 0
 
         groups = epoch_groups_list[ep - 1]
         for grp_idx, grp in enumerate(groups):
@@ -619,7 +722,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             else:
                 grp_raw = sum(shard_counts[p] for p in grp)
                 grp_pad = max(
-                    global_batch, ((grp_raw + global_batch - 1) // global_batch) * global_batch
+                    eff_batch, ((grp_raw + eff_batch - 1) // eff_batch) * eff_batch
                 )
                 dataset = _ShardDataset(grp, target_len=grp_pad)
                 if is_single_static_group:
@@ -643,11 +746,13 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                 sampler=sampler,
                 shuffle=(sampler is None),
                 drop_last=True,
+                pin_memory=(device.type == "cuda"),
             )
 
             it = pl.MpDeviceLoader(loader, device) if use_tpu else loader
             for b_idx, batch in enumerate(it):
-                optimizer.zero_grad(set_to_none=True)
+                if (b_idx % grad_accum_steps) == 0:
+                    optimizer.zero_grad(set_to_none=True)
                 mir_aug = bool(flags["mirror_augment"]) and (((ep + b_idx) % 2) == 1)
                 loss, st = _compute_supervised_batch_loss(
                     model,
@@ -673,22 +778,50 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                     contrastive_eq_coef=float(flags.get("contrastive_eq_coef", 0.0)),
                     critic_only=critic_only,
                 )
-                loss.backward()
-                nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad],
-                    float(flags["max_grad_norm"]),
-                )
-                if use_tpu:
-                    xm.optimizer_step(optimizer)
-                else:
-                    optimizer.step()
-                scheduler.step()
+                (loss / float(grad_accum_steps)).backward()
+                if ((b_idx + 1) % grad_accum_steps) == 0:
+                    nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad],
+                        float(flags["max_grad_norm"]),
+                    )
+                    if use_tpu:
+                        xm.optimizer_step(optimizer)
+                    else:
+                        optimizer.step()
+                    scheduler.step()
+                    epoch_opt_steps += 1
+                    if not use_tpu and not critic_only:
+                        eff_decay = (
+                            min(ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
+                            if src_ckpt is None
+                            else ema_decay
+                        )
+                        with torch.no_grad():
+                            for p_name, p_param in model.named_parameters():
+                                if p_param.is_floating_point() and p_name in ema_params:
+                                    ema_params[p_name].mul_(eff_decay).add_(
+                                        p_param.detach().float(), alpha=1.0 - eff_decay
+                                    )
+                        ema_step += 1
+
                 ep_loss = ep_loss + st["loss"]
                 ep_type = ep_type + st["type_nll"]
                 ep_slot = ep_slot + st["slot_nll"]
                 ep_tile = ep_tile + st["tile_nll"]
                 ep_ceq = ep_ceq + st["ceq_loss"]
                 n_batches += 1
+
+            if not use_tpu and is_master:
+                inv_cur = 1.0 / float(max(1, n_batches))
+                print(
+                    f"[GPU-Worker] ep={ep}/{epochs} grp={grp_idx + 1}/{len(groups)} "
+                    f"loss={float(ep_loss.cpu().item()) * inv_cur:.4f} "
+                    f"type={float(ep_type.cpu().item()) * inv_cur:.4f} "
+                    f"slot={float(ep_slot.cpu().item()) * inv_cur:.4f} "
+                    f"tile={float(ep_tile.cpu().item()) * inv_cur:.4f} "
+                    f"elapsed={time.monotonic() - ep_t0:.1f}s",
+                    flush=True,
+                )
 
             del loader, sampler, it
             if not is_single_static_group:
@@ -697,6 +830,31 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
 
         if use_tpu:
             xm.mark_step()
+        if not use_tpu and critic_only:
+            with torch.no_grad():
+                for p_name, p_param in model.named_parameters():
+                    if (
+                        p_name.startswith("critic_head.")
+                        and p_param.is_floating_point()
+                        and p_name in ema_params
+                    ):
+                        ema_params[p_name].copy_(p_param.detach().float())
+        elif use_tpu and is_master:
+            ep_cur = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+            if critic_only:
+                for k, v in ep_cur.items():
+                    if k.startswith("critic_head."):
+                        ema_state[k] = v.clone()
+            elif src_ckpt is None and ep == warmup_eps + 1:
+                ema_state = {k: v.clone() for k, v in ep_cur.items()}
+            else:
+                eff_ep_decay = ema_decay ** max(1, epoch_opt_steps)
+                for k, v in ep_cur.items():
+                    if k in param_names and v.is_floating_point() and k in ema_state:
+                        ema_state[k] = eff_ep_decay * ema_state[k] + (1.0 - eff_ep_decay) * v
+                    else:
+                        ema_state[k] = v.clone()
+
         inv_n = 1.0 / float(max(1, n_batches))
         last_metrics = {
             "epoch": float(ep),
@@ -710,13 +868,26 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         }
         history.append(dict(last_metrics))
         if is_master:
+            tag = "TPU-Worker" if use_tpu else "GPU-Worker"
             print(
-                f"[TPU-Worker] ep={ep}/{epochs} loss={last_metrics['loss']:.4f} "
+                f"[{tag}] ep={ep}/{epochs} loss={last_metrics['loss']:.4f} "
                 f"type={last_metrics['type_nll']:.4f} slot={last_metrics['slot_nll']:.4f} "
                 f"tile={last_metrics['tile_nll']:.4f} ceq={last_metrics['ceq_loss']:.4f} "
                 f"lr={last_metrics['lr']:.2e}",
                 flush=True,
             )
+            if not use_tpu:
+                _save_checkpoint(
+                    out_path=out_p,
+                    metrics_out=metrics_out,
+                    model=model,
+                    ema_state_cpu=_collect_ema_cpu(),
+                    out_model_config=out_model_config,
+                    card_stats_matrix=card_stats_matrix,
+                    out_enc_ver=out_enc_ver,
+                    last_metrics=last_metrics,
+                    history=history,
+                )
 
     for p_name, p_param in model.named_parameters():
         p_param.requires_grad_(orig_req_grad[p_name])
@@ -726,43 +897,17 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         xm.mark_step()
         xm.rendezvous("before_save")
     if is_master:
-        cur_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
-        ema_decay = float(flags["ema_decay"])
-        new_ema: dict[str, torch.Tensor] = {}
-        for k, v_cur in cur_state.items():
-            if k in ema_state and v_cur.is_floating_point():
-                new_ema[k] = ema_decay * ema_state[k] + (1.0 - ema_decay) * v_cur
-            else:
-                new_ema[k] = v_cur.clone()
-        default_enc_ver = (
-            "v3.2"
-            if bool(getattr(model.config, "use_v32_obs", False))
-            else (
-                "v3.1" if bool(getattr(model.config, "use_tower_troop_obs", False)) else "v3.0"
-            )
+        _save_checkpoint(
+            out_path=out_p,
+            metrics_out=metrics_out,
+            model=model,
+            ema_state_cpu=_collect_ema_cpu(),
+            out_model_config=out_model_config,
+            card_stats_matrix=card_stats_matrix,
+            out_enc_ver=out_enc_ver,
+            last_metrics=last_metrics,
+            history=history,
         )
-        out_enc_ver = (
-            src_ckpt.get("encoder_version", default_enc_ver)
-            if src_ckpt is not None
-            else first_metadata.get("encoder_version", default_enc_ver)
-        )
-        out_payload = {
-            "model_state": cur_state,
-            "ema_model_state": new_ema,
-            "model_config": out_model_config,
-            "card_stats_matrix": card_stats_matrix,
-            "encoder_version": out_enc_ver,
-            "metrics": last_metrics,
-            "history": history,
-        }
-        out_p = Path(flags["ckpt_out"])
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(out_payload, out_p)
-        metrics_out = str(flags.get("metrics_out") or "").strip()
-        if metrics_out:
-            mp = Path(metrics_out)
-            mp.parent.mkdir(parents=True, exist_ok=True)
-            mp.write_text(json.dumps({"history": history, "last": last_metrics}, indent=2))
     if use_tpu:
         assert xm is not None
         xm.rendezvous("after_save")
@@ -781,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--metrics-out", default="")
     parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-seqs", type=int, default=16)
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--lr-end", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -829,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         "metrics_out": str(args.metrics_out),
         "epochs": int(args.epochs),
         "batch_seqs": int(args.batch_seqs),
+        "grad_accum_steps": int(args.grad_accum_steps),
         "lr": float(args.lr),
         "lr_end": float(args.lr_end),
         "weight_decay": float(args.weight_decay),

@@ -260,6 +260,8 @@ def build_worker_command(
         str(int(worker_cfg.get("epochs", 4))),
         "--batch-seqs",
         str(int(worker_cfg.get("batch_seqs", 16))),
+        "--grad-accum-steps",
+        str(int(worker_cfg.get("grad_accum_steps", 1))),
         "--lr",
         str(float(worker_cfg.get("lr", 3.0e-4))),
         "--lr-end",
@@ -410,6 +412,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-hf", action="store_true")
     parser.add_argument("--use-tpu", type=int, default=-1)
+    parser.add_argument("--batch-seqs", type=int, default=0)
+    parser.add_argument("--grad-accum-steps", type=int, default=0)
+    parser.add_argument("--shard-group-size", type=int, default=-1)
+    parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args(argv)
 
     is_kaggle = Path("/kaggle").is_dir()
@@ -446,6 +452,14 @@ def main(argv: list[str] | None = None) -> int:
     worker_cfg = dict(cfg.get("worker") or {})
     if args.use_tpu in (0, 1):
         worker_cfg["use_tpu"] = bool(args.use_tpu)
+    if args.batch_seqs > 0:
+        worker_cfg["batch_seqs"] = int(args.batch_seqs)
+    if args.grad_accum_steps > 0:
+        worker_cfg["grad_accum_steps"] = int(args.grad_accum_steps)
+    if args.shard_group_size >= 0:
+        worker_cfg["shard_group_size"] = int(args.shard_group_size)
+    if args.epochs > 0:
+        worker_cfg["epochs"] = int(args.epochs)
     model_cfg = dict(cfg.get("model") or {})
     stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
 
