@@ -416,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--grad-accum-steps", type=int, default=0)
     parser.add_argument("--shard-group-size", type=int, default=-1)
     parser.add_argument("--epochs", type=int, default=0)
+    parser.add_argument("--critic-warmup-epochs", type=int, default=-1)
     args = parser.parse_args(argv)
 
     is_kaggle = Path("/kaggle").is_dir()
@@ -460,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["shard_group_size"] = int(args.shard_group_size)
     if args.epochs > 0:
         worker_cfg["epochs"] = int(args.epochs)
+    if args.critic_warmup_epochs >= 0:
+        worker_cfg["critic_warmup_epochs"] = int(args.critic_warmup_epochs)
     model_cfg = dict(cfg.get("model") or {})
     stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
 
@@ -579,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
     env["PYTHONUNBUFFERED"] = "1"
     if worker_cfg.get("use_tpu", True):
         env.setdefault("PJRT_DEVICE", "TPU")
+    else:
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     _run(cmd, cwd=workdir, env=env)
 
     if not args.no_hf and repo_id and hf_token:

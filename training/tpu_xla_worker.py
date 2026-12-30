@@ -622,6 +622,15 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         init_ckpt = torch.load(init_ckpt_arg, map_location="cpu", weights_only=False)
 
     src_ckpt = ckpt_in if ckpt_in is not None else init_ckpt
+    prev_history = (
+        [dict(h) for h in ckpt_in.get("history", []) if isinstance(h, dict)]
+        if ckpt_in is not None
+        else []
+    )
+    actor_from_scratch = (src_ckpt is None) or (
+        bool(prev_history)
+        and all(float(h.get("critic_only", 0.0)) >= 0.5 for h in prev_history)
+    )
     if src_ckpt is not None:
         raw_mcfg = src_ckpt["model_config"]
         if ckpt_in is not None:
@@ -728,7 +737,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     warmup_eps = max(0, int(flags.get("critic_warmup_epochs", 0)))
     orig_req_grad = {n: p.requires_grad for n, p in model.named_parameters()}
     last_metrics: dict[str, float] = {}
-    history: list[dict[str, float]] = []
+    history: list[dict[str, float]] = list(prev_history)
     single_group_cache: _ShardDataset | None = None
     is_single_static_group = (
         shard_group_size <= 0 or shard_group_size >= len(shard_paths)
@@ -883,7 +892,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                         if not use_tpu and not critic_only and step_applied:
                             eff_decay = (
                                 min(ema_decay, (1.0 + ema_step) / (10.0 + ema_step))
-                                if src_ckpt is None
+                                if actor_from_scratch
                                 else ema_decay
                             )
                             with torch.no_grad():
@@ -938,7 +947,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                 for k, v in ep_cur.items():
                     if k.startswith("critic_head."):
                         ema_state[k] = v.clone()
-            elif src_ckpt is None and ep == warmup_eps + 1:
+            elif actor_from_scratch and ep == warmup_eps + 1:
                 ema_state = {k: v.clone() for k, v in ep_cur.items()}
             else:
                 eff_ep_decay = ema_decay ** max(1, epoch_opt_steps)
