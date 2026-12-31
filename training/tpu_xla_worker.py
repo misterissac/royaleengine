@@ -669,6 +669,13 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             model.config.to_dict() if hasattr(model.config, "to_dict") else dict(raw_mcfg)
         )
 
+    if (
+        bool(flags.get("grad_checkpoint", False))
+        and hasattr(model, "config")
+        and hasattr(model.config, "grad_checkpoint_blocks")
+    ):
+        model.config.grad_checkpoint_blocks = True
+
     epochs = max(1, int(flags["epochs"]))
     epoch_groups_list: list[list[list[Path]]] = [
         _build_epoch_groups(
@@ -704,7 +711,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         major, minor = torch.cuda.get_device_capability(device)
         print(
             f"[GPU-Worker] device={torch.cuda.get_device_name(device)} cap={major}.{minor} "
-            f"amp={amp_dtype} batch={batch_seqs} accum={grad_accum_steps}",
+            f"amp={amp_dtype} batch={batch_seqs} accum={grad_accum_steps} "
+            f"grad_ckpt={bool(flags.get('grad_checkpoint', False))}",
             flush=True,
         )
 
@@ -1082,6 +1090,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-grad-norm", type=float, default=2.0)
     parser.add_argument("--mirror-augment", type=int, default=1)
     parser.add_argument("--use-tpu", type=int, default=1)
+    parser.add_argument("--grad-checkpoint", type=int, default=0)
     parser.add_argument("--hf-upload-repo", default="")
     parser.add_argument("--hf-upload-prefix", default="")
     parser.add_argument("--seed", type=int, default=42)
@@ -1133,6 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_grad_norm": float(args.max_grad_norm),
         "mirror_augment": bool(args.mirror_augment),
         "use_tpu": use_tpu,
+        "grad_checkpoint": bool(args.grad_checkpoint),
         "hf_upload_repo": str(args.hf_upload_repo),
         "hf_upload_prefix": str(args.hf_upload_prefix),
         "seed": int(args.seed),
