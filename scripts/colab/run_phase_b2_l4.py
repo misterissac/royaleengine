@@ -94,6 +94,13 @@ def _setup_secrets_and_assets(repo_id: str, *, need_sim: bool) -> tuple[str, str
     if os.environ.get("KAGGLE_API_TOKEN"):
         _run([sys.executable, "-m", "pip", "install", "-q", "-U", "kaggle"], cwd=WORKDIR)
 
+    uploaded_kaggle = Path("/content/kaggle.json")
+    if uploaded_kaggle.is_file():
+        dst_kaggle = Path("/root/.kaggle/kaggle.json")
+        dst_kaggle.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(uploaded_kaggle, dst_kaggle)
+        os.chmod(dst_kaggle, 0o600)
+
     has_kaggle = (
         bool(os.environ.get("KAGGLE_API_TOKEN"))
         or (Path.home() / ".kaggle" / "kaggle.json").is_file()
