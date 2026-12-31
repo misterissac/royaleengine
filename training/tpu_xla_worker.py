@@ -584,23 +584,35 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     grad_accum_steps = max(1, int(flags.get("grad_accum_steps", 1)))
     eff_batch = batch_seqs * world_size * grad_accum_steps
 
-    # On TPU we scan all shards so 8 cores agree on exact LR steps; on GPU/CPU scan 1 shard.
+    # On TPU we scan all shards so 8 cores agree on exact LR steps; on GPU/CPU sample [0] and [1].
     shard_counts: dict[Path, int] = {}
     first_metadata: dict[str, Any] = {}
     if (not use_tpu) and len(shard_paths) > 1:
         sh0 = _load_shard_file(shard_paths[0])
         if isinstance(sh0.get("metadata"), dict):
             first_metadata = dict(sh0["metadata"])
-        est_n = int(sh0["actions"].shape[0])
+        shard_counts[shard_paths[0]] = int(sh0["actions"].shape[0])
         del sh0
-        for p in shard_paths:
+        sh1 = _load_shard_file(shard_paths[1])
+        est_n = int(sh1["actions"].shape[0])
+        del sh1
+        for p in shard_paths[1:]:
             shard_counts[p] = est_n
         if anchor_paths:
             anc0 = _load_shard_file(anchor_paths[0])
-            anc_n = int(anc0["actions"].shape[0])
+            shard_counts[anchor_paths[0]] = int(anc0["actions"].shape[0])
             del anc0
-            for p in anchor_paths:
-                shard_counts[p] = anc_n
+            if len(anchor_paths) > 2:
+                anc1 = _load_shard_file(anchor_paths[1])
+                anc_n = int(anc1["actions"].shape[0])
+                del anc1
+                for p in anchor_paths[1:]:
+                    shard_counts[p] = anc_n
+            else:
+                for p in anchor_paths[1:]:
+                    anc = _load_shard_file(p)
+                    shard_counts[p] = int(anc["actions"].shape[0])
+                    del anc
     else:
         for p in shard_paths + anchor_paths:
             if p in shard_counts:

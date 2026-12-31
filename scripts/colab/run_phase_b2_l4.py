@@ -405,44 +405,64 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== {args.stage} metrics.json ===", flush=True)
             print(metrics_p.read_text(encoding="utf-8"), flush=True)
 
-        verify_code = (
-            "from pathlib import Path; import numpy as np, torch; "
-            "from features.mirror import mirror_actions_torch, mirror_dict_torch; "
-            "from models import build_model_from_config; "
-            "from training.tpu_xla_worker import ("
-            "_ACTOR_SHARD_KEYS, _INT64_ID_KEYS, _load_shard_file); "
-            f"ckpt_p = Path({str(out_dir / 'latest.pt')!r}); "
-            "ck = torch.load(ckpt_p, map_location='cpu', weights_only=False); "
-            "ms, es = ck['model_state'], ck['ema_model_state']; "
-            "diffs = [float((ms[k].float() - es[k].float()).abs().mean()) "
-            "for k in ms if k in es and ms[k].is_floating_point()]; "
-            "max_diff = max(diffs) if diffs else 0.0; "
-            "mean_diff = float(np.mean(diffs)) if diffs else 0.0; "
-            "print(f'EMA vs model_state mean_abs_diff={mean_diff:.6f} max={max_diff:.6f} "
-            "tensors={len(diffs)}'); "
-            f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*')); "
-            "sh = _load_shard_file(shards[0]); "
-            "obs = {}; "
-            "for k in _ACTOR_SHARD_KEYS:\n"
-            "  if k in sh:\n"
-            "    t = torch.as_tensor(sh[k][:2, :4]); "
-            "    t = t.long() if k in _INT64_ID_KEYS else "
-            "(t.float() if t.dtype == torch.float16 else t); "
-            "    obs[k] = t.transpose(0, 1).contiguous(); "
-            "dones = torch.as_tensor(sh['dones'][:2, :4]).float().transpose(0, 1).contiguous(); "
-            "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32); "
-            "m = build_model_from_config(csm, ck['model_config'], es).eval(); "
-            "with torch.no_grad():\n"
-            "  hx = m.init_hidden(2, torch.device('cpu')); "
-            "  d1, v1, _, _ = m.forward_sequence(obs, hx, dones); "
-            "  d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones); "
-            "  p1 = m.action_head.flat_log_probs(d1).exp(); "
-            "  p2 = m.action_head.flat_log_probs(d2).exp(); "
-            "  idx = torch.arange(p1.shape[-1], dtype=torch.long); "
-            "  perm = mirror_actions_torch(idx); "
-            "  tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean()); "
-            "  vd = float((v1 - v2).abs().max()); "
-            "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f}')"
+        verify_code = "\n".join(
+            [
+                "from pathlib import Path",
+                "import numpy as np",
+                "import torch",
+                "from features.mirror import mirror_actions_torch, mirror_dict_torch",
+                "from models import build_model_from_config",
+                (
+                    "from training.tpu_xla_worker import "
+                    "(_ACTOR_SHARD_KEYS, _INT64_ID_KEYS, _load_shard_file)"
+                ),
+                f"ckpt_p = Path({str(out_dir / 'latest.pt')!r})",
+                "ck = torch.load(ckpt_p, map_location='cpu', weights_only=False)",
+                "print(",
+                "    'Verified ckpt:',",
+                "    'encoder_version=' + str(ck.get('encoder_version')),",
+                (
+                    "    'grad_checkpoint_blocks=' + "
+                    "str(bool(ck.get('model_config', {}).get('grad_checkpoint_blocks', False))),"
+                ),
+                ")",
+                "ms, es = ck['model_state'], ck['ema_model_state']",
+                (
+                    "diffs = [float((ms[k].float() - es[k].float()).abs().mean()) "
+                    "for k in ms if k in es and ms[k].is_floating_point()]"
+                ),
+                "max_diff = max(diffs) if diffs else 0.0",
+                "mean_diff = float(np.mean(diffs)) if diffs else 0.0",
+                (
+                    "print(f'EMA vs model_state mean_abs_diff={mean_diff:.6f} "
+                    "max={max_diff:.6f} tensors={len(diffs)}')"
+                ),
+                f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*'))",
+                "sh = _load_shard_file(shards[0])",
+                "obs = {}",
+                "for k in _ACTOR_SHARD_KEYS:",
+                "    if k in sh:",
+                "        t = torch.as_tensor(sh[k][:2, :4])",
+                (
+                    "        t = t.long() if k in _INT64_ID_KEYS else "
+                    "(t.float() if t.dtype == torch.float16 else t)"
+                ),
+                "        obs[k] = t.transpose(0, 1).contiguous()",
+                "dones = torch.as_tensor(sh['dones'][:2, :4]).float().transpose(0, 1).contiguous()",
+                "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32)",
+                "m = build_model_from_config(csm, ck['model_config'], es).eval()",
+                "with torch.no_grad():",
+                "    hx = m.init_hidden(2, torch.device('cpu'))",
+                "    d1, v1, _, _ = m.forward_sequence(obs, hx, dones)",
+                "    d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones)",
+                "    p1 = m.action_head.flat_log_probs(d1).exp()",
+                "    p2 = m.action_head.flat_log_probs(d2).exp()",
+                "    idx = torch.arange(p1.shape[-1], dtype=torch.long)",
+                "    perm = mirror_actions_torch(idx)",
+                "    tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean())",
+                "    vd = float((v1 - v2).abs().max())",
+                "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f}')",
+            ]
         )
         _run([sys.executable, "-c", verify_code], cwd=WORKDIR)
         _check_hf(hf_repo, hf_token)

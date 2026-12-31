@@ -423,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--grad-checkpoint", type=int, default=-1)
     args = parser.parse_args(argv)
 
-    is_kaggle = Path("/kaggle").is_dir()
+    is_kaggle = Path("/kaggle/working").is_dir()
     hf_token = ""
     hf_repo_id = ""
     if not args.no_hf:
