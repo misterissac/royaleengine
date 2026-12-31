@@ -417,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shard-group-size", type=int, default=-1)
     parser.add_argument("--epochs", type=int, default=0)
     parser.add_argument("--critic-warmup-epochs", type=int, default=-1)
+    parser.add_argument("--lr", type=float, default=0.0)
     args = parser.parse_args(argv)
 
     is_kaggle = Path("/kaggle").is_dir()
@@ -463,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["epochs"] = int(args.epochs)
     if args.critic_warmup_epochs >= 0:
         worker_cfg["critic_warmup_epochs"] = int(args.critic_warmup_epochs)
+    if args.lr > 0.0:
+        worker_cfg["lr"] = float(args.lr)
     model_cfg = dict(cfg.get("model") or {})
     stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
 

@@ -278,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("ROYALE_TRAIN_CRITIC_WARMUP", "-1")),
     )
+    parser.add_argument(
+        "--train-lr",
+        type=float,
+        default=float(os.environ.get("ROYALE_TRAIN_LR", "0")),
+    )
     parser.add_argument("--ghost-max-matches", type=int, default=1000)
     parser.add_argument("--ghost-max-episodes", type=int, default=3500)
     parser.add_argument("--ghost-matches-per-shard", type=int, default=50)
@@ -377,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--epochs", str(args.train_epochs)])
         if args.train_critic_warmup >= 0:
             cmd.extend(["--critic-warmup-epochs", str(args.train_critic_warmup)])
+        if args.train_lr > 0.0:
+            cmd.extend(["--lr", str(args.train_lr)])
         _run(cmd, cwd=WORKDIR)
 
         metrics_p = out_dir / "metrics.json"
