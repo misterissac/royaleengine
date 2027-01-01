@@ -305,6 +305,11 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("ROYALE_TRAIN_GRAD_CHECKPOINT", "0")),
     )
     parser.add_argument(
+        "--train-ema-decay",
+        type=float,
+        default=float(os.environ.get("ROYALE_TRAIN_EMA_DECAY", "0")),
+    )
+    parser.add_argument(
         "--ghost-max-matches",
         type=int,
         default=int(os.environ.get("ROYALE_GHOST_MAX_MATCHES", "1000")),
@@ -434,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--lr-end", str(args.train_lr_end)])
         if args.train_grad_checkpoint > 0:
             cmd.extend(["--grad-checkpoint", "1"])
+        if args.train_ema_decay > 0.0:
+            cmd.extend(["--ema-decay", str(args.train_ema_decay)])
         _run(cmd, cwd=WORKDIR)
 
         metrics_p = out_dir / "metrics.json"
@@ -476,61 +483,82 @@ def main(argv: list[str] | None = None) -> int:
                 f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*'))",
                 "sh = _load_shard_file(shards[1 if len(shards) > 1 else 0])",
                 "keep = _non_stall_chunk_mask(sh)",
-                "k_idx = torch.nonzero(keep, as_tuple=False).squeeze(1)[:8]",
-                "obs = {}",
-                "for k in _ACTOR_SHARD_KEYS:",
-                "    if k in sh:",
-                "        t = torch.as_tensor(sh[k])[k_idx, :32]",
+                "gs_all = torch.as_tensor(sh['global_scalars']).float()",
+                "val_all = torch.as_tensor(sh['valid']).bool()",
+                "tm_all = torch.as_tensor(sh['type_mask']).bool()",
+                "pend_all = gs_all[..., 33:49:4].sum(dim=-1)",
                 (
-                    "        t = t.long() if k in _INT64_ID_KEYS else "
-                    "(t.float() if t.dtype == torch.float16 else t)"
+                    "hi_any = (keep[:, None] & val_all & tm_all[..., 0] & tm_all[..., 1] "
+                    "& (gs_all[..., 7] >= 0.985) & (pend_all < 0.5)).any(dim=1)"
                 ),
-                "        obs[k] = t.transpose(0, 1).contiguous()",
+                "hi_idx = torch.nonzero(hi_any, as_tuple=False).squeeze(1)[:8]",
                 (
-                    "dones = torch.as_tensor(sh['dones'])[k_idx, :32]"
-                    ".float().transpose(0, 1).contiguous()"
+                    "k_idx = hi_idx if int(hi_idx.numel()) > 0 "
+                    "else torch.nonzero(keep, as_tuple=False).squeeze(1)[:8]"
                 ),
-                (
-                    "val = torch.as_tensor(sh['valid'])[k_idx, :32]"
-                    ".bool().transpose(0, 1).contiguous()"
-                ),
-                (
-                    "acts = torch.as_tensor(sh['actions'])[k_idx, :32]"
-                    ".long().transpose(0, 1).contiguous()"
-                ),
-                "n_b = int(k_idx.shape[0])",
+                "st_idx = torch.nonzero(~keep, as_tuple=False).squeeze(1)[:4]",
                 "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32)",
                 "m = build_model_from_config(csm, ck['model_config'], es)",
                 "m.load_state_dict_compat(es, zero_init_new_branches=False)",
                 "m.eval()",
-                "with torch.no_grad():",
-                "    hx = m.init_hidden(n_b, torch.device('cpu'))",
-                "    d1, v1, _, _ = m.forward_sequence(obs, hx, dones)",
-                "    d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones)",
-                "    p1 = m.action_head.flat_log_probs(d1).exp()",
-                "    p2 = m.action_head.flat_log_probs(d2).exp()",
-                "    idx = torch.arange(p1.shape[-1], dtype=torch.long)",
-                "    perm = mirror_actions_torch(idx)",
-                "    tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean())",
-                "    vd = float((v1 - v2).abs().max())",
-                "    lp_t, _, _ = m.action_head._log_probs(d1)",
-                "    p_pl = lp_t[:, 1].exp().reshape(32, n_b)",
-                "    g_a = m.action_head.greedy(d1).reshape(32, n_b)",
-                "    tm_p = obs['type_mask'][:, :, 1] & val",
-                "    g_pl = (g_a >= 1) & (g_a < 2305) & tm_p",
-                "    is_pl = (acts >= 1) & (acts < 2305) & tm_p",
-                "    rec_pl = float((g_pl & is_pl).sum()) / float(max(1, int(is_pl.sum())))",
-                "    a10 = (obs['global_scalars'][:, :, 9] >= 0.98) & tm_p",
+                "def _eval_chunks(idx_t):",
+                "    obs = {}",
+                "    for k in _ACTOR_SHARD_KEYS:",
+                "        if k in sh:",
+                "            t = torch.as_tensor(sh[k])[idx_t, :32]",
                 (
-                    "    p10_mean = float(p_pl[a10].mean()) if a10.any() else 0.0"
+                    "            t = t.long() if k in _INT64_ID_KEYS else "
+                    "(t.float() if t.dtype == torch.float16 else t)"
+                ),
+                "            obs[k] = t.transpose(0, 1).contiguous()",
+                (
+                    "    dones = torch.as_tensor(sh['dones'])[idx_t, :32]"
+                    ".float().transpose(0, 1).contiguous()"
                 ),
                 (
-                    "    g10 = int((g_pl & a10).sum())"
+                    "    val = torch.as_tensor(sh['valid'])[idx_t, :32]"
+                    ".bool().transpose(0, 1).contiguous()"
                 ),
+                (
+                    "    acts = torch.as_tensor(sh['actions'])[idx_t, :32]"
+                    ".long().transpose(0, 1).contiguous()"
+                ),
+                "    n_b = int(idx_t.shape[0])",
+                "    with torch.no_grad():",
+                "        hx = m.init_hidden(n_b, torch.device('cpu'))",
+                "        d1, v1, _, _ = m.forward_sequence(obs, hx, dones)",
+                "        d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones)",
+                "        p1 = m.action_head.flat_log_probs(d1).exp()",
+                "        p2 = m.action_head.flat_log_probs(d2).exp()",
+                "        idx = torch.arange(p1.shape[-1], dtype=torch.long)",
+                "        perm = mirror_actions_torch(idx)",
+                "        tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean())",
+                "        vd = float((v1 - v2).abs().max())",
+                "        lp_t, _, _ = m.action_head._log_probs(d1)",
+                "        p_pl = lp_t[:, 1].exp().reshape(32, n_b)",
+                "        g_a = m.action_head.greedy(d1).reshape(32, n_b)",
+                "        tm_p = obs['type_mask'][:, :, 1] & val",
+                "        g_pl = (g_a >= 1) & (g_a < 2305) & tm_p",
+                "        is_pl = (acts >= 1) & (acts < 2305) & tm_p",
+                "        rec_pl = float((g_pl & is_pl).sum()) / float(max(1, int(is_pl.sum())))",
+                "        p_c = obs['global_scalars'][:, :, 33:49:4].sum(dim=-1) < 0.5",
+                (
+                    "        a10 = ((obs['global_scalars'][:, :, 7] >= 0.985) "
+                    "& p_c & tm_p & obs['type_mask'][:, :, 0])"
+                ),
+                "        p10_mean = float(p_pl[a10].mean()) if a10.any() else 0.0",
+                "        g10 = int((g_pl & a10).sum())",
+                "        return tv, vd, rec_pl, g10, int(a10.sum()), p10_mean",
+                "tv, vd, rec_pl, g10, n10, p10_mean = _eval_chunks(k_idx)",
+                "if int(st_idx.numel()) > 0:",
+                "    _, _, _, sg10, sn10, sp10_mean = _eval_chunks(st_idx)",
+                "else:",
+                "    sg10, sn10, sp10_mean = 0, 0, 0.0",
                 (
                     "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f} "
-                    "play_recall={rec_pl:.3f} at10_gplay={g10}/{int(a10.sum())} "
-                    "p10_mean={p10_mean:.3f}')"
+                    "play_recall={rec_pl:.3f} at10_clean_gplay={g10}/{n10} "
+                    "p10_clean_mean={p10_mean:.3f} at10_stall_gplay={sg10}/{sn10} "
+                    "p10_stall_mean={sp10_mean:.3f}')"
                 ),
             ]
         )

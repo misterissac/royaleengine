@@ -1210,3 +1210,205 @@ def test_tpu_worker_filter_stall_chunks_and_fallback() -> None:
     all_stall["global_scalars"] = torch.ones((n_seq, seq_t, GLOBAL_SCALAR_DIM))
     ds_fallback = _ShardDataset(all_stall, filter_stall_chunks=True)
     assert ds_fallback.raw_len == n_seq
+
+
+def test_tpu_worker_high_elixir_anti_stall_margin_and_wait_mask() -> None:
+    from models import build_model_from_config
+    from scripts.kaggle_tpu_kernel.train_tpu_v32_offline import build_worker_command
+
+    _, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    dummy_mat = stats.build_vocab_matrix(["Empty", "HogRider", "Earthquake", "Cannon"])
+    cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model = build_model_from_config(dummy_mat, cfg)
+    model.train()
+
+    bsz, seq_t = 2, 16
+    gs = torch.zeros((bsz, seq_t, GLOBAL_SCALAR_DIM), dtype=torch.float32)
+    gs[0, :, 7] = 1.0  # raw_elx == 10.0, pend == 0
+    gs[1, :, 7] = 0.5  # raw_elx == 5.0, pend == 0
+    type_mask = torch.zeros((bsz, seq_t, 4), dtype=torch.bool)
+    type_mask[:, :, 0] = True  # ACTION_WAIT
+    type_mask[:, :, 1] = True  # ACTION_PLAY_CARD
+    actions = torch.zeros((bsz, seq_t), dtype=torch.long)  # all ACTION_WAIT
+
+    batch = {
+        "grid_base": torch.zeros((bsz, seq_t, GRID_BASE_CHANNELS, 32, 18), dtype=torch.float32),
+        "grid_friendly_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
+        "grid_enemy_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
+        "global_scalars": gs,
+        "hand_meta": torch.zeros((bsz, seq_t, 4, HAND_META_DIM), dtype=torch.float32),
+        "hand_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "next_id": torch.zeros((bsz, seq_t), dtype=torch.long),
+        "queue_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "ability_champ_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "enemy_seen_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "enemy_seen_meta": torch.zeros((bsz, seq_t, 8, ENEMY_SEEN_META_DIM), dtype=torch.float32),
+        "self_cycle_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "self_cycle_meta": torch.zeros((bsz, seq_t, 8, SELF_CYCLE_META_DIM), dtype=torch.float32),
+        "tower_archetype_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "tower_spec_stats": torch.zeros((bsz, seq_t, 2, TOWER_SPEC_STAT_DIM), dtype=torch.float32),
+        "tower_princess_dyn": torch.zeros(
+            (bsz, seq_t, 4, TOWER_PRINCESS_DYN_DIM), dtype=torch.float32
+        ),
+        "tower_king_dyn": torch.zeros((bsz, seq_t, 2, TOWER_KING_DYN_DIM), dtype=torch.float32),
+        "tower_spatial": torch.zeros(
+            (bsz, seq_t, TOWER_SPATIAL_CHANNELS, 32, 18), dtype=torch.float32
+        ),
+        "grid_v32": torch.zeros((bsz, seq_t, GRID_V32_CHANNELS, 32, 18), dtype=torch.float32),
+        "entity_ids": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_mask": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.bool),
+        "entity_pos": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32, 2), dtype=torch.float32),
+        "entity_dir": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_DIR_DIM), dtype=torch.float32
+        ),
+        "entity_feats": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_INV_FEAT_DIM), dtype=torch.float32
+        ),
+        "entity_state_ids": torch.zeros((bsz, seq_t, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_buff_ids": torch.zeros(
+            (bsz, seq_t, MAX_ENTITY_TOKENS_V32, ENTITY_BUFF_SLOTS), dtype=torch.long
+        ),
+        "enemy_play_ids": torch.zeros((bsz, seq_t, ENEMY_PLAY_ROWS), dtype=torch.long),
+        "enemy_play_meta": torch.zeros(
+            (bsz, seq_t, ENEMY_PLAY_ROWS, ENEMY_PLAY_META_DIM), dtype=torch.float32
+        ),
+        "priv_scalars": torch.zeros((bsz, seq_t, PRIV_SCALAR_DIM), dtype=torch.float32),
+        "priv_hand_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "priv_next_id": torch.zeros((bsz, seq_t), dtype=torch.long),
+        "priv_queue_ids": torch.zeros((bsz, seq_t, 4), dtype=torch.long),
+        "priv_deck_ids": torch.zeros((bsz, seq_t, 8), dtype=torch.long),
+        "priv_ability_ids": torch.zeros((bsz, seq_t, 2), dtype=torch.long),
+        "type_mask": type_mask,
+        "slot_mask": torch.ones((bsz, seq_t, 4), dtype=torch.bool),
+        "tile_mask": torch.ones((bsz, seq_t, 4, NUM_TILES), dtype=torch.bool),
+        "actions": actions,
+        "dones": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "valid": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "returns": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "phi_hp": torch.zeros((bsz, seq_t), dtype=torch.float32),
+        "outcomes": torch.full((bsz, seq_t), 0.5, dtype=torch.float32),
+        "sample_weight": torch.ones((bsz, seq_t), dtype=torch.float32),
+        "value_mask": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "priv_valid": torch.ones((bsz, seq_t), dtype=torch.bool),
+        "is_spell_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "is_eq_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "is_wincon_bldg_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+        "is_ability_play": torch.zeros((bsz, seq_t), dtype=torch.bool),
+    }
+
+    # 1. With high_elixir_wait_weight=0.0 & margin=0.0 on only hi_clean frames, type_nll == 0.0
+    batch_hi_only = dict(batch)
+    gs_hi = gs.clone()
+    gs_hi[:, :, 7] = 1.0
+    batch_hi_only["global_scalars"] = gs_hi
+    _, st0 = _compute_supervised_batch_loss(
+        model,
+        batch_hi_only,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        burn_in=4,
+        type_loss_weight=1.0,
+        slot_loss_weight=1.0,
+        tile_loss_weight=1.0,
+        value_coef=0.0,
+        v_obs_coef=0.0,
+        p_win_coef=0.0,
+        type_play_pos_weight=1.5,
+        slot_label_smoothing=0.0,
+        spell_weight=1.0,
+        eq_weight=1.0,
+        wb_weight=1.0,
+        ability_weight=1.0,
+        mirror_augment=False,
+        high_elixir_wait_weight=0.0,
+        high_elixir_play_margin_coef=0.0,
+    )
+    assert float(st0["type_nll"].item()) == 0.0
+
+    # 2. Training with hi_margin_coef=0.5 pushes raw_elx=1.0->PLAY while raw_elx=0.5->WAIT
+    _, st_init = _compute_supervised_batch_loss(
+        model,
+        batch,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        burn_in=4,
+        type_loss_weight=1.0,
+        slot_loss_weight=1.0,
+        tile_loss_weight=1.0,
+        value_coef=0.0,
+        v_obs_coef=0.0,
+        p_win_coef=0.0,
+        type_play_pos_weight=1.5,
+        slot_label_smoothing=0.0,
+        spell_weight=1.0,
+        eq_weight=1.0,
+        wb_weight=1.0,
+        ability_weight=1.0,
+        mirror_augment=False,
+        high_elixir_wait_weight=0.0,
+        high_elixir_play_min_elixir=0.985,
+        high_elixir_play_margin=1.5,
+        high_elixir_play_margin_coef=0.5,
+    )
+    assert float(st_init["hi_margin"].item()) > 0.0
+
+    opt = torch.optim.Adam(model.parameters(), lr=3e-3)
+    for _ in range(15):
+        opt.zero_grad()
+        loss_s, _ = _compute_supervised_batch_loss(
+            model,
+            batch,
+            device=torch.device("cpu"),
+            use_bf16=False,
+            burn_in=4,
+            type_loss_weight=1.0,
+            slot_loss_weight=1.0,
+            tile_loss_weight=1.0,
+            value_coef=0.0,
+            v_obs_coef=0.0,
+            p_win_coef=0.0,
+            type_play_pos_weight=1.5,
+            slot_label_smoothing=0.0,
+            spell_weight=1.0,
+            eq_weight=1.0,
+            wb_weight=1.0,
+            ability_weight=1.0,
+            mirror_augment=False,
+            high_elixir_wait_weight=0.0,
+            high_elixir_play_min_elixir=0.985,
+            high_elixir_play_margin=1.5,
+            high_elixir_play_margin_coef=0.5,
+        )
+        loss_s.backward()
+        opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        seq_obs = {
+            k: v.transpose(0, 1).contiguous()
+            for k, v in batch.items()
+            if torch.is_tensor(v) and v.ndim >= 2
+        }
+        dones = batch["dones"].transpose(0, 1).float().contiguous()
+        dist_after, _, _, _ = model.forward_sequence(
+            seq_obs, model.init_hidden(bsz, torch.device("cpu")), dones, include_critic_full=False
+        )
+        gaps = (
+            dist_after.type_logits[:, ACTION_PLAY_CARD]
+            - dist_after.type_logits[:, ACTION_WAIT]
+        ).reshape(seq_t, bsz)
+    assert float(gaps[4:, 0].mean().item()) > 0.5
+    assert float(gaps[4:, 1].mean().item()) < 0.0
+
+    cmd = build_worker_command(
+        python_exe=sys.executable,
+        shard_dir=Path("/tmp/shards"),
+        ckpt_in="none",
+        ckpt_out=Path("/tmp/out.pt"),
+        model_config_json=Path("/tmp/m.json"),
+        metrics_out=Path("/tmp/metrics.json"),
+        worker_cfg={},
+    )
+    assert "--high-elixir-wait-weight" in cmd
+    assert "--high-elixir-play-margin-coef" in cmd

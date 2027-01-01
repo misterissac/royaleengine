@@ -30,6 +30,7 @@ from sim.action_space import (
     ACTION_ABILITY_0,
     ACTION_ABILITY_1,
     ACTION_PLAY_CARD,
+    ACTION_WAIT,
     FIRST_ABILITY_ACTION,
     HAND_SLOTS,
     NUM_TILES,
@@ -140,6 +141,10 @@ def _compute_supervised_batch_loss(
     contrastive_eq_coef: float = 0.0,
     critic_only: bool = False,
     amp_dtype: torch.dtype | None = None,
+    high_elixir_wait_weight: float = 0.0,
+    high_elixir_play_min_elixir: float = 0.985,
+    high_elixir_play_margin: float = 1.5,
+    high_elixir_play_margin_coef: float = 0.5,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Branchless static-shape sequence loss compatible with XLA / CUDA / MPS / CPU."""
     # Batch tensors are stored as (B, T, ...); transpose to (T, B, ...)
@@ -252,13 +257,45 @@ def _compute_supervised_batch_loss(
 
     is_play = valid_flat & is_play_raw & type_legal & slot_legal & tile_legal
     policy_valid = valid_flat & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
+    has_gs = "global_scalars" in seq_obs and seq_obs["global_scalars"].shape[-1] >= 49
+    if has_gs:
+        g_flat = seq_obs["global_scalars"].reshape(n_flat, -1)
+        raw_elx = g_flat[:, 7]
+        no_pending = g_flat[:, 33:49:4].sum(dim=-1) < 0.5
+        hi_clean = (
+            policy_valid
+            & dist_f.type_mask[:, ACTION_WAIT]
+            & dist_f.type_mask[:, ACTION_PLAY_CARD]
+            & (raw_elx >= float(high_elixir_play_min_elixir))
+            & no_pending
+        )
+    else:
+        hi_clean = torch.zeros_like(policy_valid)
     pos_w = torch.where(
         is_play,
         torch.full_like(valid_f, float(type_play_pos_weight)),
         torch.ones_like(valid_f),
     )
+    if float(high_elixir_wait_weight) != 1.0:
+        pos_w = torch.where(
+            hi_clean & (acts_flat == ACTION_WAIT),
+            torch.full_like(valid_f, float(high_elixir_wait_weight)),
+            pos_w,
+        )
     w_type = policy_valid.float() * pos_w * sample_w.reshape(n_flat)
     type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
+
+    hi_margin_coef = float(high_elixir_play_margin_coef)
+    if hi_margin_coef > 0.0 and has_gs:
+        hi_clean_f = hi_clean.float()
+        logit_gap = (
+            dist_f.type_logits[:, ACTION_PLAY_CARD] - dist_f.type_logits[:, ACTION_WAIT]
+        )
+        hi_margin_loss = (
+            fn.relu(float(high_elixir_play_margin) - logit_gap) * hi_clean_f
+        ).sum() / hi_clean_f.sum().clamp_min(1.0)
+    else:
+        hi_margin_loss = torch.zeros((), device=device, dtype=torch.float32)
 
     # Stratified card-category weights on plays (Spell / Earthquake / Wincon-Bldg / Ability)
     sb_w = torch.ones_like(valid_f)
@@ -343,6 +380,7 @@ def _compute_supervised_batch_loss(
             + float(slot_loss_weight) * slot_nll
             + float(tile_loss_weight) * tile_nll
             + float(contrastive_eq_coef) * ceq_loss
+            + hi_margin_coef * hi_margin_loss
             + value_total
         )
     stats = {
@@ -353,6 +391,7 @@ def _compute_supervised_batch_loss(
         "vo_loss": vo_loss.detach(),
         "pw_loss": pw_loss.detach(),
         "ceq_loss": ceq_loss.detach(),
+        "hi_margin": hi_margin_loss.detach(),
     }
     return total, stats
 
@@ -854,6 +893,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         ep_slot = torch.zeros((), device=device)
         ep_tile = torch.zeros((), device=device)
         ep_ceq = torch.zeros((), device=device)
+        ep_hi_margin = torch.zeros((), device=device)
         n_batches = 0
         epoch_opt_steps = 0
 
@@ -936,6 +976,14 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                         contrastive_eq_coef=float(flags.get("contrastive_eq_coef", 0.0)),
                         critic_only=critic_only,
                         amp_dtype=amp_dtype,
+                        high_elixir_wait_weight=float(flags.get("high_elixir_wait_weight", 0.0)),
+                        high_elixir_play_min_elixir=float(
+                            flags.get("high_elixir_play_min_elixir", 0.985)
+                        ),
+                        high_elixir_play_margin=float(flags.get("high_elixir_play_margin", 1.5)),
+                        high_elixir_play_margin_coef=float(
+                            flags.get("high_elixir_play_margin_coef", 0.5)
+                        ),
                     )
                     scaled_loss = loss / float(grad_accum_steps)
                     if use_fp16:
@@ -981,6 +1029,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                     ep_slot = ep_slot + st["slot_nll"]
                     ep_tile = ep_tile + st["tile_nll"]
                     ep_ceq = ep_ceq + st["ceq_loss"]
+                    ep_hi_margin = ep_hi_margin + st["hi_margin"]
                     n_batches += 1
 
                 if not use_tpu and is_master:
@@ -991,6 +1040,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                         f"type={float(ep_type.cpu().item()) * inv_cur:.4f} "
                         f"slot={float(ep_slot.cpu().item()) * inv_cur:.4f} "
                         f"tile={float(ep_tile.cpu().item()) * inv_cur:.4f} "
+                        f"hi={float(ep_hi_margin.cpu().item()) * inv_cur:.4f} "
                         f"elapsed={time.monotonic() - ep_t0:.1f}s",
                         flush=True,
                     )
@@ -1039,6 +1089,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             "slot_nll": float(ep_slot.cpu().item()) * inv_n,
             "tile_nll": float(ep_tile.cpu().item()) * inv_n,
             "ceq_loss": float(ep_ceq.cpu().item()) * inv_n,
+            "hi_margin": float(ep_hi_margin.cpu().item()) * inv_n,
             "lr": float(scheduler.get_last_lr()[0]),
         }
         history.append(dict(last_metrics))
@@ -1048,7 +1099,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                 f"[{tag}] ep={ep}/{epochs} loss={last_metrics['loss']:.4f} "
                 f"type={last_metrics['type_nll']:.4f} slot={last_metrics['slot_nll']:.4f} "
                 f"tile={last_metrics['tile_nll']:.4f} ceq={last_metrics['ceq_loss']:.4f} "
-                f"lr={last_metrics['lr']:.2e}",
+                f"hi={last_metrics['hi_margin']:.4f} lr={last_metrics['lr']:.2e}",
                 flush=True,
             )
             if not use_tpu:
@@ -1157,6 +1208,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-tpu", type=int, default=1)
     parser.add_argument("--grad-checkpoint", type=int, default=0)
     parser.add_argument("--filter-stall-chunks", type=int, default=1)
+    parser.add_argument("--high-elixir-wait-weight", type=float, default=0.0)
+    parser.add_argument("--high-elixir-play-min-elixir", type=float, default=0.985)
+    parser.add_argument("--high-elixir-play-margin", type=float, default=1.5)
+    parser.add_argument("--high-elixir-play-margin-coef", type=float, default=0.5)
     parser.add_argument("--hf-upload-repo", default="")
     parser.add_argument("--hf-upload-prefix", default="")
     parser.add_argument("--seed", type=int, default=42)
@@ -1210,6 +1265,10 @@ def main(argv: list[str] | None = None) -> int:
         "use_tpu": use_tpu,
         "grad_checkpoint": bool(args.grad_checkpoint),
         "filter_stall_chunks": bool(args.filter_stall_chunks),
+        "high_elixir_wait_weight": float(args.high_elixir_wait_weight),
+        "high_elixir_play_min_elixir": float(args.high_elixir_play_min_elixir),
+        "high_elixir_play_margin": float(args.high_elixir_play_margin),
+        "high_elixir_play_margin_coef": float(args.high_elixir_play_margin_coef),
         "hf_upload_repo": str(args.hf_upload_repo),
         "hf_upload_prefix": str(args.hf_upload_prefix),
         "seed": int(args.seed),

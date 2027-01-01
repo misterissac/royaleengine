@@ -314,6 +314,14 @@ def build_worker_command(
         str(int(bool(worker_cfg.get("grad_checkpoint", False)))),
         "--filter-stall-chunks",
         str(int(bool(worker_cfg.get("filter_stall_chunks", True)))),
+        "--high-elixir-wait-weight",
+        str(float(worker_cfg.get("high_elixir_wait_weight", 0.0))),
+        "--high-elixir-play-min-elixir",
+        str(float(worker_cfg.get("high_elixir_play_min_elixir", 0.985))),
+        "--high-elixir-play-margin",
+        str(float(worker_cfg.get("high_elixir_play_margin", 1.5))),
+        "--high-elixir-play-margin-coef",
+        str(float(worker_cfg.get("high_elixir_play_margin_coef", 0.5))),
         "--seed",
         str(int(worker_cfg.get("seed", 42))),
     ]
@@ -425,6 +433,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr-end", type=float, default=0.0)
     parser.add_argument("--grad-checkpoint", type=int, default=-1)
     parser.add_argument("--filter-stall-chunks", type=int, default=-1)
+    parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--high-elixir-wait-weight", type=float, default=-1.0)
+    parser.add_argument("--high-elixir-play-min-elixir", type=float, default=0.0)
+    parser.add_argument("--high-elixir-play-margin", type=float, default=-1.0)
+    parser.add_argument("--high-elixir-play-margin-coef", type=float, default=-1.0)
     args = parser.parse_args(argv)
 
     is_kaggle = Path("/kaggle/working").is_dir()
@@ -479,6 +492,16 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["grad_checkpoint"] = bool(args.grad_checkpoint)
     if args.filter_stall_chunks in (0, 1):
         worker_cfg["filter_stall_chunks"] = bool(args.filter_stall_chunks)
+    if args.ema_decay > 0.0:
+        worker_cfg["ema_decay"] = float(args.ema_decay)
+    if args.high_elixir_wait_weight >= 0.0:
+        worker_cfg["high_elixir_wait_weight"] = float(args.high_elixir_wait_weight)
+    if args.high_elixir_play_min_elixir > 0.0:
+        worker_cfg["high_elixir_play_min_elixir"] = float(args.high_elixir_play_min_elixir)
+    if args.high_elixir_play_margin >= 0.0:
+        worker_cfg["high_elixir_play_margin"] = float(args.high_elixir_play_margin)
+    if args.high_elixir_play_margin_coef >= 0.0:
+        worker_cfg["high_elixir_play_margin_coef"] = float(args.high_elixir_play_margin_coef)
     model_cfg = dict(cfg.get("model") or {})
     stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
 

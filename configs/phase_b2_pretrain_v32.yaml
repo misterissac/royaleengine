@@ -128,6 +128,10 @@ worker:
   max_grad_norm: 1.0
   mirror_augment: false
   use_tpu: true
+  high_elixir_wait_weight: 0.0
+  high_elixir_play_min_elixir: 0.985
+  high_elixir_play_margin: 1.5
+  high_elixir_play_margin_coef: 0.5
   seed: 42
 
 checkpoint_sync:
