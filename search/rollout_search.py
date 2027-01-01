@@ -615,16 +615,25 @@ class RolloutSearchPolicy:
         lvl = int(cfg.get("level", 11))
         tlvl = int(cfg.get("tower_level", 11))
         mt = int(cfg.get("max_ticks", 6000))
-        sig = (max(1, int(capacity)), dt, lvl, tlvl, mt)
-        if self._scratch_vb is not None and self._scratch_sig == sig:
+        req_cap = max(1, int(capacity))
+        alloc_cap = max(
+            req_cap,
+            max(1, int(self.config.num_worlds)) * max(1, int(self.config.num_candidates)),
+        )
+        if (
+            self._scratch_vb is not None
+            and self._scratch_sig is not None
+            and self._scratch_sig[1:] == (dt, lvl, tlvl, mt)
+            and self._scratch_sig[0] >= req_cap
+        ):
             return self._scratch_vb
         if self._scratch_vb is not None:
             self._scratch_vb.close()
             self._scratch_vb = None
         inst, tbl = resolve_crforge_paths(self._install, self._tables_dir)
         vb = VectorBattle(
-            sig[0],
-            min(max(1, int(self.config.scratch_threads)), sig[0]),
+            alloc_cap,
+            min(max(1, int(self.config.scratch_threads)), alloc_cap),
             install=inst,
             tables=tbl,
             config=LadderConfig(decision_ticks=dt, level=lvl, tower_level=tlvl, max_ticks=mt),
@@ -632,14 +641,14 @@ class RolloutSearchPolicy:
         )
         vb.set_autoreset(True)
         vb.reset(
-            list(range(1, sig[0] + 1)),
+            list(range(1, alloc_cap + 1)),
             list(HOG_26_EQ.cards),
             list(HOG_26_EQ.cards),
             slots0=list(HOG_26_EQ.slots),
             slots1=list(HOG_26_EQ.slots),
         )
         self._scratch_vb = vb
-        self._scratch_sig = sig
+        self._scratch_sig = (alloc_cap, dt, lvl, tlvl, mt)
         return vb
 
     def _root_forward(

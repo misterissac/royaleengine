@@ -1039,3 +1039,140 @@ def test_tpu_worker_grad_accum_and_ema_from_scratch(tmp_path: Path) -> None:
         assert ratio > 0.5, f"EMA stayed stuck near init for {k}: ratio={ratio:.4f}"
     hist = json.loads(metrics_out.read_text(encoding="utf-8"))["history"]
     assert len(hist) == 2 and hist[0]["critic_only"] == 1.0 and hist[1]["critic_only"] == 0.0
+
+
+def test_rollout_search_scratch_vb_reuse_and_batched_ghost_review(tmp_path: Path) -> None:
+    from models import build_model_from_config
+    from training.ghost_review import collect_lost_matches
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    arena = default_arena(tbl)
+
+    with VectorBattle(
+        2,
+        2,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(
+            decision_ticks=10,
+            level=11,
+            tower_level=11,
+            max_ticks=1800,
+            arena=arena,
+        ),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.set_autoreset(False)
+        card_stats_matrix = stats.build_vocab_matrix(vb.vocabulary)
+        smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+        smoke_cfg["wait_bias"] = 6.0
+        model = build_model_from_config(card_stats_matrix, smoke_cfg).eval()
+
+        # 1. Verify _ensure_scratch_vb reuses the same VectorBattle across 4 -> 2 -> 3 -> 4
+        sp = RolloutSearchPolicy(
+            model,
+            config=RolloutSearchConfig(num_worlds=1, num_candidates=4, scratch_threads=2),
+            device="cpu",
+            install=inst,
+            tables_dir=tbl,
+        ).bind(vb)
+        try:
+            vb4 = sp._ensure_scratch_vb(vb, 4)
+            vb2 = sp._ensure_scratch_vb(vb, 2)
+            vb3 = sp._ensure_scratch_vb(vb, 3)
+            vb4_again = sp._ensure_scratch_vb(vb, 4)
+            assert vb2 is vb4
+            assert vb3 is vb4
+            assert vb4_again is vb4
+        finally:
+            sp.close()
+
+        # 2. Verify batched collect_lost_matches reuses vb and returns accurate played_eps
+        gcfg = GhostReviewConfig(
+            num_ghosts=2,
+            use_search_ghosts=False,
+            search_ghost_indices=(),
+            opp_mode="search_d0",
+            min_phi_improvement=-999.0,
+            seq_len=32,
+            burn_in=4,
+            max_ticks=1800,
+            threads=2,
+            collect_num_envs=2,
+            matches_per_shard=2,
+            seed=808,
+        )
+        collect_res = collect_lost_matches(
+            model,
+            card_stats_matrix,
+            gcfg,
+            max_matches=2,
+            max_episodes=4,
+            deck_pool_name="core",
+            vb=vb,
+            return_played=True,
+        )
+        assert isinstance(collect_res, tuple)
+        recs, played_eps = collect_res
+        assert 1 <= played_eps <= 4
+        assert len(recs) >= 1
+        # Confirm caller's VectorBattle remains open and usable
+        vb.reset(
+            [11, 12],
+            list(HOG_26_EQ.cards),
+            list(HOG_26_EQ.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(HOG_26_EQ.slots),
+        )
+        assert vb.observations.shape[0] == 2
+
+    # 3. Verify end-to-end run_ghost_review (records=None) with search_d0 produces a valid shard
+    ckpt_p = tmp_path / "ghost_e2e.pt"
+    torch.save(
+        {
+            "model_config": smoke_cfg,
+            "model_state": model.state_dict(),
+            "ema_model_state": model.state_dict(),
+            "card_stats_matrix": card_stats_matrix,
+            "encoder_version": ENCODER_VERSION_V32,
+        },
+        ckpt_p,
+    )
+    e2e_cfg = GhostReviewConfig(
+        num_ghosts=4,
+        use_search_ghosts=True,
+        search_ghost_indices=(0,),
+        search_num_worlds=1,
+        search_num_candidates=2,
+        min_phi_improvement=-999.0,
+        opp_mode="search_d0",
+        seq_len=32,
+        burn_in=4,
+        max_ticks=1800,
+        threads=2,
+        matches_per_shard=2,
+        seed=809,
+    )
+    out_dir = tmp_path / "ghost_e2e_out"
+    shard_p, agg_st = run_ghost_review(
+        ckpt_p,
+        out_dir,
+        e2e_cfg,
+        records=None,
+        max_matches=2,
+        max_episodes=8,
+        deck_pool_name="core",
+    )
+    assert agg_st.faults == 0
+    assert agg_st.matches_reviewed >= 1
+    assert shard_p is not None and shard_p.is_file()
+    sh = torch.load(shard_p, map_location="cpu", weights_only=False)
+    assert sh["metadata"]["encoder_version"] == ENCODER_VERSION_V32
+    acts = sh["actions"].numpy()
+    valid = sh["valid"].numpy()
+    legal = actions_legal_mask(
+        acts, sh["type_mask"].numpy(), sh["slot_mask"].numpy(), sh["tile_mask"].numpy()
+    )
+    assert int((valid & (~legal)).sum()) == 0

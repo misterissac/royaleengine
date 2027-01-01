@@ -98,6 +98,7 @@ class GhostReviewConfig:
     everlight_checkpoint: str | None = None
     generalist_ckpt: str | None = None
     matches_per_shard: int = 100
+    collect_num_envs: int = 8
     compress: bool = False
     hf_repo_id: str = ""
     hf_shard_prefix: str = ""
@@ -267,6 +268,9 @@ def collect_lost_matches(
     fl_runner: FirstLightBatchedPolicyOpponent | None = None,
     fl_catalog: FirstLightCatalogIndex | None = None,
     generalist_model: torch.nn.Module | None = None,
+    vb: VectorBattle | None = None,
+    num_envs: int | None = None,
+    return_played: bool = False,
 ) -> tuple[list[LostMatchRecord], int] | list[LostMatchRecord]:
     """Play Specialist `A` against Everlight / Generalist B / SearchTeacher and capture losses."""
     ensure_java_home()
@@ -292,6 +296,12 @@ def collect_lost_matches(
     decks = get_deck_pool(deck_pool_name)
     rng = np.random.default_rng(int(cfg.seed) + int(seed_offset))
     records: list[LostMatchRecord] = []
+    owns_vb = vb is None
+    n_envs = (
+        int(vb.observations.shape[0])
+        if vb is not None
+        else max(1, int(num_envs if num_envs is not None else cfg.collect_num_envs))
+    )
 
     def _pick_opp_role() -> str:
         if cfg.opp_mode == "search_d0":
@@ -309,79 +319,130 @@ def collect_lost_matches(
             return "generalist_b"
         return "search_d0"
 
+    vb_local: VectorBattle | None = vb
+    episodes_played = 0
     try:
-        with VectorBattle(
-            1,
-            max(1, int(cfg.threads)),
-            install=inst,
-            tables=tbl,
-            config=LadderConfig(
-                decision_ticks=int(cfg.decision_ticks),
-                level=int(cfg.level),
-                tower_level=int(cfg.tower_level),
-                max_ticks=int(cfg.max_ticks),
-                arena=arena,
-            ),
-            jvm_args=default_jvm_args(),
-        ) as vb:
-            vb.set_autoreset(False)
-            s = vb.schema
-            encoder = ObsEncoder(
-                s,
-                vb.vocabulary,
-                stats,
-                enable_tower_troop_obs=use_tower or gen_v32,
-                enable_v32_obs=use_v32 or gen_v32,
-                seed=int(cfg.seed),
+        if vb_local is None:
+            vb_local = VectorBattle(
+                n_envs,
+                max(1, min(int(cfg.threads), n_envs)),
+                install=inst,
+                tables=tbl,
+                config=LadderConfig(
+                    decision_ticks=int(cfg.decision_ticks),
+                    level=int(cfg.level),
+                    tower_level=int(cfg.tower_level),
+                    max_ticks=int(cfg.max_ticks),
+                    arena=arena,
+                ),
+                jvm_args=default_jvm_args(),
             )
-            opp_teacher = SearchTeacher(
-                depth=int(opp_depth), card_stats=stats, install=inst, tables=tbl
-            ).bind(vb)
+            vb_local.set_autoreset(False)
 
-            try:
-                tick_col = s.info["tick"]
-                winner_col = s.info["winner"]
-                fault_col = s.info["fault"]
-                c0_col = s.info["crowns_0"]
-                c1_col = s.info["crowns_1"]
-                own_hp_indices = (
-                    s.header["own_king_hp"][0],
-                    s.header["own_left_hp"][0],
-                    s.header["own_right_hp"][0],
+        s = vb_local.schema
+        encoder = ObsEncoder(
+            s,
+            vb_local.vocabulary,
+            stats,
+            enable_tower_troop_obs=use_tower or gen_v32,
+            enable_v32_obs=use_v32 or gen_v32,
+            seed=int(cfg.seed),
+        )
+        opp_teacher = SearchTeacher(
+            depth=int(opp_depth), card_stats=stats, install=inst, tables=tbl
+        ).bind(vb_local)
+
+        try:
+            tick_col = s.info["tick"]
+            winner_col = s.info["winner"]
+            fault_col = s.info["fault"]
+            c0_col = s.info["crowns_0"]
+            c1_col = s.info["crowns_1"]
+            own_hp_indices = (
+                s.header["own_king_hp"][0],
+                s.header["own_left_hp"][0],
+                s.header["own_right_hp"][0],
+            )
+            max_eps = max(1, int(max_episodes))
+            episodes_started = 0
+            a_wins = 0
+            faults = 0
+            t_start = time.perf_counter()
+
+            while len(records) < max_matches and episodes_started < max_eps:
+                wave_n = min(n_envs, max_eps - episodes_started)
+                if wave_n <= 0:
+                    break
+
+                slot_done = np.array([i >= wave_n for i in range(n_envs)], dtype=bool)
+                seeds: list[int] = []
+                decks0_cards: list[list[str]] = []
+                decks1_cards: list[list[str]] = []
+                slots0_list: list[list[int]] = []
+                slots1_list: list[list[int]] = []
+                setup0_list: list[SideSetup] = []
+                setup1_list: list[SideSetup] = []
+                wave_opp_decks: list[DeckSpec] = []
+                wave_ep_ids: list[int] = []
+
+                for i in range(n_envs):
+                    if i < wave_n:
+                        ep_i = episodes_started
+                        episodes_started += 1
+                        opp_deck = decks[int(rng.integers(len(decks)))]
+                        ep_seed = int(cfg.seed) + int(seed_offset) + ep_i * 41 + 3
+                    else:
+                        ep_i = -1
+                        opp_deck = decks[0]
+                        ep_seed = int(cfg.seed) + int(seed_offset) + 999_999 + i
+                    wave_ep_ids.append(ep_i)
+                    wave_opp_decks.append(opp_deck)
+                    seeds.append(ep_seed)
+                    decks0_cards.append(list(HOG_26_EQ.cards))
+                    decks1_cards.append(list(opp_deck.cards))
+                    slots0_list.append(list(HOG_26_EQ.slots))
+                    slots1_list.append(list(opp_deck.slots))
+                    setup0_list.append(SideSetup(towers=HOG_26_EQ.tower_troop))
+                    setup1_list.append(SideSetup(towers=opp_deck.tower_troop))
+
+                vb_local.reset(
+                    seeds,
+                    decks0_cards,
+                    decks1_cards,
+                    slots0=slots0_list,
+                    slots1=slots1_list,
+                    setup0=setup0_list,
+                    setup1=setup1_list,
+                )
+                encoder.reset_trackers()
+                hx_a = model.init_hidden(n_envs, dev)
+                hx_gen = (
+                    generalist_model.init_hidden(n_envs, dev)
+                    if generalist_model is not None
+                    else None
                 )
 
-                for ep_i in range(max(1, int(max_episodes))):
-                    if len(records) >= max_matches:
-                        break
-                    opp_deck = decks[int(rng.integers(len(decks)))]
-                    ep_seed = int(cfg.seed) + int(seed_offset) + ep_i * 41 + 3
-                    vb.reset(
-                        [ep_seed],
-                        list(HOG_26_EQ.cards),
-                        list(opp_deck.cards),
-                        slots0=list(HOG_26_EQ.slots),
-                        slots1=list(opp_deck.slots),
-                        setup0=SideSetup(towers=HOG_26_EQ.tower_troop),
-                        setup1=SideSetup(towers=opp_deck.tower_troop),
-                    )
-                    encoder.reset_trackers()
-                    hx = model.init_hidden(1, dev)
-                    hx_gen = (
-                        generalist_model.init_hidden(1, dev)
-                        if generalist_model is not None
-                        else None
-                    )
+                opp_roles: dict[int, str] = {}
+                slot_sids: dict[int, str] = {}
+                slot_adapters: dict[int, CrforgeToFirstLightAdapter] = {}
+                slot_bufs: dict[int, dict[str, Any]] = {}
 
-                    opp_role = _pick_opp_role()
-                    fl_sid: str | None = None
-                    fl_ad: CrforgeToFirstLightAdapter | None = None
-                    if opp_role == "everlight" and fl_runner is not None and fl_catalog is not None:
+                for i in range(wave_n):
+                    opp_deck = wave_opp_decks[i]
+                    ep_i = wave_ep_ids[i]
+                    ep_seed = seeds[i]
+                    role = _pick_opp_role()
+                    if (
+                        role == "everlight"
+                        and fl_runner is not None
+                        and fl_catalog is not None
+                    ):
                         try:
-                            fl_sid = f"gr_{seed_offset}_{ep_i}"
-                            fl_ad = CrforgeToFirstLightAdapter(
+                            sid = f"gr_{seed_offset}_{ep_i}"
+                            ad = CrforgeToFirstLightAdapter(
                                 fl_catalog,
                                 s,
-                                vb.vocabulary,
+                                vb_local.vocabulary,
                                 seat=1,
                                 own_deck=opp_deck.cards,
                                 own_slots=opp_deck.slots,
@@ -389,192 +450,327 @@ def collect_lost_matches(
                                 enemy_slots=HOG_26_EQ.slots,
                                 own_tower_troop=opp_deck.tower_troop,
                                 enemy_tower_troop=HOG_26_EQ.tower_troop,
-                                episode_id=fl_sid,
+                                episode_id=sid,
                                 seed=ep_seed + 1,
                             )
                             fl_runner.start_session(
-                                fl_sid, fl_ad, vb.observations[0, 1], vb.masks[0, 1]
+                                sid,
+                                ad,
+                                vb_local.observations[i, 1],
+                                vb_local.masks[i, 1],
                             )
+                            slot_sids[i] = sid
+                            slot_adapters[i] = ad
                         except KeyError:
-                            opp_role = "search_d0"
-                            fl_sid = None
-                            fl_ad = None
+                            role = "search_d0"
+                    opp_roles[i] = role
+                    slot_bufs[i] = {
+                        "opp_trace": {},
+                        "ticks_hist": [],
+                        "own_hp_hist": [],
+                        "rows": [],
+                        "acts": [],
+                        "rews": [],
+                        "dts": [],
+                        "dones": [],
+                        "valids": [],
+                        "phis": [],
+                        "obs_keys": None,
+                    }
 
-                    opp_trace: dict[int, int] = {}
-                    ticks_hist: list[int] = []
-                    own_hp_hist: list[float] = []
-                    rows: list[dict[str, np.ndarray]] = []
-                    acts: list[int] = []
-                    rews: list[float] = []
-                    dts: list[int] = []
-                    dones: list[float] = []
-                    valids: list[bool] = []
-                    phis: list[float] = []
-                    obs_keys: list[str] | None = None
+                try:
+                    while not bool(np.all(slot_done)) and len(records) < max_matches:
+                        active = [i for i in range(n_envs) if not slot_done[i]]
+                        if not active:
+                            break
 
-                    try:
-                        while not bool(vb.dones[0]):
-                            cur_tick = int(vb.infos[0, tick_col])
-                            obs0 = vb.observations[0:1, 0]
-                            msk0 = vb.masks[0:1, 0]
-                            eb = encoder.encode_batch(
-                                obs0,
-                                msk0,
-                                opp_obs=vb.observations[0:1, 1],
-                                opp_tier=2,
-                                stream_ids=[0],
+                        eb0 = encoder.encode_batch(
+                            vb_local.observations[active, 0],
+                            vb_local.masks[active, 0],
+                            opp_obs=vb_local.observations[active, 1],
+                            opp_tier=2,
+                            stream_ids=[i * 2 for i in active],
+                        )
+                        with torch.inference_mode():
+                            dist0, _, _, nhx_a = _model_forward_step(
+                                model,
+                                eb0.to_torch(dev),
+                                hx_a[:, active],
+                                doctrine_frac=0.0,
                             )
-                            row_d = _extract_batch_row_dict(eb, 0, include_priv=True)
-                            if obs_keys is None:
-                                obs_keys = list(row_d.keys())
+                            hx_a[:, active] = nhx_a
+                            a0_list = model.action_head.greedy(dist0).tolist()
 
-                            with torch.no_grad():
-                                dist, _, _, hx = _model_forward_step(
-                                    model, eb.to_torch(dev), hx, doctrine_frac=0.0
-                                )
-                                a0 = int(model.action_head.greedy(dist).item())
-                            if not bool(vb.masks[0, 0, a0]):
+                        actions_mat = np.full((n_envs, 2), ACTION_WAIT, dtype=np.int32)
+                        fl_items: list[
+                            tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]
+                        ] = []
+                        fl_env_ids: list[int] = []
+                        gen_envs: list[int] = []
+
+                        for pos_i, i in enumerate(active):
+                            a0 = int(a0_list[pos_i])
+                            if not bool(vb_local.masks[i, 0, a0]):
                                 a0 = ACTION_WAIT
+                            actions_mat[i, 0] = a0
 
+                            role = opp_roles[i]
                             if (
-                                opp_role == "everlight"
+                                role == "everlight"
                                 and fl_runner is not None
-                                and fl_sid is not None
-                                and fl_ad is not None
+                                and i in slot_sids
+                                and i in slot_adapters
                             ):
-                                a1 = int(
-                                    fl_runner.step_batch(
-                                        [(fl_sid, fl_ad, vb.observations[0, 1], vb.masks[0, 1])],
-                                        sample=False,
-                                    )[0]
+                                fl_items.append(
+                                    (
+                                        slot_sids[i],
+                                        slot_adapters[i],
+                                        vb_local.observations[i, 1],
+                                        vb_local.masks[i, 1],
+                                    )
                                 )
+                                fl_env_ids.append(i)
                             elif (
-                                opp_role == "generalist_b"
+                                role == "generalist_b"
                                 and generalist_model is not None
                                 and hx_gen is not None
                             ):
-                                eb1 = encoder.encode_batch(
-                                    vb.observations[0:1, 1],
-                                    vb.masks[0:1, 1],
-                                    opp_obs=obs0,
-                                    opp_tier=2,
-                                    stream_ids=[1],
-                                )
-                                with torch.no_grad():
-                                    dist1, _, _, hx_gen = _model_forward_step(
-                                        generalist_model,
-                                        eb1.to_torch(dev),
-                                        hx_gen,
-                                        doctrine_frac=0.0,
-                                    )
-                                    a1 = int(generalist_model.action_head.greedy(dist1).item())
+                                gen_envs.append(i)
                             else:
                                 a1 = int(
-                                    opp_teacher(vb.observations[0, 1], vb.masks[0, 1], rng)
+                                    opp_teacher(
+                                        vb_local.observations[i, 1],
+                                        vb_local.masks[i, 1],
+                                        rng,
+                                    )
                                 )
-                            if not bool(vb.masks[0, 1, a1]):
-                                a1 = ACTION_WAIT
+                                actions_mat[i, 1] = (
+                                    a1 if bool(vb_local.masks[i, 1, a1]) else ACTION_WAIT
+                                )
 
-                            opp_trace[cur_tick] = a1
-                            ticks_hist.append(cur_tick)
-                            hp_sum = float(
-                                sum(int(vb.observations[0, 0, k]) for k in own_hp_indices)
+                        if fl_items and fl_runner is not None:
+                            fl_acts = fl_runner.step_batch(fl_items, sample=False)
+                            for i, act1 in zip(fl_env_ids, fl_acts, strict=True):
+                                a1 = int(act1)
+                                actions_mat[i, 1] = (
+                                    a1 if bool(vb_local.masks[i, 1, a1]) else ACTION_WAIT
+                                )
+
+                        if (
+                            gen_envs
+                            and generalist_model is not None
+                            and hx_gen is not None
+                        ):
+                            eb1 = encoder.encode_batch(
+                                vb_local.observations[gen_envs, 1],
+                                vb_local.masks[gen_envs, 1],
+                                opp_obs=vb_local.observations[gen_envs, 0],
+                                opp_tier=2,
+                                stream_ids=[i * 2 + 1 for i in gen_envs],
                             )
-                            own_hp_hist.append(hp_sum)
-                            phi_t = float(
+                            with torch.inference_mode():
+                                dist1, _, _, nhx_gen = _model_forward_step(
+                                    generalist_model,
+                                    eb1.to_torch(dev),
+                                    hx_gen[:, gen_envs],
+                                    doctrine_frac=0.0,
+                                )
+                                hx_gen[:, gen_envs] = nhx_gen
+                                g_acts = generalist_model.action_head.greedy(dist1).tolist()
+                            for i, act1 in zip(gen_envs, g_acts, strict=True):
+                                a1 = int(act1)
+                                actions_mat[i, 1] = (
+                                    a1 if bool(vb_local.masks[i, 1, a1]) else ACTION_WAIT
+                                )
+
+                        pre_ticks: dict[int, int] = {}
+                        pre_phi: dict[int, float] = {}
+                        pre_valid: dict[int, bool] = {}
+                        for pos_i, i in enumerate(active):
+                            cur_tick = int(vb_local.infos[i, tick_col])
+                            pre_ticks[i] = cur_tick
+                            buf = slot_bufs[i]
+                            row_d = _extract_batch_row_dict(eb0, pos_i, include_priv=True)
+                            if buf["obs_keys"] is None:
+                                buf["obs_keys"] = list(row_d.keys())
+                            buf["rows"].append(row_d)
+                            buf["opp_trace"][cur_tick] = int(actions_mat[i, 1])
+                            buf["ticks_hist"].append(cur_tick)
+                            buf["own_hp_hist"].append(
+                                float(
+                                    sum(
+                                        int(vb_local.observations[i, 0, k])
+                                        for k in own_hp_indices
+                                    )
+                                )
+                            )
+                            pre_phi[i] = float(
                                 tower_hp_potential(
-                                    s, vb.observations[0, 0], mode=cfg.potential_mode
+                                    s, vb_local.observations[i, 0], mode=cfg.potential_mode
                                 )
                             )
-                            valid_t = bool(vb.masks[0, 0, 1:].any())
+                            pre_valid[i] = bool(vb_local.masks[i, 0, 1:].any())
 
-                            vb.actions[0, 0] = a0
-                            vb.actions[0, 1] = a1
-                            vb.step()
+                        vb_local.actions[:] = actions_mat
+                        vb_local.step()
 
-                            dt_i = max(1, int(vb.infos[0, tick_col]) - cur_tick)
-                            rows.append(row_d)
-                            acts.append(a0)
-                            rews.append(float(vb.rewards[0, 0]))
-                            dts.append(dt_i)
-                            dones.append(1.0 if bool(vb.dones[0]) else 0.0)
-                            valids.append(valid_t)
-                            phis.append(phi_t)
-                    finally:
-                        if fl_sid is not None and fl_runner is not None:
-                            fl_runner.end_session(fl_sid)
+                        for i in active:
+                            buf = slot_bufs[i]
+                            done_i = bool(vb_local.dones[i])
+                            fault_i = int(vb_local.infos[i, fault_col])
+                            dt_i = max(1, int(vb_local.infos[i, tick_col]) - pre_ticks[i])
+                            buf["acts"].append(int(actions_mat[i, 0]))
+                            buf["rews"].append(float(vb_local.rewards[i, 0]))
+                            buf["dts"].append(dt_i)
+                            buf["dones"].append(1.0 if done_i else 0.0)
+                            buf["valids"].append(pre_valid[i])
+                            buf["phis"].append(pre_phi[i])
 
-                    if int(vb.infos[0, fault_col]) != 0:
-                        continue
-                    win_seat = int(vb.infos[0, winner_col])
-                    crown_diff = int(vb.infos[0, c0_col]) - int(vb.infos[0, c1_col])
-                    if win_seat != 1 and crown_diff >= 0:
-                        continue
+                            if done_i or fault_i != 0:
+                                episodes_played += 1
+                                slot_done[i] = True
+                                old_sid = slot_sids.pop(i, None)
+                                if old_sid is not None and fl_runner is not None:
+                                    fl_runner.end_session(old_sid)
+                                slot_adapters.pop(i, None)
 
-                    final_phi = float(
-                        tower_hp_potential(s, vb.observations[0, 0], mode=cfg.potential_mode)
-                    )
-                    replay_str = SnapshotManager.export_replay(vb, 0)
-                    start_tick = _select_pre_blunder_tick(
-                        ticks_hist, own_hp_hist, cfg.pre_blunder_lead_ticks
-                    )
+                                if fault_i != 0:
+                                    faults += 1
+                                else:
+                                    win_seat = int(vb_local.infos[i, winner_col])
+                                    if win_seat == 0:
+                                        a_wins += 1
+                                    crown_diff = int(vb_local.infos[i, c0_col]) - int(
+                                        vb_local.infos[i, c1_col]
+                                    )
+                                    if (win_seat == 1 or crown_diff < 0) and len(
+                                        records
+                                    ) < max_matches:
+                                        # Export replay BEFORE any vb.reset_env on slot i
+                                        replay_str = SnapshotManager.export_replay(vb_local, i)
+                                        final_phi = float(
+                                            tower_hp_potential(
+                                                s,
+                                                vb_local.observations[i, 0],
+                                                mode=cfg.potential_mode,
+                                            )
+                                        )
+                                        start_tick = _select_pre_blunder_tick(
+                                            buf["ticks_hist"],
+                                            buf["own_hp_hist"],
+                                            cfg.pre_blunder_lead_ticks,
+                                        )
+                                        lost_chunks: list[dict[str, np.ndarray]] = []
+                                        obs_keys = buf["obs_keys"]
+                                        if (
+                                            cfg.mine_contrastive_eq
+                                            and obs_keys is not None
+                                            and buf["rows"]
+                                        ):
+                                            ep_dict: dict[str, Any] = {
+                                                "obs_keys": obs_keys,
+                                                "actions": np.asarray(
+                                                    buf["acts"], dtype=np.int64
+                                                ),
+                                                "rewards": np.asarray(
+                                                    buf["rews"], dtype=np.float32
+                                                ),
+                                                "dt_ticks": np.asarray(
+                                                    buf["dts"], dtype=np.int32
+                                                ),
+                                                "dones": np.asarray(
+                                                    buf["dones"], dtype=np.float32
+                                                ),
+                                                "valid": np.asarray(buf["valids"], dtype=bool),
+                                                "phi_hp": np.asarray(
+                                                    buf["phis"], dtype=np.float32
+                                                ),
+                                                "sample_weight": np.full(
+                                                    len(buf["acts"]),
+                                                    float(cfg.negative_eq_sample_weight),
+                                                    dtype=np.float32,
+                                                ),
+                                                "outcome_target": 0.0,
+                                            }
+                                            for k in obs_keys:
+                                                ep_dict[k] = np.stack(
+                                                    [r[k] for r in buf["rows"]], axis=0
+                                                )
+                                            all_lost = episode_to_v32_chunks(
+                                                ep_dict,
+                                                card_stats_matrix,
+                                                seq_len=cfg.seq_len,
+                                                burn_in=cfg.burn_in,
+                                                gamma=cfg.gamma,
+                                                decision_ticks=cfg.decision_ticks,
+                                                has_priv=True,
+                                                vocab_names=encoder.vocab_names,
+                                                mine_contrastive_eq=True,
+                                                lethal_eq_hp_threshold=cfg.lethal_eq_hp_threshold,
+                                                wasteful_eq_hp_threshold=cfg.wasteful_eq_hp_threshold,
+                                            )
+                                            lost_chunks = [
+                                                ch
+                                                for ch in all_lost
+                                                if "contrastive_eq_sign" in ch
+                                                and bool(
+                                                    np.any(ch["contrastive_eq_sign"] < -0.5)
+                                                )
+                                            ]
+                                        records.append(
+                                            LostMatchRecord(
+                                                replay_json=replay_str,
+                                                deck0=HOG_26_EQ,
+                                                deck1=wave_opp_decks[i],
+                                                opp_action_trace=buf["opp_trace"],
+                                                start_tick=start_tick,
+                                                orig_final_phi=final_phi,
+                                                orig_crown_diff=crown_diff,
+                                                orig_lost_chunks=lost_chunks,
+                                            )
+                                        )
 
-                    lost_chunks: list[dict[str, np.ndarray]] = []
-                    if cfg.mine_contrastive_eq and obs_keys is not None and rows:
-                        ep_dict: dict[str, Any] = {
-                            "obs_keys": obs_keys,
-                            "actions": np.asarray(acts, dtype=np.int64),
-                            "rewards": np.asarray(rews, dtype=np.float32),
-                            "dt_ticks": np.asarray(dts, dtype=np.int32),
-                            "dones": np.asarray(dones, dtype=np.float32),
-                            "valid": np.asarray(valids, dtype=bool),
-                            "phi_hp": np.asarray(phis, dtype=np.float32),
-                            "sample_weight": np.full(
-                                len(acts),
-                                float(cfg.negative_eq_sample_weight),
-                                dtype=np.float32,
-                            ),
-                            "outcome_target": 0.0,
-                        }
-                        for k in obs_keys:
-                            ep_dict[k] = np.stack([r[k] for r in rows], axis=0)
-                        all_lost = episode_to_v32_chunks(
-                            ep_dict,
-                            card_stats_matrix,
-                            seq_len=cfg.seq_len,
-                            burn_in=cfg.burn_in,
-                            gamma=cfg.gamma,
-                            decision_ticks=cfg.decision_ticks,
-                            has_priv=True,
-                            vocab_names=encoder.vocab_names,
-                            mine_contrastive_eq=True,
-                            lethal_eq_hp_threshold=cfg.lethal_eq_hp_threshold,
-                            wasteful_eq_hp_threshold=cfg.wasteful_eq_hp_threshold,
-                        )
-                        lost_chunks = [
-                            ch
-                            for ch in all_lost
-                            if "contrastive_eq_sign" in ch
-                            and bool(np.any(ch["contrastive_eq_sign"] < -0.5))
-                        ]
+                                if episodes_played % 16 == 0:
+                                    elapsed_s = max(1e-3, time.perf_counter() - t_start)
+                                    rate_m = float(episodes_played) * 60.0 / elapsed_s
+                                    print(
+                                        f"[GhostCollect] ep={episodes_played}/{max_eps} "
+                                        f"lost={len(records)}/{max_matches} "
+                                        f"a_wr={a_wins}/{episodes_played} faults={faults} "
+                                        f"({rate_m:.1f} ep/min, {elapsed_s:.1f}s)",
+                                        flush=True,
+                                    )
 
-                    records.append(
-                        LostMatchRecord(
-                            replay_json=replay_str,
-                            deck0=HOG_26_EQ,
-                            deck1=opp_deck,
-                            opp_action_trace=opp_trace,
-                            start_tick=start_tick,
-                            orig_final_phi=final_phi,
-                            orig_crown_diff=crown_diff,
-                            orig_lost_chunks=lost_chunks,
-                        )
-                    )
-            finally:
-                opp_teacher.close()
+                        if not bool(np.all(slot_done)) and len(records) < max_matches:
+                            for i in range(n_envs):
+                                if bool(vb_local.dones[i]):
+                                    vb_local.reset_env(i, int(cfg.seed) + 900_000 + i)
+                finally:
+                    if fl_runner is not None:
+                        for sid in list(slot_sids.values()):
+                            fl_runner.end_session(sid)
+                    slot_sids.clear()
+                    slot_adapters.clear()
+
+            if episodes_played > 0:
+                elapsed_s = max(1e-3, time.perf_counter() - t_start)
+                rate_m = float(episodes_played) * 60.0 / elapsed_s
+                print(
+                    f"[GhostCollect] ep={episodes_played}/{max_eps} "
+                    f"lost={len(records)}/{max_matches} "
+                    f"a_wr={a_wins}/{episodes_played} faults={faults} "
+                    f"({rate_m:.1f} ep/min, {elapsed_s:.1f}s)",
+                    flush=True,
+                )
+        finally:
+            opp_teacher.close()
     finally:
+        if owns_vb and vb_local is not None:
+            vb_local.close()
         if owns_fl and fl_runner is not None:
             fl_runner.close()
+    if return_played:
+        return records, episodes_played
     return records
 
 
@@ -703,7 +899,7 @@ def ghost_review_match(
             for _ in range(n_ghosts)
         ]
 
-        done_flags = np.zeros(n_ghosts, dtype=bool)
+        done_flags = np.array([bool(vb_ghosts.dones[g]) for g in range(n_ghosts)], dtype=bool)
         term_fault = [0] * n_ghosts
         term_win = [0] * n_ghosts
         term_cd = [0] * n_ghosts
@@ -743,7 +939,7 @@ def ghost_review_match(
                     for k, v in eb_t_all.items()
                     if isinstance(v, torch.Tensor)
                 }
-                with torch.no_grad():
+                with torch.inference_mode():
                     dist_b, _, _, nhx_b = _model_forward_step(
                         model,
                         sub_t,
@@ -1012,6 +1208,14 @@ def run_ghost_review(
     stats_tbl = CardStatsTable(tbl)
     arena = default_arena(tbl)
     dev = torch.device(cfg.device)
+    if dev.type == "cuda":
+        torch.cuda.set_device(0 if dev.index is None else dev.index)
+    if int(cfg.worker_id) >= 0:
+        torch.set_num_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
 
     ckpt = torch.load(Path(ckpt_in).expanduser().resolve(), map_location=dev, weights_only=False)
     state = (
@@ -1203,6 +1407,28 @@ def run_ghost_review(
                     agg.contrastive_eq_pos += st.contrastive_eq_pos
                     agg.contrastive_eq_neg += st.contrastive_eq_neg
                     agg.faults += st.faults
+                    if agg.matches_reviewed % 10 == 0 or agg.matches_reviewed == max_matches:
+                        cf_wr = float(agg.counterfactual_wins) / float(
+                            max(1, agg.matches_reviewed) * n_ghosts
+                        )
+                        hi_c = (
+                            float(agg.high_anti_eq_cannons) / float(agg.total_cannons)
+                            if agg.total_cannons > 0
+                            else 0.0
+                        )
+                        ot_eq = (
+                            float(agg.lethal_eq_conversions) / float(agg.lethal_eq_opportunities)
+                            if agg.lethal_eq_opportunities > 0
+                            else 0.0
+                        )
+                        print(
+                            f"[GhostReview] reviewed={agg.matches_reviewed}/{max_matches} "
+                            f"cf_wr={cf_wr:.1%} "
+                            f"improved={agg.improved_matches}/{agg.matches_reviewed} "
+                            f"hi_cannon={hi_c:.1%} ot_eq={ot_eq:.1%} "
+                            f"({time.perf_counter() - t_start:.1f}s)",
+                            flush=True,
+                        )
                 _flush_ghost_chunks(wave_chunks, single_legacy=single_legacy)
 
             try:
@@ -1215,7 +1441,19 @@ def run_ghost_review(
                         )
                 else:
                     matches_remaining = max(0, int(max_matches) - resumed_matches)
-                    episodes_remaining = max(1, int(max_episodes))
+                    if resumed_matches > 0:
+                        episodes_remaining = max(
+                            1,
+                            int(
+                                np.ceil(
+                                    int(max_episodes)
+                                    * matches_remaining
+                                    / max(1, int(max_matches))
+                                )
+                            ),
+                        )
+                    else:
+                        episodes_remaining = max(1, int(max_episodes))
                     wave_idx = start_shard_idx
                     while matches_remaining > 0 and episodes_remaining > 0:
                         w_matches = min(matches_per_shard, matches_remaining)
@@ -1223,7 +1461,7 @@ def run_ghost_review(
                             np.ceil(episodes_remaining * w_matches / max(1, matches_remaining))
                         )
                         w_eps = min(episodes_remaining, max(w_matches * 4, ratio_eps))
-                        wave_recs = collect_lost_matches(
+                        collect_out = collect_lost_matches(
                             model,
                             card_stats_matrix,
                             cfg,
@@ -1234,8 +1472,12 @@ def run_ghost_review(
                             fl_runner=fl_runner,
                             fl_catalog=fl_catalog,
                             generalist_model=generalist_model,
+                            vb=vb_g,
+                            return_played=True,
                         )
-                        episodes_remaining -= w_eps
+                        assert isinstance(collect_out, tuple)
+                        wave_recs, played_eps = collect_out
+                        episodes_remaining -= max(1, played_eps)
                         if not wave_recs:
                             wave_idx += 1
                             continue
@@ -1294,6 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generalist-ckpt", default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--everlight-device", default=None)
+    parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--matches-per-shard", type=int, default=None)
     parser.add_argument("--compress", dest="compress", action="store_true", default=None)
     parser.add_argument("--no-compress", dest="compress", action="store_false")
@@ -1317,6 +1560,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.device = str(args.device)
     if args.everlight_device is not None:
         cfg.everlight_device = str(args.everlight_device)
+    if args.threads is not None:
+        cfg.threads = int(args.threads)
     if args.matches_per_shard is not None:
         cfg.matches_per_shard = int(args.matches_per_shard)
     if args.compress is not None:

@@ -259,7 +259,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--b-episodes", type=int, default=2450)
     parser.add_argument("--a-episodes", type=int, default=2500)
     parser.add_argument("--episodes-per-shard", type=int, default=50)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=int(os.environ.get("ROYALE_NUM_WORKERS", "4")),
+    )
     parser.add_argument(
         "--train-batch-seqs",
         type=int,
@@ -295,9 +299,34 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("ROYALE_TRAIN_GRAD_CHECKPOINT", "0")),
     )
-    parser.add_argument("--ghost-max-matches", type=int, default=1000)
-    parser.add_argument("--ghost-max-episodes", type=int, default=3500)
-    parser.add_argument("--ghost-matches-per-shard", type=int, default=50)
+    parser.add_argument(
+        "--ghost-max-matches",
+        type=int,
+        default=int(os.environ.get("ROYALE_GHOST_MAX_MATCHES", "1000")),
+    )
+    parser.add_argument(
+        "--ghost-max-episodes",
+        type=int,
+        default=int(os.environ.get("ROYALE_GHOST_MAX_EPISODES", "3500")),
+    )
+    parser.add_argument(
+        "--ghost-matches-per-shard",
+        type=int,
+        default=int(os.environ.get("ROYALE_GHOST_MATCHES_PER_SHARD", "50")),
+    )
+    parser.add_argument(
+        "--ghost-threads",
+        type=int,
+        default=int(os.environ.get("ROYALE_GHOST_THREADS", "2")),
+    )
+    parser.add_argument(
+        "--ghost-device",
+        default=os.environ.get("ROYALE_GHOST_DEVICE", "cuda"),
+    )
+    parser.add_argument(
+        "--ghost-everlight-device",
+        default=os.environ.get("ROYALE_GHOST_EVERLIGHT_DEVICE", "cuda"),
+    )
     parser.add_argument("--eval-games", type=int, default=152)
     args, _ = parser.parse_known_args(argv)
 
@@ -548,9 +577,11 @@ def main(argv: list[str] | None = None) -> int:
             "--opp-mode",
             "mixed",
             "--device",
-            "cuda",
+            args.ghost_device,
             "--everlight-device",
-            "cuda",
+            args.ghost_everlight_device,
+            "--threads",
+            str(args.ghost_threads),
             "--num-workers",
             str(args.num_workers),
             "--max-matches",
