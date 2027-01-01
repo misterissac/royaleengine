@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -388,11 +388,49 @@ def _resolve_shard_paths(spec: str) -> list[Path]:
     return paths
 
 
+def _non_stall_chunk_mask(data: Mapping[str, Any]) -> torch.Tensor:
+    """Keep non-stall chunks; drop pure `@10`-elixir `ACTION_WAIT` draw chunks."""
+    if "actions" not in data:
+        return torch.ones(0, dtype=torch.bool)
+    acts = torch.as_tensor(data["actions"]).long()
+    n_chunks = int(acts.shape[0])
+    if n_chunks == 0 or "valid" not in data or "outcomes" not in data:
+        return torch.ones(n_chunks, dtype=torch.bool)
+    valid_b = torch.as_tensor(data["valid"]).bool()
+    n_plays = ((acts > 0) & valid_b).sum(dim=1)
+    outs = torch.as_tensor(data["outcomes"])[:, 0].float()
+    is_draw = (outs - 0.5).abs() < 0.05
+    if "global_scalars" in data and torch.as_tensor(data["global_scalars"]).shape[-1] > 9:
+        eff_elx = torch.as_tensor(data["global_scalars"])[..., 9].float()
+        tm_play = (
+            (torch.as_tensor(data["type_mask"])[..., 1].bool() & valid_b)
+            if "type_mask" in data
+            else valid_b
+        )
+        n_legal = tm_play.sum(dim=1).clamp_min(1)
+        frac_at10 = ((eff_elx >= 0.98) & tm_play).sum(dim=1).float() / n_legal.float()
+        is_stall = is_draw & (n_plays == 0) & (frac_at10 >= 0.50)
+    else:
+        is_stall = is_draw & (n_plays == 0)
+    keep = ~is_stall
+    if int(keep.sum().item()) == 0:
+        return torch.ones(n_chunks, dtype=torch.bool)
+    return keep
+
+
+def _count_shard_chunks(sh: Mapping[str, Any], *, filter_stall_chunks: bool) -> int:
+    if not filter_stall_chunks:
+        return int(sh["actions"].shape[0])
+    return int(_non_stall_chunk_mask(sh).sum().item())
+
+
 class _ShardDataset(torch.utils.data.Dataset):
     def __init__(
         self,
         shard_or_paths: dict[str, Any] | list[Path],
         target_len: int = 0,
+        *,
+        filter_stall_chunks: bool = False,
     ) -> None:
         self.metadata: dict[str, Any] = {}
         if isinstance(shard_or_paths, list):
@@ -434,6 +472,11 @@ class _ShardDataset(torch.utils.data.Dataset):
                 arr = shard_or_paths[k]
                 t = torch.from_numpy(np.asarray(arr)) if isinstance(arr, np.ndarray) else arr
                 self.data[k] = t
+        if filter_stall_chunks and self.data:
+            keep = _non_stall_chunk_mask(self.data)
+            if not bool(keep.all()):
+                keep_idx = torch.nonzero(keep, as_tuple=False).squeeze(1)
+                self.data = {k: v.index_select(0, keep_idx) for k, v in self.data.items()}
         self.raw_len = int(self.data["actions"].shape[0])
         self.target_len = max(self.raw_len, int(target_len))
 
@@ -583,6 +626,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
     batch_seqs = max(1, int(flags["batch_seqs"]))
     grad_accum_steps = max(1, int(flags.get("grad_accum_steps", 1)))
     eff_batch = batch_seqs * world_size * grad_accum_steps
+    filter_stall_chunks = bool(flags.get("filter_stall_chunks", True))
 
     # On TPU we scan all shards so 8 cores agree on exact LR steps; on GPU/CPU sample [0] and [1].
     shard_counts: dict[Path, int] = {}
@@ -591,27 +635,33 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         sh0 = _load_shard_file(shard_paths[0])
         if isinstance(sh0.get("metadata"), dict):
             first_metadata = dict(sh0["metadata"])
-        shard_counts[shard_paths[0]] = int(sh0["actions"].shape[0])
+        shard_counts[shard_paths[0]] = _count_shard_chunks(
+            sh0, filter_stall_chunks=filter_stall_chunks
+        )
         del sh0
         sh1 = _load_shard_file(shard_paths[1])
-        est_n = int(sh1["actions"].shape[0])
+        est_n = _count_shard_chunks(sh1, filter_stall_chunks=filter_stall_chunks)
         del sh1
         for p in shard_paths[1:]:
             shard_counts[p] = est_n
         if anchor_paths:
             anc0 = _load_shard_file(anchor_paths[0])
-            shard_counts[anchor_paths[0]] = int(anc0["actions"].shape[0])
+            shard_counts[anchor_paths[0]] = _count_shard_chunks(
+                anc0, filter_stall_chunks=filter_stall_chunks
+            )
             del anc0
             if len(anchor_paths) > 2:
                 anc1 = _load_shard_file(anchor_paths[1])
-                anc_n = int(anc1["actions"].shape[0])
+                anc_n = _count_shard_chunks(anc1, filter_stall_chunks=filter_stall_chunks)
                 del anc1
                 for p in anchor_paths[1:]:
                     shard_counts[p] = anc_n
             else:
                 for p in anchor_paths[1:]:
                     anc = _load_shard_file(p)
-                    shard_counts[p] = int(anc["actions"].shape[0])
+                    shard_counts[p] = _count_shard_chunks(
+                        anc, filter_stall_chunks=filter_stall_chunks
+                    )
                     del anc
     else:
         for p in shard_paths + anchor_paths:
@@ -620,7 +670,7 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             sh = _load_shard_file(p)
             if not first_metadata and isinstance(sh.get("metadata"), dict):
                 first_metadata = dict(sh["metadata"])
-            shard_counts[p] = int(sh["actions"].shape[0])
+            shard_counts[p] = _count_shard_chunks(sh, filter_stall_chunks=filter_stall_chunks)
             del sh
     gc.collect()
 
@@ -724,7 +774,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         print(
             f"[GPU-Worker] device={torch.cuda.get_device_name(device)} cap={major}.{minor} "
             f"amp={amp_dtype} batch={batch_seqs} accum={grad_accum_steps} "
-            f"grad_ckpt={bool(flags.get('grad_checkpoint', False))}",
+            f"grad_ckpt={bool(flags.get('grad_checkpoint', False))} "
+            f"filter_stall={filter_stall_chunks} est_chunks={sum(shard_counts.values())}",
             flush=True,
         )
 
@@ -780,7 +831,9 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         }
 
     def _load_group_dataset(grp: list[Path]) -> _ShardDataset:
-        ds = _ShardDataset(grp, target_len=0)
+        ds = _ShardDataset(
+            grp, target_len=0, filter_stall_chunks=filter_stall_chunks
+        )
         ds.target_len = max(
             eff_batch, ((ds.raw_len + eff_batch - 1) // eff_batch) * eff_batch
         )
@@ -1103,6 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mirror-augment", type=int, default=1)
     parser.add_argument("--use-tpu", type=int, default=1)
     parser.add_argument("--grad-checkpoint", type=int, default=0)
+    parser.add_argument("--filter-stall-chunks", type=int, default=1)
     parser.add_argument("--hf-upload-repo", default="")
     parser.add_argument("--hf-upload-prefix", default="")
     parser.add_argument("--seed", type=int, default=42)
@@ -1155,6 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
         "mirror_augment": bool(args.mirror_augment),
         "use_tpu": use_tpu,
         "grad_checkpoint": bool(args.grad_checkpoint),
+        "filter_stall_chunks": bool(args.filter_stall_chunks),
         "hf_upload_repo": str(args.hf_upload_repo),
         "hf_upload_prefix": str(args.hf_upload_prefix),
         "seed": int(args.seed),

@@ -137,6 +137,8 @@ class ShardCollectorConfig:
     everlight_prob: float = 0.80
     search_d1_prob: float = 0.0
     everlight_device: str = "auto"
+    everlight_sample: bool = True
+    drop_zero_play_draws: bool = True
     everlight_firstlight_dir: str | None = None
     everlight_checkpoint: str | None = None
     num_envs: int = 8
@@ -888,7 +890,7 @@ def collect_v32_shards(
                 fl_ckpt,
                 firstlight_dir=fl_dir,
                 device=_resolve_everlight_device(cfg.everlight_device),
-                sample=False,
+                sample=bool(cfg.everlight_sample),
             )
             fl_runner.start_process(wait_ready=True)
         elif cfg.teacher == "everlight":
@@ -1271,7 +1273,7 @@ def collect_v32_shards(
                         actions_mat[env_i, seat_i] = ACTION_WAIT
 
             if fl_items and fl_runner is not None:
-                fl_acts = fl_runner.step_batch(fl_items, sample=False)
+                fl_acts = fl_runner.step_batch(fl_items, sample=bool(cfg.everlight_sample))
                 for (env_i, seat_i), act_i in zip(fl_keys, fl_acts, strict=True):
                     if bool(vb.masks[env_i, seat_i, int(act_i)]):
                         actions_mat[env_i, seat_i] = int(act_i)
@@ -1344,6 +1346,13 @@ def collect_v32_shards(
                                 continue
                             buf = slot_bufs[(env_i, seat_i)]
                             if not buf["rows"]:
+                                continue
+                            if (
+                                bool(cfg.drop_zero_play_draws)
+                                and win_seat not in (0, 1)
+                                and len(buf["actions"]) >= 120
+                                and sum(1 for a in buf["actions"] if int(a) > 0) <= 2
+                            ):
                                 continue
                             sw = (
                                 float(cfg.win_sample_weight)

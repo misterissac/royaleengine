@@ -295,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         default=float(os.environ.get("ROYALE_TRAIN_LR", "0")),
     )
     parser.add_argument(
+        "--train-lr-end",
+        type=float,
+        default=float(os.environ.get("ROYALE_TRAIN_LR_END", "0")),
+    )
+    parser.add_argument(
         "--train-grad-checkpoint",
         type=int,
         default=int(os.environ.get("ROYALE_TRAIN_GRAD_CHECKPOINT", "0")),
@@ -425,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--critic-warmup-epochs", str(args.train_critic_warmup)])
         if args.train_lr > 0.0:
             cmd.extend(["--lr", str(args.train_lr)])
+        if args.train_lr_end > 0.0:
+            cmd.extend(["--lr-end", str(args.train_lr_end)])
         if args.train_grad_checkpoint > 0:
             cmd.extend(["--grad-checkpoint", "1"])
         _run(cmd, cwd=WORKDIR)
@@ -443,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
                 "from models import build_model_from_config",
                 (
                     "from training.tpu_xla_worker import "
-                    "(_ACTOR_SHARD_KEYS, _INT64_ID_KEYS, _load_shard_file)"
+                    "(_ACTOR_SHARD_KEYS, _INT64_ID_KEYS, _load_shard_file, _non_stall_chunk_mask)"
                 ),
                 f"ckpt_p = Path({str(out_dir / 'latest.pt')!r})",
                 "ck = torch.load(ckpt_p, map_location='cpu', weights_only=False)",
@@ -467,21 +474,37 @@ def main(argv: list[str] | None = None) -> int:
                     "max={max_diff:.6f} tensors={len(diffs)}')"
                 ),
                 f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*'))",
-                "sh = _load_shard_file(shards[0])",
+                "sh = _load_shard_file(shards[1 if len(shards) > 1 else 0])",
+                "keep = _non_stall_chunk_mask(sh)",
+                "k_idx = torch.nonzero(keep, as_tuple=False).squeeze(1)[:8]",
                 "obs = {}",
                 "for k in _ACTOR_SHARD_KEYS:",
                 "    if k in sh:",
-                "        t = torch.as_tensor(sh[k][:2, :4])",
+                "        t = torch.as_tensor(sh[k])[k_idx, :32]",
                 (
                     "        t = t.long() if k in _INT64_ID_KEYS else "
                     "(t.float() if t.dtype == torch.float16 else t)"
                 ),
                 "        obs[k] = t.transpose(0, 1).contiguous()",
-                "dones = torch.as_tensor(sh['dones'][:2, :4]).float().transpose(0, 1).contiguous()",
+                (
+                    "dones = torch.as_tensor(sh['dones'])[k_idx, :32]"
+                    ".float().transpose(0, 1).contiguous()"
+                ),
+                (
+                    "val = torch.as_tensor(sh['valid'])[k_idx, :32]"
+                    ".bool().transpose(0, 1).contiguous()"
+                ),
+                (
+                    "acts = torch.as_tensor(sh['actions'])[k_idx, :32]"
+                    ".long().transpose(0, 1).contiguous()"
+                ),
+                "n_b = int(k_idx.shape[0])",
                 "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32)",
-                "m = build_model_from_config(csm, ck['model_config'], es).eval()",
+                "m = build_model_from_config(csm, ck['model_config'], es)",
+                "m.load_state_dict_compat(es, zero_init_new_branches=False)",
+                "m.eval()",
                 "with torch.no_grad():",
-                "    hx = m.init_hidden(2, torch.device('cpu'))",
+                "    hx = m.init_hidden(n_b, torch.device('cpu'))",
                 "    d1, v1, _, _ = m.forward_sequence(obs, hx, dones)",
                 "    d2, v2, _, _ = m.forward_sequence(mirror_dict_torch(obs), hx, dones)",
                 "    p1 = m.action_head.flat_log_probs(d1).exp()",
@@ -490,7 +513,25 @@ def main(argv: list[str] | None = None) -> int:
                 "    perm = mirror_actions_torch(idx)",
                 "    tv = float(0.5 * (p1[..., perm] - p2).abs().sum(dim=-1).mean())",
                 "    vd = float((v1 - v2).abs().max())",
-                "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f}')",
+                "    lp_t, _, _ = m.action_head._log_probs(d1)",
+                "    p_pl = lp_t[:, 1].exp().reshape(32, n_b)",
+                "    g_a = m.action_head.greedy(d1).reshape(32, n_b)",
+                "    tm_p = obs['type_mask'][:, :, 1] & val",
+                "    g_pl = (g_a >= 1) & (g_a < 2305) & tm_p",
+                "    is_pl = (acts >= 1) & (acts < 2305) & tm_p",
+                "    rec_pl = float((g_pl & is_pl).sum()) / float(max(1, int(is_pl.sum())))",
+                "    a10 = (obs['global_scalars'][:, :, 9] >= 0.98) & tm_p",
+                (
+                    "    p10_mean = float(p_pl[a10].mean()) if a10.any() else 0.0"
+                ),
+                (
+                    "    g10 = int((g_pl & a10).sum())"
+                ),
+                (
+                    "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f} "
+                    "play_recall={rec_pl:.3f} at10_gplay={g10}/{int(a10.sum())} "
+                    "p10_mean={p10_mean:.3f}')"
+                ),
             ]
         )
         _run([sys.executable, "-c", verify_code], cwd=WORKDIR)
@@ -576,6 +617,9 @@ def main(argv: list[str] | None = None) -> int:
             str(b_ckpt),
             "--opp-mode",
             "mixed",
+            "--everlight-sample",
+            "--max-ticks",
+            "0",
             "--device",
             args.ghost_device,
             "--everlight-device",

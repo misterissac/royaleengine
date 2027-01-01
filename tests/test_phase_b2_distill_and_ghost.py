@@ -1176,3 +1176,37 @@ def test_rollout_search_scratch_vb_reuse_and_batched_ghost_review(tmp_path: Path
         acts, sh["type_mask"].numpy(), sh["slot_mask"].numpy(), sh["tile_mask"].numpy()
     )
     assert int((valid & (~legal)).sum()) == 0
+
+
+def test_tpu_worker_filter_stall_chunks_and_fallback() -> None:
+    from training.tpu_xla_worker import _non_stall_chunk_mask
+
+    # 3 chunks: ch0 active play, ch1 pure @10 WAIT draw (stall), ch2 decisive draw-free loss
+    n_seq, seq_t = 3, 16
+    acts = torch.zeros((n_seq, seq_t), dtype=torch.long)
+    acts[0, 4] = ACTION_PLAY_CARD + 10
+    valid = torch.ones((n_seq, seq_t), dtype=torch.bool)
+    type_mask = torch.ones((n_seq, seq_t, 4), dtype=torch.bool)
+    outcomes = torch.tensor([[0.5], [0.5], [0.0]], dtype=torch.float32).expand(n_seq, seq_t)
+    gs = torch.zeros((n_seq, seq_t, GLOBAL_SCALAR_DIM), dtype=torch.float32)
+    gs[1, :, 9] = 1.0  # stall chunk sits at 10.0 elixir with 0 plays
+    shard = {
+        "actions": acts,
+        "valid": valid,
+        "type_mask": type_mask,
+        "outcomes": outcomes,
+        "global_scalars": gs,
+    }
+    keep = _non_stall_chunk_mask(shard)
+    assert keep.tolist() == [True, False, True]
+
+    ds = _ShardDataset(shard, filter_stall_chunks=True)
+    assert ds.raw_len == 2
+
+    # Fallback keeps all chunks if every chunk in the shard is a stall
+    all_stall = dict(shard)
+    all_stall["actions"] = torch.zeros((n_seq, seq_t), dtype=torch.long)
+    all_stall["outcomes"] = torch.full((n_seq, seq_t), 0.5, dtype=torch.float32)
+    all_stall["global_scalars"] = torch.ones((n_seq, seq_t, GLOBAL_SCALAR_DIM))
+    ds_fallback = _ShardDataset(all_stall, filter_stall_chunks=True)
+    assert ds_fallback.raw_len == n_seq

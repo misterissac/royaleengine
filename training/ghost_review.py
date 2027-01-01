@@ -93,6 +93,7 @@ class GhostReviewConfig:
     opp_mode: Literal["everlight", "search_d0", "generalist_b", "mixed"] = "mixed"
     everlight_prob: float = 0.70
     generalist_prob: float = 0.20
+    everlight_sample: bool = True
     everlight_device: str = "auto"
     everlight_firstlight_dir: str | None = None
     everlight_checkpoint: str | None = None
@@ -222,7 +223,7 @@ def _spawn_everlight_if_needed(
             fl_ckpt,
             firstlight_dir=fl_dir,
             device=_resolve_everlight_device(cfg.everlight_device),
-            sample=False,
+            sample=bool(cfg.everlight_sample),
         )
         fl_runner.start_process(wait_ready=True)
         return fl_runner, fl_catalog
@@ -549,7 +550,9 @@ def collect_lost_matches(
                                 )
 
                         if fl_items and fl_runner is not None:
-                            fl_acts = fl_runner.step_batch(fl_items, sample=False)
+                            fl_acts = fl_runner.step_batch(
+                                fl_items, sample=bool(cfg.everlight_sample)
+                            )
                             for i, act1 in zip(fl_env_ids, fl_acts, strict=True):
                                 a1 = int(act1)
                                 actions_mat[i, 1] = (
@@ -1536,6 +1539,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generalist-ckpt", default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--everlight-device", default=None)
+    parser.add_argument(
+        "--everlight-sample", dest="everlight_sample", action="store_true", default=None
+    )
+    parser.add_argument(
+        "--no-everlight-sample", dest="everlight_sample", action="store_false"
+    )
+    parser.add_argument("--max-ticks", type=int, default=None)
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--matches-per-shard", type=int, default=None)
     parser.add_argument("--compress", dest="compress", action="store_true", default=None)
@@ -1560,6 +1570,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.device = str(args.device)
     if args.everlight_device is not None:
         cfg.everlight_device = str(args.everlight_device)
+    if args.everlight_sample is not None:
+        cfg.everlight_sample = bool(args.everlight_sample)
+    if args.max_ticks is not None:
+        cfg.max_ticks = int(args.max_ticks)
     if args.threads is not None:
         cfg.threads = int(args.threads)
     if args.matches_per_shard is not None:

@@ -30,17 +30,19 @@ collector:
   everlight_prob: 0.75
   search_d1_prob: 0.0
   everlight_device: auto
+  everlight_sample: true
   num_envs: 8
   threads: 2
   decision_ticks: 10
   fast_chain_ticks: 1
   max_fast_chain: 3
-  max_ticks: 6000
+  max_ticks: 0
   level: 11
   tower_level: 11
   episodes_total: 2500
   episodes_per_shard: 50
   compress: true
+  drop_zero_play_draws: true
   seq_len: 64
   burn_in: 8
   gamma: 0.998
@@ -79,7 +81,7 @@ ghost_review:
   burn_in: 8
   gamma: 0.998
   decision_ticks: 10
-  max_ticks: 6000
+  max_ticks: 0
   level: 11
   tower_level: 11
   threads: 4
@@ -92,6 +94,7 @@ ghost_review:
   opp_mode: mixed
   everlight_prob: 0.70
   generalist_prob: 0.20
+  everlight_sample: true
   matches_per_shard: 50
   compress: true
   seed: 42
