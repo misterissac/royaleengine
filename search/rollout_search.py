@@ -56,16 +56,19 @@ class BayesianDeckDeterminizer:
         deck_pool: Sequence[DeckSpec] | None = None,
         *,
         vocab_names: Sequence[str] | None = None,
+        champion_cards: Sequence[str] | set[str] | frozenset[str] | None = None,
     ) -> None:
         self.deck_pool: tuple[DeckSpec, ...] = tuple(
             deck_pool if deck_pool is not None else (*META_OPPONENT_DECKS, HOG_26_EQ)
         )
+        self._champion_set: frozenset[str] = frozenset(str(c) for c in (champion_cards or ()))
         normal: set[str] = set()
         evo: set[str] = set()
         hero: set[str] = set()
         for deck in self.deck_pool:
             for card, sl in zip(deck.cards, deck.slots, strict=True):
-                normal.add(card)
+                if card not in self._champion_set:
+                    normal.add(card)
                 if int(sl) == SLOT_EVOLUTION:
                     evo.add(card)
                 elif int(sl) == SLOT_HERO:
@@ -82,6 +85,10 @@ class BayesianDeckDeterminizer:
                     if base in vset:
                         hero.add(base)
         self._normal_pool = tuple(sorted(normal))
+        self._non_champion_normal_pool = (
+            tuple(c for c in self._normal_pool if c not in self._champion_set)
+            or self._normal_pool
+        )
         self._evo_pool = tuple(sorted(evo))
         self._hero_pool = tuple(sorted(hero))
         self._deck_sets = [frozenset(d.cards) for d in self.deck_pool]
@@ -110,6 +117,8 @@ class BayesianDeckDeterminizer:
         seen_set: set[str],
         unseen_slots: Sequence[int],
         rng: np.random.Generator,
+        *,
+        avoid_champions: bool = True,
     ) -> tuple[list[str], list[int]]:
         overlaps = np.array([len(seen_set & ds) for ds in self._deck_sets], dtype=np.float64)
         logits = 2.0 * overlaps
@@ -121,8 +130,8 @@ class BayesianDeckDeterminizer:
         deck_slot_map = self._deck_card_slots[deck_idx]
 
         used: set[str] = set(seen_set)
-        out_cards: list[str] = []
-        out_slots: list[int] = []
+        out_cards: list[str] = [""] * len(unseen_slots)
+        out_slots: list[int] = [0] * len(unseen_slots)
 
         # Sort unseen slots so scarce evo/hero constraints pick first
         ordered_indices = sorted(
@@ -133,6 +142,7 @@ class BayesianDeckDeterminizer:
                 else (1 if int(unseen_slots[idx]) == SLOT_EVOLUTION else 2)
             ),
         )
+        normal_pool = self._non_champion_normal_pool if avoid_champions else self._normal_pool
         for pos_idx in ordered_indices:
             req_flag = int(unseen_slots[pos_idx])
             if req_flag == SLOT_HERO:
@@ -147,32 +157,45 @@ class BayesianDeckDeterminizer:
                     for c in chosen_deck.cards
                     if c not in used
                     and (deck_slot_map.get(c) == SLOT_EVOLUTION or c in self._evo_pool)
+                    and (not avoid_champions or c not in self._champion_set)
                 ]
                 if not cands:
-                    cands = [c for c in self._evo_pool if c not in used]
+                    cands = [
+                        c
+                        for c in self._evo_pool
+                        if c not in used and (not avoid_champions or c not in self._champion_set)
+                    ]
             else:
                 cands = [
                     c
                     for c in chosen_deck.cards
-                    if c not in used and deck_slot_map.get(c) == SLOT_NORMAL
+                    if c not in used
+                    and deck_slot_map.get(c) == SLOT_NORMAL
+                    and (not avoid_champions or c not in self._champion_set)
                 ]
                 if not cands:
-                    cands = [c for c in chosen_deck.cards if c not in used]
+                    cands = [
+                        c
+                        for c in chosen_deck.cards
+                        if c not in used and (not avoid_champions or c not in self._champion_set)
+                    ]
                 if not cands:
-                    cands = [c for c in self._normal_pool if c not in used]
+                    cands = [c for c in normal_pool if c not in used]
 
             if not cands:
                 pool = (
                     self._hero_pool
                     if req_flag == SLOT_HERO
-                    else (self._evo_pool if req_flag == SLOT_EVOLUTION else self._normal_pool)
+                    else (self._evo_pool if req_flag == SLOT_EVOLUTION else normal_pool)
                 )
                 cands = [c for c in pool if c not in used] or list(pool)
+            if not cands:
+                cands = [c for c in normal_pool if c not in used] or list(normal_pool)
 
             pick = cands[int(rng.integers(len(cands)))]
             used.add(pick)
-            out_cards.append(pick)
-            out_slots.append(req_flag)
+            out_cards[pos_idx] = pick
+            out_slots[pos_idx] = req_flag
         return out_cards, out_slots
 
     def sample_worlds(
@@ -181,6 +204,8 @@ class BayesianDeckDeterminizer:
         unseen_slots: Sequence[int],
         num_worlds: int,
         rng: np.random.Generator,
+        *,
+        avoid_champions: bool = False,
     ) -> tuple[list[list[str]], list[list[int]]] | tuple[None, None]:
         """Sample `num_worlds` `(unseen_cards, unseen_slots)` pairs for `fork_fair_determinized`."""
         if len(unseen_slots) == 0:
@@ -192,6 +217,8 @@ class BayesianDeckDeterminizer:
         for idx in range(len(self.deck_pool)):
             rem = self._deck_exact_match(idx, seen_set, req_counter)
             if rem is not None:
+                if avoid_champions and any(c in self._champion_set for c, _ in rem):
+                    continue
                 exact_matches.append(rem)
 
         worlds_cards: list[list[str]] = []
@@ -206,7 +233,9 @@ class BayesianDeckDeterminizer:
             return worlds_cards, worlds_slots
 
         for _ in range(int(num_worlds)):
-            c_w, s_w = self._sample_fallback(seen_set, unseen_slots, rng)
+            c_w, s_w = self._sample_fallback(
+                seen_set, unseen_slots, rng, avoid_champions=True
+            )
             worlds_cards.append(c_w)
             worlds_slots.append(s_w)
         return worlds_cards, worlds_slots
@@ -570,8 +599,15 @@ class RolloutSearchPolicy:
         self._root_encoders = {0: self._make_encoder()}
         self._own_scratch_encoder = self._make_encoder()
         self._opp_scratch_encoder = self._make_encoder(for_opp=True)
+        champion_cards = {
+            name
+            for name in self._bound_vocab
+            if float(self._card_stats.stats_for_name(name)[21]) > 0.5
+        }
         self._determinizer = BayesianDeckDeterminizer(
-            self.deck_pool, vocab_names=self._bound_vocab
+            self.deck_pool,
+            vocab_names=self._bound_vocab,
+            champion_cards=champion_cards,
         )
         if self._resolved_opp_reply_mode() == "heuristic":
             self._opp_teacher = SearchTeacher(
@@ -895,27 +931,71 @@ class RolloutSearchPolicy:
             )
         except Exception as exc:
             msg = str(exc)
-            if flat_unseen_cards is not None and (
-                "not dealt again" in msg or "has played" in msg
-            ):
-                fallback_act = (
-                    int(cands[0][0])
-                    if (suppress_wait and int(greedy_act) == ACTION_WAIT)
-                    else int(greedy_act)
-                )
-                ms = (time.perf_counter() - t_start) * 1000.0
-                self.last_step_stats = SearchStepStats(
-                    False,
-                    n_cands,
-                    0,
-                    fallback_act,
-                    greedy_act,
-                    (fallback_act != greedy_act),
-                    ms,
-                    "unseen_inflight_fallback",
-                )
-                return fallback_act
-            raise
+            is_champion_err = "champion slots" in msg or "would change them" in msg
+            is_inflight_err = "not dealt again" in msg or "has played" in msg
+            if flat_unseen_cards is not None and (is_champion_err or is_inflight_err):
+                retried = False
+                if (
+                    is_champion_err
+                    and self._determinizer is not None
+                    and any(
+                        c in self._determinizer._champion_set
+                        for wc in flat_unseen_cards
+                        for c in wc
+                    )
+                ):
+                    w_c2, w_s2 = self._determinizer.sample_worlds(
+                        seen_cards, unseen_slots, n_worlds, rng, avoid_champions=True
+                    )
+                    if w_c2 is not None and w_s2 is not None:
+                        flat_c2 = [w_c2[w] for w in range(n_worlds) for _ in range(n_cands)]
+                        flat_s2 = [w_s2[w] for w in range(n_worlds) for _ in range(n_cands)]
+                        try:
+                            SnapshotManager.fork_fair_determinized(
+                                vb,
+                                int(env_idx),
+                                int(seat),
+                                scratch,
+                                targets,
+                                world_shuffles,
+                                world_seeds,
+                                unseen_cards=flat_c2,
+                                unseen_slots=flat_s2,
+                            )
+                            retried = True
+                        except Exception as exc2:
+                            msg2 = str(exc2)
+                            if not (
+                                "champion slots" in msg2
+                                or "would change them" in msg2
+                                or "not dealt again" in msg2
+                                or "has played" in msg2
+                            ):
+                                raise
+                if not retried:
+                    fallback_act = (
+                        int(cands[0][0])
+                        if (suppress_wait and int(greedy_act) == ACTION_WAIT)
+                        else int(greedy_act)
+                    )
+                    ms = (time.perf_counter() - t_start) * 1000.0
+                    self.last_step_stats = SearchStepStats(
+                        False,
+                        n_cands,
+                        0,
+                        fallback_act,
+                        greedy_act,
+                        (fallback_act != greedy_act),
+                        ms,
+                        (
+                            "unseen_champion_fallback"
+                            if is_champion_err
+                            else "unseen_inflight_fallback"
+                        ),
+                    )
+                    return fallback_act
+            else:
+                raise
 
         src_dt = max(1, int(vb.metadata.get("config", {}).get("decision_ticks", 5)))
         n_opp_steps = max(1, int(math.ceil(int(self.config.opp_reply_ticks) / src_dt)))

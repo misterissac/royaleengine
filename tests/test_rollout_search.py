@@ -24,7 +24,14 @@ from sim.action_space import (
     NUM_TILES,
 )
 from sim.crforge_snapshot import SnapshotManager
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, SLOT_EVOLUTION, DeckSpec
+from sim.deck_pool import (
+    HOG_26_EQ,
+    META_OPPONENT_DECKS,
+    SLOT_EVOLUTION,
+    SLOT_HERO,
+    SLOT_NORMAL,
+    DeckSpec,
+)
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 
 
@@ -410,7 +417,12 @@ def test_resolved_opp_reply_mode_auto(crforge_paths) -> None:
     inst, tbl = crforge_paths
     stats = CardStatsTable(tbl)
     with VectorBattle(
-        1, 1, install=inst, tables=tbl, config=LadderConfig(decision_ticks=10), jvm_args=default_jvm_args()
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10),
+        jvm_args=default_jvm_args(),
     ) as vb:
         mat = stats.build_vocab_matrix(vb.vocabulary)
         m1 = DilatedResNetGRU(mat, DilatedResNetGRUConfig.smoke()).eval()
@@ -533,3 +545,73 @@ def test_rollout_search_anti_stall_at_10_elixir_and_override_margin(
             act_override = searcher.act_with_vb(vb, 0, 0, rng, allow_search=True)
             assert searcher.last_step_stats is not None
             assert act_override != searcher.last_step_stats.root_greedy_action
+
+
+def test_determinizer_champion_slot_alignment_and_fallback() -> None:
+    rng = np.random.default_rng(707)
+    champ_set = {"MightyMiner", "ArcherQueen", "SkeletonKing"}
+    det = BayesianDeckDeterminizer(champion_cards=champ_set)
+
+    # Fallback preserves unseen_slots index alignment and excludes champions from normal slots
+    unseen_slots = [SLOT_NORMAL, SLOT_EVOLUTION, SLOT_HERO, SLOT_NORMAL]
+    for _ in range(10):
+        cw, sw = det._sample_fallback({"Log", "Cannon"}, unseen_slots, rng, avoid_champions=True)
+        assert sw == unseen_slots
+        assert cw[0] not in champ_set
+        assert cw[1] not in champ_set
+        assert cw[3] not in champ_set
+
+    # avoid_champions=True filters exact matches containing champion cards
+    w_c, w_s = det.sample_worlds(
+        ["RoyalHogs", "Cannon", "Earthquake", "RoyalDelivery", "Skeletons", "IceSpirits", "Log"],
+        [SLOT_NORMAL],
+        4,
+        rng,
+        avoid_champions=True,
+    )
+    assert w_c is not None and w_s is not None
+    assert all(c not in champ_set for wc in w_c for c in wc)
+
+    # Live VectorBattle against royal_hogs_eq (ArcherQueen held in side 1 after a play)
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    rh_eq = next(d for d in META_OPPONENT_DECKS if d.name == "royal_hogs_eq")
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10, level=11, tower_level=11, max_ticks=1800),
+        jvm_args=default_jvm_args(),
+    ) as vb:
+        vb.reset(
+            [707],
+            list(HOG_26_EQ.cards),
+            list(rh_eq.cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(rh_eq.slots),
+        )
+        bot1 = ScriptedBot().bind(vb)
+        mat = stats.build_vocab_matrix(vb.vocabulary)
+        model = DilatedResNetGRU(mat, DilatedResNetGRUConfig.smoke()).eval()
+        cfg = RolloutSearchConfig(
+            num_worlds=1,
+            num_candidates=4,
+            opp_reply_ticks=10,
+            followup_ticks=10,
+            settle_ticks=10,
+            trigger_min_play_prob=0.0,
+        )
+        with RolloutSearchPolicy.from_model(
+            model, config=cfg, device="cpu", install=inst, tables_dir=tbl
+        ).bind(vb) as searcher:
+            for _ in range(45):
+                a0 = searcher.act_with_vb(vb, 0, 0, rng, allow_search=True)
+                assert bool(vb.masks[0, 0, a0])
+                a1 = int(bot1(vb.observations[0, 1], vb.masks[0, 1], rng))
+                vb.actions[0, 0] = a0
+                vb.actions[0, 1] = a1
+                vb.step()
+                if bool(vb.dones[0]):
+                    break
