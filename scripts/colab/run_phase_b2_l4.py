@@ -481,46 +481,50 @@ def main(argv: list[str] | None = None) -> int:
                     "max={max_diff:.6f} tensors={len(diffs)}')"
                 ),
                 f"shards = sorted(Path({str(shard_dir)!r}).glob('*.pt*'))",
-                "sh = _load_shard_file(shards[1 if len(shards) > 1 else 0])",
-                "keep = _non_stall_chunk_mask(sh)",
-                "gs_all = torch.as_tensor(sh['global_scalars']).float()",
-                "val_all = torch.as_tensor(sh['valid']).bool()",
-                "tm_all = torch.as_tensor(sh['type_mask']).bool()",
-                "pend_all = gs_all[..., 33:49:4].sum(dim=-1)",
+                f"anchor_dir = Path({str(out_dir / 'anchor_shards')!r})",
+                "def _pick_hi_and_stall_idx(sh_d):",
+                "    keep_m = _non_stall_chunk_mask(sh_d)",
+                "    gs_all = torch.as_tensor(sh_d['global_scalars']).float()",
+                "    val_all = torch.as_tensor(sh_d['valid']).bool()",
+                "    tm_all = torch.as_tensor(sh_d['type_mask']).bool()",
+                "    pend_all = gs_all[..., 33:49:4].sum(dim=-1)",
                 (
-                    "hi_any = (keep[:, None] & val_all & tm_all[..., 0] & tm_all[..., 1] "
+                    "    hi_any = (keep_m[:, None] & val_all & tm_all[..., 0] & tm_all[..., 1] "
                     "& (gs_all[..., 7] >= 0.985) & (pend_all < 0.5)).any(dim=1)"
                 ),
-                "hi_idx = torch.nonzero(hi_any, as_tuple=False).squeeze(1)[:8]",
+                "    hi_idx = torch.nonzero(hi_any, as_tuple=False).squeeze(1)[:8]",
                 (
-                    "k_idx = hi_idx if int(hi_idx.numel()) > 0 "
-                    "else torch.nonzero(keep, as_tuple=False).squeeze(1)[:8]"
+                    "    k_i = hi_idx if int(hi_idx.numel()) > 0 "
+                    "else torch.nonzero(keep_m, as_tuple=False).squeeze(1)[:8]"
                 ),
-                "st_idx = torch.nonzero(~keep, as_tuple=False).squeeze(1)[:4]",
+                "    s_i = torch.nonzero(~keep_m, as_tuple=False).squeeze(1)[:4]",
+                "    return k_i, s_i",
+                "sh = _load_shard_file(shards[1 if len(shards) > 1 else 0])",
+                "k_idx, st_idx = _pick_hi_and_stall_idx(sh)",
                 "csm = np.asarray(ck['card_stats_matrix'], dtype=np.float32)",
                 "m = build_model_from_config(csm, ck['model_config'], es)",
                 "m.load_state_dict_compat(es, zero_init_new_branches=False)",
                 "m.eval()",
-                "def _eval_chunks(idx_t):",
+                "def _eval_chunks(sh_d, idx_t):",
                 "    obs = {}",
                 "    for k in _ACTOR_SHARD_KEYS:",
-                "        if k in sh:",
-                "            t = torch.as_tensor(sh[k])[idx_t, :32]",
+                "        if k in sh_d:",
+                "            t = torch.as_tensor(sh_d[k])[idx_t, :32]",
                 (
                     "            t = t.long() if k in _INT64_ID_KEYS else "
                     "(t.float() if t.dtype == torch.float16 else t)"
                 ),
                 "            obs[k] = t.transpose(0, 1).contiguous()",
                 (
-                    "    dones = torch.as_tensor(sh['dones'])[idx_t, :32]"
+                    "    dones = torch.as_tensor(sh_d['dones'])[idx_t, :32]"
                     ".float().transpose(0, 1).contiguous()"
                 ),
                 (
-                    "    val = torch.as_tensor(sh['valid'])[idx_t, :32]"
+                    "    val = torch.as_tensor(sh_d['valid'])[idx_t, :32]"
                     ".bool().transpose(0, 1).contiguous()"
                 ),
                 (
-                    "    acts = torch.as_tensor(sh['actions'])[idx_t, :32]"
+                    "    acts = torch.as_tensor(sh_d['actions'])[idx_t, :32]"
                     ".long().transpose(0, 1).contiguous()"
                 ),
                 "    n_b = int(idx_t.shape[0])",
@@ -549,11 +553,19 @@ def main(argv: list[str] | None = None) -> int:
                 "        p10_mean = float(p_pl[a10].mean()) if a10.any() else 0.0",
                 "        g10 = int((g_pl & a10).sum())",
                 "        return tv, vd, rec_pl, g10, int(a10.sum()), p10_mean",
-                "tv, vd, rec_pl, g10, n10, p10_mean = _eval_chunks(k_idx)",
+                "tv, vd, rec_pl, g10, n10, p10_mean = _eval_chunks(sh, k_idx)",
                 "if int(st_idx.numel()) > 0:",
-                "    _, _, _, sg10, sn10, sp10_mean = _eval_chunks(st_idx)",
+                "    _, _, _, sg10, sn10, sp10_mean = _eval_chunks(sh, st_idx)",
                 "else:",
                 "    sg10, sn10, sp10_mean = 0, 0, 0.0",
+                "if n10 == 0 and anchor_dir.is_dir():",
+                "    anc_shards = sorted(anchor_dir.glob('*.pt*'))",
+                "    if anc_shards:",
+                "        sh_anc = _load_shard_file(anc_shards[1 if len(anc_shards) > 1 else 0])",
+                "        ak_idx, ast_idx = _pick_hi_and_stall_idx(sh_anc)",
+                "        _, _, _, g10, n10, p10_mean = _eval_chunks(sh_anc, ak_idx)",
+                "        if int(ast_idx.numel()) > 0:",
+                "            _, _, _, sg10, sn10, sp10_mean = _eval_chunks(sh_anc, ast_idx)",
                 (
                     "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f} "
                     "play_recall={rec_pl:.3f} at10_clean_gplay={g10}/{n10} "

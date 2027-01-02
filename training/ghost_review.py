@@ -712,14 +712,17 @@ def collect_lost_matches(
                                                 lethal_eq_hp_threshold=cfg.lethal_eq_hp_threshold,
                                                 wasteful_eq_hp_threshold=cfg.wasteful_eq_hp_threshold,
                                             )
-                                            lost_chunks = [
-                                                ch
-                                                for ch in all_lost
-                                                if "contrastive_eq_sign" in ch
-                                                and bool(
+                                            lost_chunks = []
+                                            for ch in all_lost:
+                                                if "contrastive_eq_sign" in ch and bool(
                                                     np.any(ch["contrastive_eq_sign"] < -0.5)
-                                                )
-                                            ]
+                                                ):
+                                                    ch["sample_weight"] = np.where(
+                                                        ch["contrastive_eq_sign"] < -0.5,
+                                                        ch["sample_weight"],
+                                                        np.float32(0.0),
+                                                    )
+                                                    lost_chunks.append(ch)
                                         records.append(
                                             LostMatchRecord(
                                                 replay_json=replay_str,
@@ -1113,7 +1116,7 @@ def ghost_review_match(
         improved = False
         phi_gain = 0.0
         if best_g is not None:
-            best_win, _, best_phi = best_key
+            best_win, best_cd, best_phi = best_key
             phi_gain = float(best_phi - record.orig_final_phi)
             improved = (best_win == 1) or (phi_gain >= float(cfg.min_phi_improvement))
             if improved and bufs[best_g]["rows"]:
@@ -1129,7 +1132,7 @@ def ghost_review_match(
                     "sample_weight": np.full(
                         len(buf["actions"]), float(cfg.ghost_sample_weight), dtype=np.float32
                     ),
-                    "outcome_target": 1.0 if best_win == 1 else 0.5,
+                    "outcome_target": 1.0 if best_win == 1 else (0.0 if best_cd < 0 else 0.5),
                 }
                 for k in buf["obs_keys"]:
                     ep_dict[k] = np.stack([r[k] for r in buf["rows"]], axis=0)

@@ -483,6 +483,9 @@ def test_contrastive_eq_loss_direction() -> None:
     model.train()
 
     bsz, seq_t = 2, 10
+    gs = torch.zeros((bsz, seq_t, GLOBAL_SCALAR_DIM), dtype=torch.float32)
+    gs[0, :, 15] = 0.10  # low enemy left princess -> lethal EQ
+    gs[1, :, 15] = 0.95  # healthy enemy left princess -> wasteful EQ
     hand_ids = torch.zeros((bsz, seq_t, 4), dtype=torch.long)
     hand_ids[:, :, 0] = 2  # Earthquake
     actions = torch.zeros((bsz, seq_t), dtype=torch.long)
@@ -498,7 +501,7 @@ def test_contrastive_eq_loss_direction() -> None:
         "grid_base": torch.zeros((bsz, seq_t, GRID_BASE_CHANNELS, 32, 18), dtype=torch.float32),
         "grid_friendly_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
         "grid_enemy_ids": torch.zeros((bsz, seq_t, 32, 18), dtype=torch.long),
-        "global_scalars": torch.zeros((bsz, seq_t, GLOBAL_SCALAR_DIM), dtype=torch.float32),
+        "global_scalars": gs,
         "hand_meta": torch.zeros((bsz, seq_t, 4, HAND_META_DIM), dtype=torch.float32),
         "hand_ids": hand_ids,
         "next_id": torch.zeros((bsz, seq_t), dtype=torch.long),
@@ -585,10 +588,122 @@ def test_contrastive_eq_loss_direction() -> None:
     assert torch.isfinite(loss)
     assert torch.isfinite(stats_d["ceq_loss"])
     assert float(stats_d["ceq_loss"].item()) > 0.0
-    loss.backward()
-    for p in model.parameters():
-        if p.grad is not None:
-            assert torch.isfinite(p.grad).all()
+
+    def _eq_play_probs() -> tuple[float, float]:
+        model.eval()
+        with torch.no_grad():
+            seq_obs = {
+                k: v.transpose(0, 1).contiguous()
+                for k, v in batch.items()
+                if torch.is_tensor(v) and v.ndim >= 2
+            }
+            dones = batch["dones"].transpose(0, 1).float().contiguous()
+            dist_ev, _, _, _ = model.forward_sequence(
+                seq_obs,
+                model.init_hidden(bsz, torch.device("cpu")),
+                dones,
+                include_critic_full=True,
+            )
+            lp_t_ev, lp_s_ev, _ = model.action_head._log_probs(dist_ev)
+            p_eq_ev = (lp_t_ev[:, 1] + lp_s_ev[:, 0]).exp().reshape(seq_t, bsz)
+            return float(p_eq_ev[5, 0].item()), float(p_eq_ev[5, 1].item())
+
+    p_pos_0, p_neg_0 = _eq_play_probs()
+    model.train()
+    opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+    for _ in range(10):
+        opt.zero_grad()
+        l_step, _ = _compute_supervised_batch_loss(
+            model,
+            batch,
+            device=torch.device("cpu"),
+            use_bf16=False,
+            burn_in=2,
+            type_loss_weight=1.0,
+            slot_loss_weight=1.0,
+            tile_loss_weight=1.0,
+            value_coef=0.5,
+            v_obs_coef=0.25,
+            p_win_coef=0.25,
+            type_play_pos_weight=1.5,
+            slot_label_smoothing=0.0,
+            spell_weight=1.0,
+            eq_weight=2.0,
+            wb_weight=1.0,
+            ability_weight=1.0,
+            mirror_augment=False,
+            alpha_stage=1.0,
+            beta_hp=0.20,
+            contrastive_eq_coef=0.5,
+        )
+        l_step.backward()
+        for p in model.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+        opt.step()
+    p_pos_1, p_neg_1 = _eq_play_probs()
+    assert p_pos_1 > p_pos_0
+    assert p_pos_1 > p_neg_1
+
+    # Verify ghost_review lost chunk (outcomes=0.0, sample_weight=1.5, one ceq_sign=-1.0 frame)
+    # has zero BC NLL on all frames while ceq_loss pushes P(PLAY & EQ) strictly DOWN
+    neg_lost_batch = {k: (v[1:2].clone() if torch.is_tensor(v) else v) for k, v in batch.items()}
+    neg_lost_batch["outcomes"] = torch.zeros((1, seq_t), dtype=torch.float32)
+    neg_lost_batch["sample_weight"] = torch.full((1, seq_t), 1.5, dtype=torch.float32)
+    neg_lost_batch["actions"][:, 4] = ACTION_PLAY_CARD + 1 * NUM_TILES + 10
+
+    def _neg_only_eq_prob() -> float:
+        model.eval()
+        with torch.no_grad():
+            seq_obs = {
+                k: v.transpose(0, 1).contiguous()
+                for k, v in neg_lost_batch.items()
+                if torch.is_tensor(v) and v.ndim >= 2
+            }
+            dones_n = neg_lost_batch["dones"].transpose(0, 1).float().contiguous()
+            dist_ev, _, _, _ = model.forward_sequence(
+                seq_obs,
+                model.init_hidden(1, torch.device("cpu")),
+                dones_n,
+                include_critic_full=True,
+            )
+            lp_t_ev, lp_s_ev, _ = model.action_head._log_probs(dist_ev)
+            return float((lp_t_ev[5, 1] + lp_s_ev[5, 0]).exp().item())
+
+    p_neg_before = _neg_only_eq_prob()
+    model.train()
+    opt_neg = torch.optim.Adam(model.parameters(), lr=2e-3)
+    for _ in range(5):
+        opt_neg.zero_grad()
+        l_neg, st_neg = _compute_supervised_batch_loss(
+            model,
+            neg_lost_batch,
+            device=torch.device("cpu"),
+            use_bf16=False,
+            burn_in=2,
+            type_loss_weight=1.0,
+            slot_loss_weight=1.0,
+            tile_loss_weight=1.0,
+            value_coef=0.0,
+            v_obs_coef=0.0,
+            p_win_coef=0.0,
+            type_play_pos_weight=1.5,
+            slot_label_smoothing=0.0,
+            spell_weight=1.0,
+            eq_weight=2.0,
+            wb_weight=1.0,
+            ability_weight=1.0,
+            mirror_augment=False,
+            contrastive_eq_coef=0.5,
+        )
+        assert float(st_neg["type_nll"].item()) == 0.0
+        assert float(st_neg["slot_nll"].item()) == 0.0
+        assert float(st_neg["tile_nll"].item()) == 0.0
+        assert float(st_neg["ceq_loss"].item()) > 0.0
+        l_neg.backward()
+        opt_neg.step()
+    p_neg_after = _neg_only_eq_prob()
+    assert p_neg_after < p_neg_before
 
 
 def test_ghost_review_8x_counterfactual_replay(tmp_path: Path) -> None:
@@ -1412,3 +1527,97 @@ def test_tpu_worker_high_elixir_anti_stall_margin_and_wait_mask() -> None:
     )
     assert "--high-elixir-wait-weight" in cmd
     assert "--high-elixir-play-margin-coef" in cmd
+    assert "--anchor-only-value-loss" in cmd
+
+
+def test_anchor_only_value_loss_and_stage_cli_override(tmp_path: Path) -> None:
+    from scripts.kaggle_tpu_kernel import train_tpu_v32_offline
+
+    def _make_tiny_shard(path: Path, vm_val: float, pv_val: float) -> None:
+        torch.save(
+            {
+                "actions": torch.zeros((2, 8), dtype=torch.long),
+                "valid": torch.ones((2, 8), dtype=torch.bool),
+                "outcomes": torch.ones((2, 8), dtype=torch.float32),
+                "value_mask": torch.full((2, 8), vm_val, dtype=torch.float32),
+                "priv_valid": torch.full((2, 8), pv_val, dtype=torch.float32),
+            },
+            path,
+        )
+
+    ghost_p = tmp_path / "ghost_0000.pt"
+    anchor_p = tmp_path / "anc_0000.pt"
+    _make_tiny_shard(ghost_p, 1.0, 1.0)
+    _make_tiny_shard(anchor_p, 1.0, 1.0)
+
+    ds = _ShardDataset([ghost_p, anchor_p], zero_value_mask_paths={ghost_p})
+    assert float(ds.data["value_mask"][:2].abs().max()) == 0.0
+    assert float(ds.data["priv_valid"][:2].abs().max()) == 0.0
+    assert float(ds.data["value_mask"][2:].min()) == 1.0
+    assert float(ds.data["priv_valid"][2:].min()) == 1.0
+
+    # Also test fallback construction when a shard has no value_mask tensor
+    ghost_novm = tmp_path / "ghost_novm.pt"
+    anchor_novm = tmp_path / "anc_novm.pt"
+    for p in (ghost_novm, anchor_novm):
+        torch.save(
+            {
+                "actions": torch.zeros((2, 8), dtype=torch.long),
+                "valid": torch.ones((2, 8), dtype=torch.bool),
+                "outcomes": torch.ones((2, 8), dtype=torch.float32),
+            },
+            p,
+        )
+    ds_novm = _ShardDataset([ghost_novm, anchor_novm], zero_value_mask_paths={ghost_novm})
+    assert float(ds_novm.data["value_mask"][:2].abs().max()) == 0.0
+    assert float(ds_novm.data["value_mask"][2:].min()) == 1.0
+
+    # Verify CLI overrides are not clobbered by resolve_stage_settings("ghost_distill_a")
+    out_dir = tmp_path / "cli_out"
+    (tmp_path / "anc_dir").mkdir()
+    _make_tiny_shard(tmp_path / "anc_dir" / "anc_0.pt", 1.0, 1.0)
+    sh_dir = tmp_path / "sh_dir"
+    sh_dir.mkdir()
+    _make_tiny_shard(sh_dir / "sh_0.pt", 1.0, 1.0)
+
+    captured_cmds: list[list[str]] = []
+    orig_run = train_tpu_v32_offline._run
+    try:
+        train_tpu_v32_offline._run = lambda cmd, **kw: captured_cmds.append(list(cmd))
+        rc = train_tpu_v32_offline.main(
+            [
+                "--config",
+                str(REPO_ROOT / "configs" / "phase_b2_pretrain_v32.yaml"),
+                "--stage",
+                "ghost_distill_a",
+                "--no-hf",
+                "--use-tpu",
+                "0",
+                "--shard-dir",
+                str(sh_dir),
+                "--anchor-shard-dir",
+                str(tmp_path / "anc_dir"),
+                "--out-dir",
+                str(out_dir),
+                "--ckpt-in",
+                "none",
+                "--epochs",
+                "2",
+                "--lr",
+                "7.5e-5",
+                "--lr-end",
+                "1.5e-5",
+                "--anchor-only-value-loss",
+                "0",
+            ]
+        )
+        assert rc == 0
+    finally:
+        train_tpu_v32_offline._run = orig_run
+
+    assert len(captured_cmds) == 1
+    cmd_out = captured_cmds[0]
+    assert cmd_out[cmd_out.index("--epochs") + 1] == "2"
+    assert float(cmd_out[cmd_out.index("--lr") + 1]) == 7.5e-5
+    assert float(cmd_out[cmd_out.index("--lr-end") + 1]) == 1.5e-5
+    assert cmd_out[cmd_out.index("--anchor-only-value-loss") + 1] == "0"

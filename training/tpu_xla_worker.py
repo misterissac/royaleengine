@@ -257,6 +257,23 @@ def _compute_supervised_batch_loss(
 
     is_play = valid_flat & is_play_raw & type_legal & slot_legal & tile_legal
     policy_valid = valid_flat & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
+    has_ceq = "contrastive_eq_sign" in batch
+    if has_ceq:
+        eq_sign_tb = (
+            batch["contrastive_eq_sign"].to(device, non_blocking=nb).transpose(0, 1).float()
+        )
+        eq_sign = eq_sign_tb.reshape(n_flat)
+        is_ceq_neg = is_play & (eq_sign < -0.5)
+        chunk_is_neg_lost = (
+            (eq_sign_tb < -0.5).any(dim=0, keepdim=True)
+            & (outcomes.amin(dim=0, keepdim=True) < 0.25)
+            & (sample_w.amax(dim=0, keepdim=True) > 1.0)
+        ).expand(t_len, bsz).reshape(n_flat)
+        bc_keep_f = ((~is_ceq_neg) & (~chunk_is_neg_lost)).float()
+    else:
+        eq_sign = None
+        bc_keep_f = torch.ones_like(valid_f)
+
     has_gs = "global_scalars" in seq_obs and seq_obs["global_scalars"].shape[-1] >= 49
     if has_gs:
         g_flat = seq_obs["global_scalars"].reshape(n_flat, -1)
@@ -282,7 +299,7 @@ def _compute_supervised_batch_loss(
             torch.full_like(valid_f, float(high_elixir_wait_weight)),
             pos_w,
         )
-    w_type = policy_valid.float() * pos_w * sample_w.reshape(n_flat)
+    w_type = policy_valid.float() * pos_w * sample_w.reshape(n_flat) * bc_keep_f
     type_nll = (-lp_t * w_type).sum() / w_type.sum().clamp_min(1.0)
 
     hi_margin_coef = float(high_elixir_play_margin_coef)
@@ -305,7 +322,7 @@ def _compute_supervised_batch_loss(
     sb_w = torch.where(is_eq.reshape(n_flat), torch.full_like(sb_w, float(eq_weight)), sb_w)
 
     slot_multi = is_play & (dist_f.slot_mask.sum(dim=-1) > 1)
-    w_slot = slot_multi.float() * sb_w * sample_w.reshape(n_flat)
+    w_slot = slot_multi.float() * sb_w * sample_w.reshape(n_flat) * bc_keep_f
     eps_ls = float(slot_label_smoothing)
     if eps_ls > 0.0:
         _, lp_slot_all, _ = model.action_head._log_probs(dist_f)
@@ -318,7 +335,7 @@ def _compute_supervised_batch_loss(
         slot_loss_vec = -lp_s
     slot_nll = (slot_loss_vec * w_slot).sum() / w_slot.sum().clamp_min(1.0)
 
-    w_tile = is_play.float() * sb_w * sample_w.reshape(n_flat)
+    w_tile = is_play.float() * sb_w * sample_w.reshape(n_flat) * bc_keep_f
     tile_nll = (-lp_tl * w_tile).sum() / w_tile.sum().clamp_min(1.0)
 
     vo_loss = 0.5 * ((vo_flat - rets_flat.clamp(-1.0, 1.0)).pow(2) * vw_flat).sum() / vw_sum
@@ -349,20 +366,13 @@ def _compute_supervised_batch_loss(
     pw_bce = fn.binary_cross_entropy_with_logits(pw_flat, pw_target, reduction="none")
     pw_loss = (pw_bce * vw_flat).sum() / vw_sum
 
-    if float(contrastive_eq_coef) > 0.0 and "contrastive_eq_sign" in batch:
-        eq_sign = (
-            batch["contrastive_eq_sign"]
-            .to(device, non_blocking=nb)
-            .transpose(0, 1)
-            .float()
-            .reshape(n_flat)
-        )
+    if float(contrastive_eq_coef) > 0.0 and eq_sign is not None:
         joint_lp = lp_t + lp_s + lp_tl
         ceq_pos_m = (is_play & (eq_sign > 0.5)).float()
         ceq_neg_m = (is_play & (eq_sign < -0.5)).float()
         ceq_pos = (-joint_lp * ceq_pos_m).sum() / ceq_pos_m.sum().clamp_min(1.0)
-        p_joint = joint_lp.exp().clamp(max=0.999)
-        ceq_neg = (-torch.log1p(-p_joint) * ceq_neg_m).sum() / ceq_neg_m.sum().clamp_min(1.0)
+        p_eq = (lp_t + lp_s).exp().clamp(min=0.0, max=0.999)
+        ceq_neg = (-torch.log1p(-p_eq) * ceq_neg_m).sum() / ceq_neg_m.sum().clamp_min(1.0)
         ceq_loss = ceq_pos + ceq_neg
     else:
         ceq_loss = torch.zeros((), device=device, dtype=torch.float32)
@@ -470,9 +480,12 @@ class _ShardDataset(torch.utils.data.Dataset):
         target_len: int = 0,
         *,
         filter_stall_chunks: bool = False,
+        zero_value_mask_paths: set[Path] | frozenset[Path] | None = None,
     ) -> None:
         self.metadata: dict[str, Any] = {}
         if isinstance(shard_or_paths, list):
+            zero_set = set(zero_value_mask_paths or ())
+            is_zero_val = [p in zero_set for p in shard_or_paths]
             loaded = [_load_shard_file(p) for p in shard_or_paths]
             if loaded and isinstance(loaded[0].get("metadata"), dict):
                 self.metadata = dict(loaded[0]["metadata"])
@@ -488,15 +501,27 @@ class _ShardDataset(torch.utils.data.Dataset):
                     )
                 )
             )
-            self.keys = common_keys
+            shard_shapes = [tuple(torch.as_tensor(sh["actions"]).shape) for sh in loaded]
+            self.keys = list(common_keys)
             self.data: dict[str, torch.Tensor] = {}
             for k in self.keys:
                 parts = []
-                for sh in loaded:
+                for idx_s, sh in enumerate(loaded):
                     arr = sh[k]
                     t = torch.from_numpy(np.asarray(arr)) if isinstance(arr, np.ndarray) else arr
+                    if k in ("value_mask", "priv_valid") and is_zero_val[idx_s]:
+                        t = torch.zeros_like(t)
                     parts.append(t)
                 self.data[k] = torch.cat(parts, dim=0)
+            if any(is_zero_val) and "value_mask" not in self.data:
+                vm_parts = [
+                    torch.zeros(shp, dtype=torch.float32)
+                    if is_zero_val[idx_s]
+                    else torch.ones(shp, dtype=torch.float32)
+                    for idx_s, shp in enumerate(shard_shapes)
+                ]
+                self.data["value_mask"] = torch.cat(vm_parts, dim=0)
+                self.keys = sorted(set(self.keys) | {"value_mask"})
             del loaded
         else:
             if isinstance(shard_or_paths.get("metadata"), dict):
@@ -808,13 +833,20 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         optimizer, T_max=max(1, total_steps), eta_min=lr_min
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    anchor_only_value_loss = bool(flags.get("anchor_only_value_loss", False))
+    zero_val_paths = (
+        (set(shard_paths) - set(anchor_paths))
+        if (anchor_only_value_loss and anchor_paths)
+        else set()
+    )
     if (not use_tpu) and device.type == "cuda" and is_master:
         major, minor = torch.cuda.get_device_capability(device)
         print(
             f"[GPU-Worker] device={torch.cuda.get_device_name(device)} cap={major}.{minor} "
             f"amp={amp_dtype} batch={batch_seqs} accum={grad_accum_steps} "
             f"grad_ckpt={bool(flags.get('grad_checkpoint', False))} "
-            f"filter_stall={filter_stall_chunks} est_chunks={sum(shard_counts.values())}",
+            f"filter_stall={filter_stall_chunks} anchor_only_val={bool(zero_val_paths)} "
+            f"est_chunks={sum(shard_counts.values())}",
             flush=True,
         )
 
@@ -871,7 +903,10 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
 
     def _load_group_dataset(grp: list[Path]) -> _ShardDataset:
         ds = _ShardDataset(
-            grp, target_len=0, filter_stall_chunks=filter_stall_chunks
+            grp,
+            target_len=0,
+            filter_stall_chunks=filter_stall_chunks,
+            zero_value_mask_paths=zero_val_paths,
         )
         ds.target_len = max(
             eff_batch, ((ds.raw_len + eff_batch - 1) // eff_batch) * eff_batch
@@ -892,6 +927,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
         ep_type = torch.zeros((), device=device)
         ep_slot = torch.zeros((), device=device)
         ep_tile = torch.zeros((), device=device)
+        ep_vo = torch.zeros((), device=device)
+        ep_pw = torch.zeros((), device=device)
         ep_ceq = torch.zeros((), device=device)
         ep_hi_margin = torch.zeros((), device=device)
         n_batches = 0
@@ -1028,6 +1065,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                     ep_type = ep_type + st["type_nll"]
                     ep_slot = ep_slot + st["slot_nll"]
                     ep_tile = ep_tile + st["tile_nll"]
+                    ep_vo = ep_vo + st["vo_loss"]
+                    ep_pw = ep_pw + st["pw_loss"]
                     ep_ceq = ep_ceq + st["ceq_loss"]
                     ep_hi_margin = ep_hi_margin + st["hi_margin"]
                     n_batches += 1
@@ -1040,6 +1079,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                         f"type={float(ep_type.cpu().item()) * inv_cur:.4f} "
                         f"slot={float(ep_slot.cpu().item()) * inv_cur:.4f} "
                         f"tile={float(ep_tile.cpu().item()) * inv_cur:.4f} "
+                        f"vo={float(ep_vo.cpu().item()) * inv_cur:.4f} "
+                        f"pw={float(ep_pw.cpu().item()) * inv_cur:.4f} "
                         f"hi={float(ep_hi_margin.cpu().item()) * inv_cur:.4f} "
                         f"elapsed={time.monotonic() - ep_t0:.1f}s",
                         flush=True,
@@ -1088,6 +1129,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             "type_nll": float(ep_type.cpu().item()) * inv_n,
             "slot_nll": float(ep_slot.cpu().item()) * inv_n,
             "tile_nll": float(ep_tile.cpu().item()) * inv_n,
+            "vo_loss": float(ep_vo.cpu().item()) * inv_n,
+            "pw_loss": float(ep_pw.cpu().item()) * inv_n,
             "ceq_loss": float(ep_ceq.cpu().item()) * inv_n,
             "hi_margin": float(ep_hi_margin.cpu().item()) * inv_n,
             "lr": float(scheduler.get_last_lr()[0]),
@@ -1098,7 +1141,8 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
             print(
                 f"[{tag}] ep={ep}/{epochs} loss={last_metrics['loss']:.4f} "
                 f"type={last_metrics['type_nll']:.4f} slot={last_metrics['slot_nll']:.4f} "
-                f"tile={last_metrics['tile_nll']:.4f} ceq={last_metrics['ceq_loss']:.4f} "
+                f"tile={last_metrics['tile_nll']:.4f} vo={last_metrics['vo_loss']:.4f} "
+                f"pw={last_metrics['pw_loss']:.4f} ceq={last_metrics['ceq_loss']:.4f} "
                 f"hi={last_metrics['hi_margin']:.4f} lr={last_metrics['lr']:.2e}",
                 flush=True,
             )
@@ -1208,6 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-tpu", type=int, default=1)
     parser.add_argument("--grad-checkpoint", type=int, default=0)
     parser.add_argument("--filter-stall-chunks", type=int, default=1)
+    parser.add_argument("--anchor-only-value-loss", type=int, default=0)
     parser.add_argument("--high-elixir-wait-weight", type=float, default=0.0)
     parser.add_argument("--high-elixir-play-min-elixir", type=float, default=0.985)
     parser.add_argument("--high-elixir-play-margin", type=float, default=1.5)
@@ -1265,6 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
         "use_tpu": use_tpu,
         "grad_checkpoint": bool(args.grad_checkpoint),
         "filter_stall_chunks": bool(args.filter_stall_chunks),
+        "anchor_only_value_loss": bool(args.anchor_only_value_loss),
         "high_elixir_wait_weight": float(args.high_elixir_wait_weight),
         "high_elixir_play_min_elixir": float(args.high_elixir_play_min_elixir),
         "high_elixir_play_margin": float(args.high_elixir_play_margin),

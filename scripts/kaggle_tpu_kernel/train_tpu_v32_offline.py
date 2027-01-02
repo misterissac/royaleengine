@@ -314,6 +314,8 @@ def build_worker_command(
         str(int(bool(worker_cfg.get("grad_checkpoint", False)))),
         "--filter-stall-chunks",
         str(int(bool(worker_cfg.get("filter_stall_chunks", True)))),
+        "--anchor-only-value-loss",
+        str(int(bool(worker_cfg.get("anchor_only_value_loss", False)))),
         "--high-elixir-wait-weight",
         str(float(worker_cfg.get("high_elixir_wait_weight", 0.0))),
         "--high-elixir-play-min-elixir",
@@ -368,6 +370,9 @@ def resolve_stage_settings(
         worker_cfg["epochs"] = int(worker_cfg.get("ghost_epochs", 4))
         worker_cfg["anchor_shards_per_group"] = int(
             worker_cfg.get("ghost_anchor_shards_per_group", 2)
+        )
+        worker_cfg["anchor_only_value_loss"] = bool(
+            worker_cfg.get("ghost_anchor_only_value_loss", True)
         )
         return {
             "shard_prefix": str(
@@ -433,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr-end", type=float, default=0.0)
     parser.add_argument("--grad-checkpoint", type=int, default=-1)
     parser.add_argument("--filter-stall-chunks", type=int, default=-1)
+    parser.add_argument("--anchor-only-value-loss", type=int, default=-1)
     parser.add_argument("--ema-decay", type=float, default=0.0)
     parser.add_argument("--high-elixir-wait-weight", type=float, default=-1.0)
     parser.add_argument("--high-elixir-play-min-elixir", type=float, default=0.0)
@@ -472,6 +478,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sync_cfg = dict(cfg.get("checkpoint_sync") or {})
     worker_cfg = dict(cfg.get("worker") or {})
+    model_cfg = dict(cfg.get("model") or {})
+    stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
     if args.use_tpu in (0, 1):
         worker_cfg["use_tpu"] = bool(args.use_tpu)
     if args.batch_seqs > 0:
@@ -492,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["grad_checkpoint"] = bool(args.grad_checkpoint)
     if args.filter_stall_chunks in (0, 1):
         worker_cfg["filter_stall_chunks"] = bool(args.filter_stall_chunks)
+    if args.anchor_only_value_loss in (0, 1):
+        worker_cfg["anchor_only_value_loss"] = bool(args.anchor_only_value_loss)
     if args.ema_decay > 0.0:
         worker_cfg["ema_decay"] = float(args.ema_decay)
     if args.high_elixir_wait_weight >= 0.0:
@@ -502,8 +512,6 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["high_elixir_play_margin"] = float(args.high_elixir_play_margin)
     if args.high_elixir_play_margin_coef >= 0.0:
         worker_cfg["high_elixir_play_margin_coef"] = float(args.high_elixir_play_margin_coef)
-    model_cfg = dict(cfg.get("model") or {})
-    stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
 
     stage_tag = str(args.stage or "default").strip().lower() or "default"
     run_base = (
