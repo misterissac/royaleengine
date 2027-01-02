@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,18 +13,21 @@ from eval.gauntlet import PolicyWrapper
 from eval.rl_gate import (
     EpisodeRecord,
     GateConfig,
+    _summarize_tactical,
     audit_records,
     cluster_bootstrap_mean_ci,
     evaluate_gate,
     evaluate_policy_records,
     exact_mcnemar_pvalue,
+    load_records_json,
     paired_cluster_bootstrap_ci,
+    save_records_json,
     validate_opponent_checkpoint,
     wilson_ci,
 )
 from features.card_stats import CardStatsTable
 from models.dilated_resnet_gru import DilatedResNetGRU, DilatedResNetGRUConfig
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, get_deck_pool
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 from teachers.search_teacher import SearchTeacher
 
@@ -266,3 +270,118 @@ def test_policy_wrapper_act_batch_parity_and_v31_shrinking_streams(mirror_averag
                 vb.actions[i, 0] = bot(vb.observations[i, 0], vb.masks[i, 0], rng_bot)
                 vb.actions[i, 1] = bot(vb.observations[i, 1], vb.masks[i, 1], rng_bot)
             vb.step()
+
+
+def test_tactical_summary_records_roundtrip_and_multideck_own(tmp_path: Path) -> None:
+    r0 = EpisodeRecord(
+        pair_id=0,
+        deck_name="xbow_30",
+        archetype="siege",
+        seed=30_000,
+        cand_seat=0,
+        outcome=1.0,
+        won=True,
+        draw=False,
+        truncated=False,
+        fault=0,
+        crowns_own=1,
+        crowns_opp=0,
+        crown_diff=1,
+        ticks=3600,
+        duration_min=3.0,
+        cand_plays=20,
+        cand_abilities=2,
+        cand_ppm=6.67,
+        opp_plays=22,
+        opp_abilities=1,
+        opp_cards_per_game=22.0,
+        cand_wait10_clean=0,
+        cand_wait10_clean_total=5,
+        own_deck_name="hog_26_eq",
+        cand_fast_chain_plays=2,
+        cand_cannons=4,
+        cand_high_cannons=1,
+        cand_eq_plays=3,
+        cand_log_plays=5,
+        cand_lethal_eq_opps=2,
+        cand_lethal_eq_hits=2,
+        cand_ot_lethal_eq_opps=2,
+        cand_ot_lethal_eq_hits=1,
+        cand_ot_lethal_eq_window=True,
+        cand_ot_lethal_eq_cast=True,
+    )
+    r1 = EpisodeRecord(
+        pair_id=0,
+        deck_name="xbow_30",
+        archetype="siege",
+        seed=30_000,
+        cand_seat=1,
+        outcome=0.0,
+        won=False,
+        draw=False,
+        truncated=False,
+        fault=0,
+        crowns_own=0,
+        crowns_opp=1,
+        crown_diff=-1,
+        ticks=3600,
+        duration_min=3.0,
+        cand_plays=20,
+        cand_abilities=0,
+        cand_ppm=6.67,
+        opp_plays=24,
+        opp_abilities=0,
+        opp_cards_per_game=24.0,
+        cand_wait10_clean=0,
+        cand_wait10_clean_total=5,
+        own_deck_name="hog_26_eq",
+        cand_fast_chain_plays=0,
+        cand_cannons=4,
+        cand_high_cannons=2,
+        cand_eq_plays=1,
+        cand_log_plays=3,
+        cand_lethal_eq_opps=2,
+        cand_lethal_eq_hits=0,
+        cand_ot_lethal_eq_opps=2,
+        cand_ot_lethal_eq_hits=1,
+        cand_ot_lethal_eq_window=True,
+        cand_ot_lethal_eq_cast=False,
+    )
+    tac = _summarize_tactical([r0, r1])
+    assert tac["cannons_total"] == 8
+    assert tac["cannons_high"] == 3
+    assert tac["high_anti_eq_cannon_rate"] == pytest.approx(0.375)
+    assert tac["fast_chain_play_frac"] == pytest.approx(0.05)
+    assert tac["ot_lethal_eq_play_rate"] == pytest.approx(0.5)
+    assert tac["ot_lethal_eq_cast_rate"] == pytest.approx(0.5)
+    assert tac["ot_lethal_eq_finish_rate"] == pytest.approx(0.5)
+
+    rec_p = save_records_json([r0, r1], tmp_path / "records.json")
+    loaded = load_records_json(rec_p)
+    assert loaded == [r0, r1]
+    verdict = evaluate_gate([r0, r1], loaded, GateConfig(min_games=2))
+    assert verdict.paired is not None
+    assert verdict.paired.delta_score == pytest.approx(0.0)
+    assert verdict.tactical["high_anti_eq_cannon_rate"] == pytest.approx(0.375)
+
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    cand = PolicyWrapper.from_callable(SearchTeacher(depth=0, tables=tbl))
+    exp_decks = get_deck_pool("expanded")
+    multi_recs = evaluate_policy_records(
+        cand,
+        opponent_kind="scripted",
+        num_games=4,
+        own_decks=exp_decks,
+        opp_decks=exp_decks,
+        seed=51_000,
+        decision_ticks=10,
+        batch_envs=2,
+        threads=2,
+        install=inst,
+        tables=tbl,
+    )
+    assert len(multi_recs) == 4
+    expected_own = [exp_decks[(r.pair_id * 7 + 3) % len(exp_decks)].name for r in multi_recs]
+    assert [r.own_deck_name for r in multi_recs] == expected_own
+    assert all(r.fault == 0 for r in multi_recs)

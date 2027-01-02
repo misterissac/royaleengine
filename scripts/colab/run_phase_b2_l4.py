@@ -338,6 +338,10 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("ROYALE_GHOST_EVERLIGHT_DEVICE", "cuda"),
     )
     parser.add_argument("--eval-games", type=int, default=152)
+    parser.add_argument(
+        "--eval-tags",
+        default=os.environ.get("ROYALE_EVAL_TAGS", "b,a,a_ghost,b_multideck"),
+    )
     args, _ = parser.parse_known_args(argv)
 
     os.environ["PYTHONUNBUFFERED"] = "1"
@@ -695,27 +699,89 @@ def main(argv: list[str] | None = None) -> int:
         eval_dir.mkdir(parents=True, exist_ok=True)
         api = HfApi(token=hf_token)
         remote_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="model"))
-        targets = (
-            ("b", "royaleengine/phase_b2_v32_b/latest.pt"),
-            ("a", "royaleengine/phase_b2_v32_a/latest.pt"),
-            ("a_ghost", "royaleengine/phase_b2_v32_a_ghost/latest.pt"),
-        )
-        for tag, remote in targets:
+        tag_specs: dict[str, dict[str, object]] = {
+            "b": {
+                "remote": "royaleengine/phase_b2_v32_b/latest.pt",
+                "ckpt_file": "b_latest.pt",
+                "deck_pool": "core",
+                "multi_deck_own": False,
+                "baseline_tag": None,
+                "run_micro": True,
+            },
+            "a": {
+                "remote": "royaleengine/phase_b2_v32_a/latest.pt",
+                "ckpt_file": "a_latest.pt",
+                "deck_pool": "core",
+                "multi_deck_own": False,
+                "baseline_tag": "b",
+                "run_micro": True,
+            },
+            "a_ghost": {
+                "remote": "royaleengine/phase_b2_v32_a_ghost/latest.pt",
+                "ckpt_file": "a_ghost_latest.pt",
+                "deck_pool": "core",
+                "multi_deck_own": False,
+                "baseline_tag": "a",
+                "run_micro": True,
+            },
+            "b_multideck": {
+                "remote": "royaleengine/phase_b2_v32_b/latest.pt",
+                "ckpt_file": "b_latest.pt",
+                "deck_pool": "expanded",
+                "multi_deck_own": True,
+                "baseline_tag": None,
+                "run_micro": False,
+            },
+        }
+        requested_tags = [t.strip() for t in str(args.eval_tags).split(",") if t.strip()]
+        unknown = [t for t in requested_tags if t not in tag_specs]
+        if unknown:
+            raise ValueError(
+                f"Unknown --eval-tags={unknown!r}; expected subset of {tuple(tag_specs)}"
+            )
+
+        gate_summaries: list[tuple[str, dict[str, object], dict[str, object] | None]] = []
+        for tag in requested_tags:
+            spec = tag_specs[tag]
+            remote = str(spec["remote"])
             if remote not in remote_files:
                 print(f"Skipping {tag}: {remote} not on HF yet.", flush=True)
                 continue
-            ckpt_p = eval_dir / f"{tag}_latest.pt"
-            shutil.copy2(
-                hf_hub_download(
-                    repo_id=hf_repo,
-                    filename=remote,
-                    repo_type="model",
-                    token=hf_token,
-                    force_download=True,
-                ),
-                ckpt_p,
-            )
+            ckpt_p = eval_dir / str(spec["ckpt_file"])
+            if not ckpt_p.is_file():
+                shutil.copy2(
+                    hf_hub_download(
+                        repo_id=hf_repo,
+                        filename=remote,
+                        repo_type="model",
+                        token=hf_token,
+                        force_download=True,
+                    ),
+                    ckpt_p,
+                )
+
+            base_tag = spec["baseline_tag"]
+            base_rec_p: Path | None = None
+            if isinstance(base_tag, str) and base_tag:
+                cand_base = eval_dir / f"records_{base_tag}.json"
+                if not cand_base.is_file():
+                    remote_base = f"royaleengine/phase_b2_eval/records_{base_tag}.json"
+                    if remote_base in remote_files:
+                        shutil.copy2(
+                            hf_hub_download(
+                                repo_id=hf_repo,
+                                filename=remote_base,
+                                repo_type="model",
+                                token=hf_token,
+                                force_download=True,
+                            ),
+                            cand_base,
+                        )
+                if cand_base.is_file():
+                    base_rec_p = cand_base
+
             out_json = eval_dir / f"rl_gate_{tag}.json"
+            rec_json = eval_dir / f"records_{tag}.json"
             cmd = [
                 sys.executable,
                 "-u",
@@ -738,29 +804,114 @@ def main(argv: list[str] | None = None) -> int:
                 "8",
                 "--threads",
                 "4",
+                "--deck-pool",
+                str(spec["deck_pool"]),
+                "--records-out",
+                str(rec_json),
                 "--out-json",
                 str(out_json),
             ]
-            print(f"\n=== Evaluating {tag} ({args.eval_games}g vs Everlight v15) ===", flush=True)
+            if bool(spec["multi_deck_own"]):
+                cmd.append("--multi-deck-own")
+            if base_rec_p is not None:
+                cmd.extend(["--baseline-records", str(base_rec_p)])
+
+            print(
+                f"\n=== Evaluating {tag} ({args.eval_games}g vs Everlight v15, "
+                f"pool={spec['deck_pool']}, multi_own={spec['multi_deck_own']}, "
+                f"baseline={base_tag}) ===",
+                flush=True,
+            )
             _run(cmd, cwd=WORKDIR, check=False)
 
-            probe_code = (
-                "from eval.gauntlet import PolicyWrapper; "
-                "from eval.micro_tests import MicroTestSuite; "
-                f"pw = PolicyWrapper.from_checkpoint({str(ckpt_p)!r}, "
-                "device='cuda', deterministic=True, mirror_average=False); "
-                "res = MicroTestSuite().run(pw); "
-                "print('MicroTests:', f'{res.passed}/{res.total} ({res.pass_rate:.1%})', "
-                "res.by_category)"
-            )
-            _run([sys.executable, "-c", probe_code], cwd=WORKDIR)
-            if out_json.is_file():
-                api.upload_file(
-                    path_or_fileobj=str(out_json),
-                    path_in_repo=f"royaleengine/phase_b2_eval/{out_json.name}",
-                    repo_id=hf_repo,
-                    repo_type="model",
-                    commit_message=f"Upload {out_json.name}",
+            gate_data: dict[str, object] | None = None
+            if not out_json.is_file():
+                raise RuntimeError(f"eval.rl_gate failed to produce {out_json}")
+            gate_data = json.loads(out_json.read_text(encoding="utf-8"))
+            for up_p in (out_json, rec_json):
+                if up_p.is_file():
+                    api.upload_file(
+                        path_or_fileobj=str(up_p),
+                        path_in_repo=f"royaleengine/phase_b2_eval/{up_p.name}",
+                        repo_id=hf_repo,
+                        repo_type="model",
+                        commit_message=f"Upload {up_p.name}",
+                    )
+
+            micro_data: dict[str, object] | None = None
+            if bool(spec["run_micro"]):
+                micro_json = eval_dir / f"micro_tests_{tag}.json"
+                probe_code = "\n".join(
+                    [
+                        "import json",
+                        "from dataclasses import asdict",
+                        "from pathlib import Path",
+                        "from eval.gauntlet import PolicyWrapper",
+                        "from eval.micro_tests import MicroTestSuite",
+                        (
+                            f"pw = PolicyWrapper.from_checkpoint({str(ckpt_p)!r}, "
+                            "device='cuda', deterministic=True, mirror_average=False)"
+                        ),
+                        "res = MicroTestSuite().run(pw)",
+                        (
+                            "print('MicroTests:', f'{res.passed}/{res.total} "
+                            "({res.pass_rate:.1%})', res.by_category, flush=True)"
+                        ),
+                        "fails = [o for o in res.outcomes if not o.passed]",
+                        "for o in fails:",
+                        "    print(f'  FAIL {o.drill_id} ({o.category}): {o.reason}', flush=True)",
+                        (
+                            "payload = {'passed': res.passed, 'total': res.total, "
+                            "'pass_rate': res.pass_rate, "
+                            "'by_category': {k: list(v) for k, v in res.by_category.items()}, "
+                            "'outcomes': [asdict(o) for o in res.outcomes]}"
+                        ),
+                        (
+                            f"Path({str(micro_json)!r}).write_text("
+                            "json.dumps(payload, indent=2) + '\\n', encoding='utf-8')"
+                        ),
+                    ]
+                )
+                _run([sys.executable, "-c", probe_code], cwd=WORKDIR)
+                if micro_json.is_file():
+                    micro_data = json.loads(micro_json.read_text(encoding="utf-8"))
+                    api.upload_file(
+                        path_or_fileobj=str(micro_json),
+                        path_in_repo=f"royaleengine/phase_b2_eval/{micro_json.name}",
+                        repo_id=hf_repo,
+                        repo_type="model",
+                        commit_message=f"Upload {micro_json.name}",
+                    )
+            if gate_data is not None:
+                gate_summaries.append((tag, gate_data, micro_data))
+
+        if gate_summaries:
+            print("\n=== Phase B2 Exit Gate Consolidated Summary ===", flush=True)
+            for tag, gd, md in gate_summaries:
+                audit = dict(gd.get("audit") or {})
+                tac = dict(gd.get("tactical") or {})
+                paired = gd.get("paired")
+                paired_s = ""
+                if isinstance(paired, dict):
+                    paired_s = (
+                        f" | delta={paired.get('delta_score'):+.4f} "
+                        f"ci=[{paired.get('ci_low'):+.4f},{paired.get('ci_high'):+.4f}] "
+                        f"p={paired.get('mcnemar_p'):.4g}"
+                    )
+                micro_s = (
+                    f" | micro={md.get('passed')}/{md.get('total')}"
+                    if isinstance(md, dict)
+                    else ""
+                )
+                print(
+                    f"  [{tag:11s}] games={gd.get('n_games')} score={gd.get('score_rate'):.4f} "
+                    f"win={gd.get('win_rate'):.4f} cd={gd.get('avg_crown_diff'):+.3f} "
+                    f"w10={audit.get('wait10_clean_rate'):.4f} "
+                    f"opp_cpg={audit.get('opp_mean_cpg'):.2f} "
+                    f"ppm={audit.get('cand_mean_ppm'):.2f} faults={audit.get('total_faults')} "
+                    f"hi_can={tac.get('high_anti_eq_cannon_rate')} "
+                    f"ot_eq_fin={tac.get('ot_lethal_eq_finish_rate')}{paired_s}{micro_s}",
+                    flush=True,
                 )
         return 0
 

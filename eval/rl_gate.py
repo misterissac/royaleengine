@@ -27,13 +27,15 @@ from eval.gauntlet import (
     _has_non_pending_fast_chain,
     has_hand_pending_wakeup,
 )
-from features.card_stats import CardStatsTable
+from features.card_stats import CardStatsTable, build_is_eq_lut
 from sim.action_space import (
     ACTION_WAIT,
+    ARENA_COLS,
     FIRST_ABILITY_ACTION,
     HAND_SLOTS,
+    NUM_TILES,
 )
-from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec
+from sim.deck_pool import HOG_26_EQ, META_OPPONENT_DECKS, DeckSpec, get_deck_pool
 from sim.jvm_utils import default_jvm_args, ensure_java_home, resolve_crforge_paths
 from teachers.search_teacher import SearchTeacher
 
@@ -155,6 +157,18 @@ class EpisodeRecord:
     search_decisions: int = 0
     mean_decision_ms: float = 0.0
     p95_decision_ms: float = 0.0
+    own_deck_name: str = "hog_26_eq"
+    cand_fast_chain_plays: int = 0
+    cand_cannons: int = 0
+    cand_high_cannons: int = 0
+    cand_eq_plays: int = 0
+    cand_log_plays: int = 0
+    cand_lethal_eq_opps: int = 0
+    cand_lethal_eq_hits: int = 0
+    cand_ot_lethal_eq_opps: int = 0
+    cand_ot_lethal_eq_hits: int = 0
+    cand_ot_lethal_eq_window: bool = False
+    cand_ot_lethal_eq_cast: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,6 +245,7 @@ class GateVerdict:
     search_trigger_rate: float
     by_archetype: dict[str, dict[str, float]] = field(default_factory=dict)
     by_deck: dict[str, dict[str, float]] = field(default_factory=dict)
+    tactical: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
 
@@ -396,6 +411,78 @@ def _summarize_groups(
     return out
 
 
+def _summarize_tactical(records: Sequence[EpisodeRecord]) -> dict[str, Any]:
+    n = max(1, len(records))
+    cannons_total = sum(int(r.cand_cannons) for r in records)
+    cannons_high = sum(int(r.cand_high_cannons) for r in records)
+    plays_total = sum(int(r.cand_plays) for r in records)
+    fast_chain_total = sum(int(r.cand_fast_chain_plays) for r in records)
+    eq_total = sum(int(r.cand_eq_plays) for r in records)
+    log_total = sum(int(r.cand_log_plays) for r in records)
+    ab_total = sum(int(r.cand_abilities) for r in records)
+    lethal_opps = sum(int(r.cand_lethal_eq_opps) for r in records)
+    lethal_hits = sum(int(r.cand_lethal_eq_hits) for r in records)
+    ot_opps = sum(int(r.cand_ot_lethal_eq_opps) for r in records)
+    ot_hits = sum(int(r.cand_ot_lethal_eq_hits) for r in records)
+    ot_win_games = sum(1 for r in records if r.cand_ot_lethal_eq_window)
+    ot_cast_games = sum(
+        1 for r in records if r.cand_ot_lethal_eq_window and r.cand_ot_lethal_eq_cast
+    )
+    ot_fin_games = sum(
+        1
+        for r in records
+        if r.cand_ot_lethal_eq_window and r.cand_ot_lethal_eq_cast and r.won
+    )
+    return {
+        "cannons_total": cannons_total,
+        "cannons_high": cannons_high,
+        "high_anti_eq_cannon_rate": (
+            round(float(cannons_high) / float(cannons_total), 4) if cannons_total > 0 else None
+        ),
+        "eq_plays_per_game": round(float(eq_total) / float(n), 3),
+        "log_plays_per_game": round(float(log_total) / float(n), 3),
+        "abilities_per_game": round(float(ab_total) / float(n), 3),
+        "fast_chain_play_frac": round(float(fast_chain_total) / float(max(1, plays_total)), 4),
+        "lethal_eq_opps": lethal_opps,
+        "lethal_eq_hits": lethal_hits,
+        "lethal_eq_play_rate": (
+            round(float(lethal_hits) / float(lethal_opps), 4) if lethal_opps > 0 else None
+        ),
+        "ot_lethal_eq_opps": ot_opps,
+        "ot_lethal_eq_hits": ot_hits,
+        "ot_lethal_eq_play_rate": (
+            round(float(ot_hits) / float(ot_opps), 4) if ot_opps > 0 else None
+        ),
+        "ot_lethal_eq_window_games": ot_win_games,
+        "ot_lethal_eq_cast_games": ot_cast_games,
+        "ot_lethal_eq_finished_games": ot_fin_games,
+        "ot_lethal_eq_cast_rate": (
+            round(float(ot_cast_games) / float(ot_win_games), 4) if ot_win_games > 0 else None
+        ),
+        "ot_lethal_eq_finish_rate": (
+            round(float(ot_fin_games) / float(ot_win_games), 4) if ot_win_games > 0 else None
+        ),
+    }
+
+
+def save_records_json(records: Sequence[EpisodeRecord], path: str | Path) -> Path:
+    """Serialize `EpisodeRecord` sequence to JSON for cached paired comparisons."""
+    out_p = Path(path).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(
+        json.dumps([asdict(r) for r in records], indent=2) + "\n", encoding="utf-8"
+    )
+    return out_p
+
+
+def load_records_json(path: str | Path) -> list[EpisodeRecord]:
+    """Load `EpisodeRecord` sequence from JSON, ignoring unknown extra fields."""
+    src_p = Path(path).expanduser().resolve()
+    raw = json.loads(src_p.read_text(encoding="utf-8"))
+    allowed = frozenset(EpisodeRecord.__dataclass_fields__.keys())
+    return [EpisodeRecord(**{k: v for k, v in item.items() if k in allowed}) for item in raw]
+
+
 def evaluate_gate(
     cand_records: Sequence[EpisodeRecord],
     base_records: Sequence[EpisodeRecord] | None = None,
@@ -488,6 +575,7 @@ def evaluate_gate(
         search_trigger_rate=trig_rate,
         by_archetype=_summarize_groups(cand_records, lambda r: r.archetype),
         by_deck=_summarize_groups(cand_records, lambda r: r.deck_name),
+        tactical=_summarize_tactical(cand_records),
         warnings=tuple(warnings),
         reasons=tuple(reasons),
     )
@@ -584,6 +672,7 @@ def evaluate_policy_records(
     opponent_kind: str = "everlight",
     num_games: int = DEFAULT_MIN_GAMES,
     own_deck: DeckSpec = HOG_26_EQ,
+    own_decks: Sequence[DeckSpec] | None = None,
     opp_decks: Sequence[DeckSpec] = META_OPPONENT_DECKS,
     seed: int = 30_000,
     decision_ticks: int = 10,
@@ -663,9 +752,19 @@ def evaluate_policy_records(
             crowns_idx = s.header["crowns"][0]
             crowns_en_idx = s.header["crowns_enemy"][0]
             tick_idx = s.header["tick"][0]
+            overtime_idx = s.header["overtime"][0]
+            en_l_hp_idx = s.header["enemy_left_hp"][0]
+            en_l_max_idx = s.header["enemy_left_max_hp"][0]
+            en_r_hp_idx = s.header["enemy_right_hp"][0]
+            en_r_max_idx = s.header["enemy_right_max_hp"][0]
+            hand_card_idx = np.asarray(s.header["hand_card"], dtype=np.int64)
             winner_idx = s.info["winner"]
             fault_idx = s.info["fault"]
             hand_pending_idx = np.asarray(s.header["hand_pending"], dtype=np.int64)
+            vocab_list = list(vb.vocabulary)
+            cannon_vid = vocab_list.index("Cannon") if "Cannon" in vocab_list else -1
+            log_vid = vocab_list.index("BarbLog") if "BarbLog" in vocab_list else -1
+            eq_lut = build_is_eq_lut(vocab_list, len(vocab_list) + 1)
 
             cand_bind = getattr(candidate, "bind", None)
             if callable(cand_bind):
@@ -737,6 +836,7 @@ def evaluate_policy_records(
             for chunk_start in range(0, n_games, n_envs):
                 n_chunk = min(n_envs, n_games - chunk_start)
                 pair_ids: list[int] = []
+                ep_own_decks: list[DeckSpec] = []
                 ep_decks: list[DeckSpec] = []
                 ep_seeds: list[int] = []
                 cand_seats = np.zeros(n_envs, dtype=np.int32)
@@ -753,23 +853,33 @@ def evaluate_policy_records(
                     g = chunk_start + (i if i < n_chunk else 0)
                     p_id = g // 2
                     c_seat = g % 2
+                    cand_deck = (
+                        own_decks[(p_id * 7 + 3) % len(own_decks)]
+                        if own_decks
+                        else own_deck
+                    )
                     opp_deck = (
-                        own_deck
+                        cand_deck
                         if is_mirror
-                        else (opp_decks[p_id % len(opp_decks)] if len(opp_decks) > 0 else own_deck)
+                        else (
+                            opp_decks[p_id % len(opp_decks)]
+                            if len(opp_decks) > 0
+                            else cand_deck
+                        )
                     )
                     ep_seed = int(seed + p_id)
                     if i < n_chunk:
                         pair_ids.append(p_id)
+                        ep_own_decks.append(cand_deck)
                         ep_decks.append(opp_deck)
                         ep_seeds.append(ep_seed)
                     cand_seats[i] = c_seat
                     cand_rngs.append(np.random.default_rng(seed + g * 2 + 1))
                     opp_rngs.append(np.random.default_rng(seed + g * 2 + 2))
                     if c_seat == 0:
-                        d0_list.append(list(own_deck.cards))
-                        sl0_list.append(list(own_deck.slots))
-                        st0_list.append(SideSetup(towers=own_deck.tower_troop))
+                        d0_list.append(list(cand_deck.cards))
+                        sl0_list.append(list(cand_deck.slots))
+                        st0_list.append(SideSetup(towers=cand_deck.tower_troop))
                         d1_list.append(list(opp_deck.cards))
                         sl1_list.append(list(opp_deck.slots))
                         st1_list.append(SideSetup(towers=opp_deck.tower_troop))
@@ -777,9 +887,9 @@ def evaluate_policy_records(
                         d0_list.append(list(opp_deck.cards))
                         sl0_list.append(list(opp_deck.slots))
                         st0_list.append(SideSetup(towers=opp_deck.tower_troop))
-                        d1_list.append(list(own_deck.cards))
-                        sl1_list.append(list(own_deck.slots))
-                        st1_list.append(SideSetup(towers=own_deck.tower_troop))
+                        d1_list.append(list(cand_deck.cards))
+                        sl1_list.append(list(cand_deck.slots))
+                        st1_list.append(SideSetup(towers=cand_deck.tower_troop))
 
                 vb.reset(
                     ep_seeds + [seed] * (n_envs - len(ep_seeds)),
@@ -845,7 +955,94 @@ def evaluate_policy_records(
 
                 cand_plays = np.zeros(n_envs, dtype=np.int32)
                 cand_abs = np.zeros(n_envs, dtype=np.int32)
+                cand_fc_plays = np.zeros(n_envs, dtype=np.int32)
+                cand_cannons = np.zeros(n_envs, dtype=np.int32)
+                cand_high_cannons = np.zeros(n_envs, dtype=np.int32)
+                cand_eq_plays = np.zeros(n_envs, dtype=np.int32)
+                cand_log_plays = np.zeros(n_envs, dtype=np.int32)
+                cand_lethal_eq_opps = np.zeros(n_envs, dtype=np.int32)
+                cand_lethal_eq_hits = np.zeros(n_envs, dtype=np.int32)
+                cand_ot_lethal_eq_opps = np.zeros(n_envs, dtype=np.int32)
+                cand_ot_lethal_eq_hits = np.zeros(n_envs, dtype=np.int32)
+                ot_lethal_eq_win = np.zeros(n_envs, dtype=bool)
+                ot_lethal_eq_cast = np.zeros(n_envs, dtype=bool)
                 opp_plays_act = np.zeros(n_envs, dtype=np.int32)
+
+                def _record_cand_tactics(
+                    i_env: int,
+                    c_seat_i: int,
+                    a_c: int,
+                    *,
+                    is_fast_chain: bool,
+                    _plays: np.ndarray = cand_plays,
+                    _abs: np.ndarray = cand_abs,
+                    _fc_plays: np.ndarray = cand_fc_plays,
+                    _cannons: np.ndarray = cand_cannons,
+                    _high_cannons: np.ndarray = cand_high_cannons,
+                    _eq_plays: np.ndarray = cand_eq_plays,
+                    _log_plays: np.ndarray = cand_log_plays,
+                    _leq_opps: np.ndarray = cand_lethal_eq_opps,
+                    _leq_hits: np.ndarray = cand_lethal_eq_hits,
+                    _ot_opps: np.ndarray = cand_ot_lethal_eq_opps,
+                    _ot_hits: np.ndarray = cand_ot_lethal_eq_hits,
+                    _ot_win: np.ndarray = ot_lethal_eq_win,
+                    _ot_cast: np.ndarray = ot_lethal_eq_cast,
+                ) -> None:
+                    obs_i = vb.observations[i_env, c_seat_i]
+                    mask_i = vb.masks[i_env, c_seat_i]
+                    eq_playable = False
+                    for h_sl in range(HAND_SLOTS):
+                        h_cid = int(obs_i[hand_card_idx[h_sl]])
+                        sl_s = 1 + h_sl * NUM_TILES
+                        if (
+                            h_cid >= 0
+                            and (h_cid + 1) < len(eq_lut)
+                            and bool(eq_lut[h_cid + 1])
+                            and bool(mask_i[sl_s : sl_s + NUM_TILES].any())
+                        ):
+                            eq_playable = True
+                            break
+                    en_l_hp = float(obs_i[en_l_hp_idx])
+                    en_l_max = max(1.0, float(obs_i[en_l_max_idx]))
+                    en_r_hp = float(obs_i[en_r_hp_idx])
+                    en_r_max = max(1.0, float(obs_i[en_r_max_idx]))
+                    en_l_frac = en_l_hp / en_l_max
+                    en_r_frac = en_r_hp / en_r_max
+                    has_lethal_win = (0.0 < en_l_frac <= 0.18) or (0.0 < en_r_frac <= 0.18)
+                    in_ot = int(obs_i[overtime_idx]) > 0
+                    if in_ot and has_lethal_win and eq_playable:
+                        _ot_win[i_env] = True
+
+                    if 1 <= a_c < FIRST_ABILITY_ACTION:
+                        _plays[i_env] += 1
+                        if is_fast_chain:
+                            _fc_plays[i_env] += 1
+                        sl_i, tile_i = divmod(a_c - 1, NUM_TILES)
+                        cid_i = int(obs_i[hand_card_idx[sl_i]])
+                        is_eq_act = (
+                            cid_i >= 0
+                            and (cid_i + 1) < len(eq_lut)
+                            and bool(eq_lut[cid_i + 1])
+                        )
+                        if cid_i == cannon_vid and cannon_vid >= 0:
+                            _cannons[i_env] += 1
+                            if (tile_i // ARENA_COLS) >= 12:
+                                _high_cannons[i_env] += 1
+                        if is_eq_act:
+                            _eq_plays[i_env] += 1
+                        if cid_i == log_vid and log_vid >= 0:
+                            _log_plays[i_env] += 1
+                        if has_lethal_win and eq_playable:
+                            _leq_opps[i_env] += 1
+                            if is_eq_act:
+                                _leq_hits[i_env] += 1
+                            if in_ot:
+                                _ot_opps[i_env] += 1
+                                if is_eq_act:
+                                    _ot_hits[i_env] += 1
+                                    _ot_cast[i_env] = True
+                    elif a_c >= FIRST_ABILITY_ACTION:
+                        _abs[i_env] += 1
                 opp_abs_act = np.zeros(n_envs, dtype=np.int32)
                 w10_clean = np.zeros(n_envs, dtype=np.int32)
                 w10_total = np.zeros(n_envs, dtype=np.int32)
@@ -941,7 +1138,10 @@ def evaluate_policy_records(
 
                             if cand_batched_torch:
                                 cand_obs = np.stack(
-                                    [vb.observations[int(i), int(cand_seats[int(i)])] for i in active],
+                                    [
+                                        vb.observations[int(i), int(cand_seats[int(i)])]
+                                        for i in active
+                                    ],
                                     axis=0,
                                 )
                                 cand_masks = np.stack(
@@ -963,7 +1163,10 @@ def evaluate_policy_records(
                                     full_actions[i, c_seat] = a_cand
                                     prev_hp[i] = vb.observations[i, c_seat, hand_pending_idx] > 0
 
-                                    elx_v = float(vb.observations[i, c_seat, elixir_idx]) / elixir_scale
+                                    elx_v = (
+                                        float(vb.observations[i, c_seat, elixir_idx])
+                                        / elixir_scale
+                                    )
                                     if (
                                         elx_v >= 9.95
                                         and bool(vb.masks[i, c_seat, 1:FIRST_ABILITY_ACTION].any())
@@ -973,10 +1176,7 @@ def evaluate_policy_records(
                                         if a_cand == ACTION_WAIT:
                                             w10_clean[i] += 1
 
-                                    if 1 <= a_cand < FIRST_ABILITY_ACTION:
-                                        cand_plays[i] += 1
-                                    elif a_cand >= FIRST_ABILITY_ACTION:
-                                        cand_abs[i] += 1
+                                    _record_cand_tactics(i, c_seat, a_cand, is_fast_chain=False)
                                     if a_cand != ACTION_WAIT:
                                         cand_last_nw[i] = True
                                         cand_chain_cnt[i] = 1
@@ -1011,7 +1211,10 @@ def evaluate_policy_records(
                                     full_actions[i, c_seat] = a_cand
                                     prev_hp[i] = vb.observations[i, c_seat, hand_pending_idx] > 0
 
-                                    elx_v = float(vb.observations[i, c_seat, elixir_idx]) / elixir_scale
+                                    elx_v = (
+                                        float(vb.observations[i, c_seat, elixir_idx])
+                                        / elixir_scale
+                                    )
                                     if (
                                         elx_v >= 9.95
                                         and bool(vb.masks[i, c_seat, 1:FIRST_ABILITY_ACTION].any())
@@ -1021,10 +1224,7 @@ def evaluate_policy_records(
                                         if a_cand == ACTION_WAIT:
                                             w10_clean[i] += 1
 
-                                    if 1 <= a_cand < FIRST_ABILITY_ACTION:
-                                        cand_plays[i] += 1
-                                    elif a_cand >= FIRST_ABILITY_ACTION:
-                                        cand_abs[i] += 1
+                                    _record_cand_tactics(i, c_seat, a_cand, is_fast_chain=False)
                                     if a_cand != ACTION_WAIT:
                                         cand_last_nw[i] = True
                                         cand_chain_cnt[i] = 1
@@ -1082,10 +1282,9 @@ def evaluate_policy_records(
                                             a_cand = int(wake_acts[k_i])
                                             dec_ms[i].append(batch_ms)
                                             full_actions[i, c_seat] = a_cand
-                                            if 1 <= a_cand < FIRST_ABILITY_ACTION:
-                                                cand_plays[i] += 1
-                                            elif a_cand >= FIRST_ABILITY_ACTION:
-                                                cand_abs[i] += 1
+                                            _record_cand_tactics(
+                                                i, c_seat, a_cand, is_fast_chain=True
+                                            )
                                             if a_cand != ACTION_WAIT:
                                                 cand_chain_cnt[i] += 1
                                                 cand_last_nw[i] = True
@@ -1140,10 +1339,9 @@ def evaluate_policy_records(
                                                 )
                                             dec_ms[i].append((time.perf_counter() - t0) * 1000.0)
                                             full_actions[i, c_seat] = a_cand
-                                            if 1 <= a_cand < FIRST_ABILITY_ACTION:
-                                                cand_plays[i] += 1
-                                            elif a_cand >= FIRST_ABILITY_ACTION:
-                                                cand_abs[i] += 1
+                                            _record_cand_tactics(
+                                                i, c_seat, a_cand, is_fast_chain=True
+                                            )
                                             if a_cand != ACTION_WAIT:
                                                 cand_chain_cnt[i] += 1
                                                 cand_last_nw[i] = True
@@ -1217,6 +1415,18 @@ def evaluate_policy_records(
                             search_decisions=int(search_dec[i]),
                             mean_decision_ms=float(ms_arr.mean()),
                             p95_decision_ms=float(np.percentile(ms_arr, 95)),
+                            own_deck_name=ep_own_decks[i].name,
+                            cand_fast_chain_plays=int(cand_fc_plays[i]),
+                            cand_cannons=int(cand_cannons[i]),
+                            cand_high_cannons=int(cand_high_cannons[i]),
+                            cand_eq_plays=int(cand_eq_plays[i]),
+                            cand_log_plays=int(cand_log_plays[i]),
+                            cand_lethal_eq_opps=int(cand_lethal_eq_opps[i]),
+                            cand_lethal_eq_hits=int(cand_lethal_eq_hits[i]),
+                            cand_ot_lethal_eq_opps=int(cand_ot_lethal_eq_opps[i]),
+                            cand_ot_lethal_eq_hits=int(cand_ot_lethal_eq_hits[i]),
+                            cand_ot_lethal_eq_window=bool(ot_lethal_eq_win[i]),
+                            cand_ot_lethal_eq_cast=bool(ot_lethal_eq_cast[i]),
                         )
                     )
                 if verbose:
@@ -1299,11 +1509,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--min-delta", type=float, default=0.0)
     parser.add_argument("--max-p-value", type=float, default=0.05)
+    parser.add_argument("--deck-pool", choices=("core", "expanded"), default="core")
+    parser.add_argument("--multi-deck-own", action="store_true", default=False)
+    parser.add_argument("--records-out", default=None)
+    parser.add_argument("--baseline-records", default=None)
     parser.add_argument("--out-json", default=None)
     args = parser.parse_args(argv)
 
     ensure_java_home()
     inst, tbl = resolve_crforge_paths()
+    opp_decks = get_deck_pool(args.deck_pool)
+    own_decks = opp_decks if args.multi_deck_own else None
 
     cand = _build_candidate_from_args(args, tbl, inst)
     try:
@@ -1311,6 +1527,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cand,
             opponent_kind=args.opponent,
             num_games=args.games,
+            own_decks=own_decks,
+            opp_decks=opp_decks,
             seed=args.seed,
             decision_ticks=args.decision_ticks,
             fast_chain_ticks=args.fast_chain_ticks,
@@ -1327,6 +1545,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if hasattr(cand, "close"):
             cand.close()
 
+    if args.records_out:
+        save_records_json(cand_records, args.records_out)
+
     base_records: list[EpisodeRecord] | None = None
     if args.baseline:
         base_pol = PolicyWrapper.from_checkpoint(
@@ -1339,6 +1560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_pol,
             opponent_kind=args.opponent,
             num_games=args.games,
+            own_decks=own_decks,
+            opp_decks=opp_decks,
             seed=args.seed,
             decision_ticks=args.decision_ticks,
             fast_chain_ticks=args.fast_chain_ticks,
@@ -1351,6 +1574,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             install=inst,
             tables=tbl,
         )
+    elif args.baseline_records:
+        base_records = load_records_json(args.baseline_records)
 
     verdict = evaluate_gate(
         cand_records,
