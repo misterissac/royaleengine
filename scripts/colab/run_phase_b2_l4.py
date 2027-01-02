@@ -208,19 +208,20 @@ def _setup_secrets_and_assets(repo_id: str, *, need_sim: bool) -> tuple[str, str
     return hf_token, hf_repo
 
 
-def _check_hf(repo_id: str, token: str) -> None:
+def _check_hf(repo_id: str, token: str, suffix: str = "") -> None:
     from huggingface_hub import HfApi
 
     api = HfApi(token=token)
     files = api.list_repo_files(repo_id=repo_id, repo_type="model")
+    suf = str(suffix or "").strip()
     prefixes = (
-        "royaleengine/shards_v32_b/",
-        "royaleengine/shards_v32_a/",
-        "royaleengine/shards_v32_ghost/",
-        "royaleengine/phase_b2_v32_b/",
-        "royaleengine/phase_b2_v32_a/",
-        "royaleengine/phase_b2_v32_a_ghost/",
-        "royaleengine/phase_b2_eval/",
+        f"royaleengine/shards_v32_b{suf}/",
+        f"royaleengine/shards_v32_a{suf}/",
+        f"royaleengine/shards_v32_ghost{suf}/",
+        f"royaleengine/phase_b2_v32_b{suf}/",
+        f"royaleengine/phase_b2_v32_a{suf}/",
+        f"royaleengine/phase_b2_v32_a_ghost{suf}/",
+        f"royaleengine/phase_b2_eval{suf}/",
     )
     print(f"=== HF Repo Snapshot: {repo_id} ===", flush=True)
     for pref in prefixes:
@@ -253,11 +254,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--branch", default=os.environ.get("ROYALE_BRANCH", "phase-b2"))
     parser.add_argument(
+        "--prefix-suffix",
+        default=os.environ.get("ROYALE_PREFIX_SUFFIX", ""),
+    )
+    parser.add_argument(
         "--repo-id",
         default=os.environ.get("HF_REPO_ID", "misterissac/royaleengine-ckpts"),
     )
-    parser.add_argument("--b-episodes", type=int, default=2450)
-    parser.add_argument("--a-episodes", type=int, default=2500)
+    parser.add_argument(
+        "--b-episodes",
+        type=int,
+        default=int(os.environ.get("ROYALE_B_EPISODES", "3000")),
+    )
+    parser.add_argument(
+        "--a-episodes",
+        type=int,
+        default=int(os.environ.get("ROYALE_A_EPISODES", "3000")),
+    )
     parser.add_argument("--episodes-per-shard", type=int, default=50)
     parser.add_argument(
         "--num-workers",
@@ -312,12 +325,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ghost-max-matches",
         type=int,
-        default=int(os.environ.get("ROYALE_GHOST_MAX_MATCHES", "1000")),
+        default=int(os.environ.get("ROYALE_GHOST_MAX_MATCHES", "600")),
     )
     parser.add_argument(
         "--ghost-max-episodes",
         type=int,
-        default=int(os.environ.get("ROYALE_GHOST_MAX_EPISODES", "3500")),
+        default=int(os.environ.get("ROYALE_GHOST_MAX_EPISODES", "2400")),
     )
     parser.add_argument(
         "--ghost-matches-per-shard",
@@ -389,14 +402,15 @@ def main(argv: list[str] | None = None) -> int:
 
     _ensure_repo_and_deps(args.branch, need_sim=need_sim)
     hf_token, hf_repo = _setup_secrets_and_assets(args.repo_id, need_sim=need_sim)
+    suf = str(args.prefix_suffix or "").strip()
 
     if args.stage == "check_hf":
-        _check_hf(hf_repo, hf_token)
+        _check_hf(hf_repo, hf_token, suffix=suf)
         return 0
 
     if args.stage in ("pretrain_b", "pretrain_a", "ghost_distill_a"):
-        shard_dir = Path(f"/content/shards_{args.stage}")
-        out_dir = Path(f"/content/runs/phase_b2_v32_{args.stage}")
+        shard_dir = Path(f"/content/shards_{args.stage}{suf}")
+        out_dir = Path(f"/content/runs/phase_b2_v32_{args.stage}{suf}")
         eff_shard_group = int(args.train_shard_group_size)
         if 0 < sys_ram_gb < 20:
             eff_shard_group = min(eff_shard_group, 2)
@@ -433,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
             "--shard-group-size",
             str(eff_shard_group),
         ]
+        if suf:
+            cmd.extend(["--prefix-suffix", suf])
         if args.train_epochs > 0:
             cmd.extend(["--epochs", str(args.train_epochs)])
         if args.train_critic_warmup >= 0:
@@ -546,9 +562,23 @@ def main(argv: list[str] | None = None) -> int:
                 "        p_pl = lp_t[:, 1].exp().reshape(32, n_b)",
                 "        g_a = m.action_head.greedy(d1).reshape(32, n_b)",
                 "        tm_p = obs['type_mask'][:, :, 1] & val",
+                "        tm_ab = (obs['type_mask'][:, :, 2] | obs['type_mask'][:, :, 3]) & val",
                 "        g_pl = (g_a >= 1) & (g_a < 2305) & tm_p",
+                "        g_ab = (g_a >= 2305) & tm_ab",
                 "        is_pl = (acts >= 1) & (acts < 2305) & tm_p",
+                "        is_ab = (acts >= 2305) & tm_ab",
                 "        rec_pl = float((g_pl & is_pl).sum()) / float(max(1, int(is_pl.sum())))",
+                "        rec_ab = float((g_ab & is_ab).sum()) / float(max(1, int(is_ab.sum())))",
+                "        ab_pr = float(g_ab.sum()) / float(max(1, int(tm_ab.sum())))",
+                "        pw = m.last_p_win().reshape(32, n_b)",
+                (
+                    "        outs = torch.as_tensor(sh_d['outcomes'])"
+                    "[idx_t, :32].float().transpose(0, 1)"
+                ),
+                (
+                    "        pw_br = float(((pw[val] - outs[val]).pow(2)).mean()) "
+                    "if val.any() else 0.0"
+                ),
                 "        p_c = obs['global_scalars'][:, :, 33:49:4].sum(dim=-1) < 0.5",
                 (
                     "        a10 = ((obs['global_scalars'][:, :, 7] >= 0.985) "
@@ -556,10 +586,16 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "        p10_mean = float(p_pl[a10].mean()) if a10.any() else 0.0",
                 "        g10 = int((g_pl & a10).sum())",
-                "        return tv, vd, rec_pl, g10, int(a10.sum()), p10_mean",
-                "tv, vd, rec_pl, g10, n10, p10_mean = _eval_chunks(sh, k_idx)",
+                (
+                    "        return tv, vd, rec_pl, rec_ab, ab_pr, int(is_ab.sum()), "
+                    "int(tm_ab.sum()), pw_br, g10, int(a10.sum()), p10_mean"
+                ),
+                (
+                    "tv, vd, rec_pl, rec_ab, ab_pr, n_ab, l_ab, pw_br, g10, n10, p10_mean = "
+                    "_eval_chunks(sh, k_idx)"
+                ),
                 "if int(st_idx.numel()) > 0:",
-                "    _, _, _, sg10, sn10, sp10_mean = _eval_chunks(sh, st_idx)",
+                "    _, _, _, _, _, _, _, _, sg10, sn10, sp10_mean = _eval_chunks(sh, st_idx)",
                 "else:",
                 "    sg10, sn10, sp10_mean = 0, 0, 0.0",
                 "if n10 == 0 and anchor_dir.is_dir():",
@@ -567,19 +603,26 @@ def main(argv: list[str] | None = None) -> int:
                 "    if anc_shards:",
                 "        sh_anc = _load_shard_file(anc_shards[1 if len(anc_shards) > 1 else 0])",
                 "        ak_idx, ast_idx = _pick_hi_and_stall_idx(sh_anc)",
-                "        _, _, _, g10, n10, p10_mean = _eval_chunks(sh_anc, ak_idx)",
+                (
+                    "        _, _, _, rec_ab, ab_pr, n_ab, l_ab, pw_br, g10, n10, p10_mean = "
+                    "_eval_chunks(sh_anc, ak_idx)"
+                ),
                 "        if int(ast_idx.numel()) > 0:",
-                "            _, _, _, sg10, sn10, sp10_mean = _eval_chunks(sh_anc, ast_idx)",
+                (
+                    "            _, _, _, _, _, _, _, _, sg10, sn10, sp10_mean = "
+                    "_eval_chunks(sh_anc, ast_idx)"
+                ),
                 (
                     "print(f'Verified mir_tv={tv:.6f} v_obs_mir_max_diff={vd:.6f} "
-                    "play_recall={rec_pl:.3f} at10_clean_gplay={g10}/{n10} "
-                    "p10_clean_mean={p10_mean:.3f} at10_stall_gplay={sg10}/{sn10} "
-                    "p10_stall_mean={sp10_mean:.3f}')"
+                    "play_recall={rec_pl:.3f} ab_recall={rec_ab:.3f}(n={n_ab}) "
+                    "ab_pred={ab_pr:.3f}(leg={l_ab}) pw_brier={pw_br:.4f} "
+                    "at10_clean_gplay={g10}/{n10} p10_clean_mean={p10_mean:.3f} "
+                    "at10_stall_gplay={sg10}/{sn10} p10_stall_mean={sp10_mean:.3f}')"
                 ),
             ]
         )
         _run([sys.executable, "-c", verify_code], cwd=WORKDIR)
-        _check_hf(hf_repo, hf_token)
+        _check_hf(hf_repo, hf_token, suffix=suf)
         return 0
 
     if args.stage in ("collect_b", "collect_a"):
@@ -603,35 +646,33 @@ def main(argv: list[str] | None = None) -> int:
             "8",
             "--threads",
             "2",
-            "--everlight-prob",
-            "0.75",
             "--everlight-device",
             "cuda",
             "--compress",
             "--out-dir",
-            "/content/shards_b" if is_b else "/content/shards_a",
+            f"/content/shards_b{suf}" if is_b else f"/content/shards_a{suf}",
             "--hf-repo-id",
             hf_repo,
             "--hf-shard-prefix",
-            "royaleengine/shards_v32_b" if is_b else "royaleengine/shards_v32_a",
+            f"royaleengine/shards_v32_b{suf}" if is_b else f"royaleengine/shards_v32_a{suf}",
             "--delete-after-upload",
             "--resume",
         ]
         _run(cmd, cwd=WORKDIR)
-        _check_hf(hf_repo, hf_token)
+        _check_hf(hf_repo, hf_token, suffix=suf)
         return 0
 
     if args.stage == "ghost_review":
         from huggingface_hub import hf_hub_download
 
-        ckpt_dir = Path("/content/ckpts")
+        ckpt_dir = Path(f"/content/ckpts{suf}")
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         a_ckpt = ckpt_dir / "a_latest.pt"
         b_ckpt = ckpt_dir / "b_latest.pt"
         shutil.copy2(
             hf_hub_download(
                 repo_id=hf_repo,
-                filename="royaleengine/phase_b2_v32_a/latest.pt",
+                filename=f"royaleengine/phase_b2_v32_a{suf}/latest.pt",
                 repo_type="model",
                 token=hf_token,
                 force_download=True,
@@ -641,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copy2(
             hf_hub_download(
                 repo_id=hf_repo,
-                filename="royaleengine/phase_b2_v32_b/latest.pt",
+                filename=f"royaleengine/phase_b2_v32_b{suf}/latest.pt",
                 repo_type="model",
                 token=hf_token,
                 force_download=True,
@@ -659,8 +700,6 @@ def main(argv: list[str] | None = None) -> int:
             str(a_ckpt),
             "--generalist-ckpt",
             str(b_ckpt),
-            "--opp-mode",
-            "mixed",
             "--everlight-sample",
             "--max-ticks",
             "0",
@@ -680,28 +719,29 @@ def main(argv: list[str] | None = None) -> int:
             str(args.ghost_matches_per_shard),
             "--compress",
             "--out-dir",
-            "/content/shards_ghost",
+            f"/content/shards_ghost{suf}",
             "--hf-repo-id",
             hf_repo,
             "--hf-shard-prefix",
-            "royaleengine/shards_v32_ghost",
+            f"royaleengine/shards_v32_ghost{suf}",
             "--delete-after-upload",
             "--resume",
         ]
         _run(cmd, cwd=WORKDIR)
-        _check_hf(hf_repo, hf_token)
+        _check_hf(hf_repo, hf_token, suffix=suf)
         return 0
 
     if args.stage == "eval_gate":
         from huggingface_hub import HfApi, hf_hub_download
 
-        eval_dir = Path("/content/eval_b2")
+        eval_dir = Path(f"/content/eval_b2{suf}")
         eval_dir.mkdir(parents=True, exist_ok=True)
         api = HfApi(token=hf_token)
         remote_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="model"))
+        eval_prefix = f"royaleengine/phase_b2_eval{suf}"
         tag_specs: dict[str, dict[str, object]] = {
             "b": {
-                "remote": "royaleengine/phase_b2_v32_b/latest.pt",
+                "remote": f"royaleengine/phase_b2_v32_b{suf}/latest.pt",
                 "ckpt_file": "b_latest.pt",
                 "deck_pool": "core",
                 "multi_deck_own": False,
@@ -709,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
                 "run_micro": True,
             },
             "a": {
-                "remote": "royaleengine/phase_b2_v32_a/latest.pt",
+                "remote": f"royaleengine/phase_b2_v32_a{suf}/latest.pt",
                 "ckpt_file": "a_latest.pt",
                 "deck_pool": "core",
                 "multi_deck_own": False,
@@ -717,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
                 "run_micro": True,
             },
             "a_ghost": {
-                "remote": "royaleengine/phase_b2_v32_a_ghost/latest.pt",
+                "remote": f"royaleengine/phase_b2_v32_a_ghost{suf}/latest.pt",
                 "ckpt_file": "a_ghost_latest.pt",
                 "deck_pool": "core",
                 "multi_deck_own": False,
@@ -725,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
                 "run_micro": True,
             },
             "b_multideck": {
-                "remote": "royaleengine/phase_b2_v32_b/latest.pt",
+                "remote": f"royaleengine/phase_b2_v32_b{suf}/latest.pt",
                 "ckpt_file": "b_latest.pt",
                 "deck_pool": "expanded",
                 "multi_deck_own": True,
@@ -765,7 +805,7 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(base_tag, str) and base_tag:
                 cand_base = eval_dir / f"records_{base_tag}.json"
                 if not cand_base.is_file():
-                    remote_base = f"royaleengine/phase_b2_eval/records_{base_tag}.json"
+                    remote_base = f"{eval_prefix}/records_{base_tag}.json"
                     if remote_base in remote_files:
                         shutil.copy2(
                             hf_hub_download(
@@ -832,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
                 if up_p.is_file():
                     api.upload_file(
                         path_or_fileobj=str(up_p),
-                        path_in_repo=f"royaleengine/phase_b2_eval/{up_p.name}",
+                        path_in_repo=f"{eval_prefix}/{up_p.name}",
                         repo_id=hf_repo,
                         repo_type="model",
                         commit_message=f"Upload {up_p.name}",
@@ -877,7 +917,7 @@ def main(argv: list[str] | None = None) -> int:
                     micro_data = json.loads(micro_json.read_text(encoding="utf-8"))
                     api.upload_file(
                         path_or_fileobj=str(micro_json),
-                        path_in_repo=f"royaleengine/phase_b2_eval/{micro_json.name}",
+                        path_in_repo=f"{eval_prefix}/{micro_json.name}",
                         repo_id=hf_repo,
                         repo_type="model",
                         commit_message=f"Upload {micro_json.name}",

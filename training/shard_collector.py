@@ -138,6 +138,7 @@ class ShardCollectorConfig:
     search_d1_prob: float = 0.0
     everlight_device: str = "auto"
     everlight_sample: bool = True
+    everlight_asym_det: bool = True
     drop_zero_play_draws: bool = True
     everlight_firstlight_dir: str | None = None
     everlight_checkpoint: str | None = None
@@ -290,7 +291,11 @@ def episode_to_v32_chunks(
         cur_len = t1 - t0
         sw_sl = sw_ep[t0:t1]
         val_sl = valid_ep[t0:t1]
-        if (not np.any(val_sl[eff_burn:])) or float(sw_sl[eff_burn:].sum()) <= 0.0:
+        vm_sl_pre = val_mask_ep[t0:t1]
+        if (not np.any(val_sl[eff_burn:])) or (
+            float(sw_sl[eff_burn:].sum()) <= 0.0
+            and float(vm_sl_pre[eff_burn:].sum()) <= 0.0
+        ):
             continue
 
         chunk: dict[str, np.ndarray] = {}
@@ -740,14 +745,23 @@ def convert_micro_drills_v32(
             valid_arr = np.zeros(sl, dtype=bool)
             phi_arr = np.zeros(sl, dtype=np.float32)
             sw_arr = np.zeros(sl, dtype=np.float32)
+            last_act_j = max(
+                (j for j, a in enumerate(ep_acts) if int(a) != ACTION_WAIT),
+                default=-1,
+            )
             for j in range(len(ep_rows)):
                 pos = eff_burn + j
                 acts_arr[pos] = ep_acts[j]
                 dones_arr[pos] = ep_dones[j]
-                valid_arr[pos] = ep_valid[j]
                 phi_arr[pos] = ep_phi[j]
-                if ep_valid[j]:
-                    sw_arr[pos] = np.float32(sample_weight)
+                if last_act_j >= 0 and j > last_act_j + 2:
+                    valid_arr[pos] = False
+                    sw_arr[pos] = np.float32(0.0)
+                else:
+                    valid_arr[pos] = ep_valid[j]
+                    if ep_valid[j]:
+                        mult = 3.0 if int(ep_acts[j]) != ACTION_WAIT else 1.0
+                        sw_arr[pos] = np.float32(sample_weight * mult)
             if len(ep_rows) > 0:
                 dones_arr[eff_burn + len(ep_rows) - 1] = 1.0
 
@@ -951,11 +965,13 @@ def collect_v32_shards(
         total_chunks_saved = 0
         total_wins = 0
         total_faults = 0
+        zero_play_dropped = 0
+        ab_plays = 0
         next_shard_idx = start_shard_idx
         ext = ".pt.gz" if cfg.compress else ".pt"
         t_start = time.perf_counter()
 
-        include_drills_here = bool(cfg.include_micro_drills) and (worker_id <= 0)
+        include_drills_here = bool(cfg.include_micro_drills)
 
         def _write_and_upload_manifest() -> None:
             elapsed_now = time.perf_counter() - t_start
@@ -1061,6 +1077,7 @@ def collect_v32_shards(
         slot_seat_role: dict[tuple[int, int], str] = {}
         slot_bufs: dict[tuple[int, int], dict[str, Any]] = {}
         slot_last_tick = np.zeros(n_envs, dtype=np.int32)
+        slot_ep_plays = np.zeros(n_envs, dtype=np.int32)
         next_ep_counter = resumed_eps
 
         def _choose_role() -> str:
@@ -1159,6 +1176,7 @@ def collect_v32_shards(
                     continue
                 ep_idx, d0, d1, t0, t1, seed_i = spec
                 slot_last_tick[i] = int(vb.infos[i, tick_col])
+                slot_ep_plays[i] = 0
                 for seat_i, d_self, t_self in ((0, d0, t0), (1, d1, t1)):
                     slot_bufs[(i, seat_i)] = {
                         "rows": [],
@@ -1213,8 +1231,14 @@ def collect_v32_shards(
 
             # Encode active seats and query Everlight / SearchTeacher
             actions_mat = np.full((n_envs, 2), ACTION_WAIT, dtype=np.int32)
-            fl_items: list[tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]] = []
-            fl_keys: list[tuple[int, int]] = []
+            fl_det_items: list[
+                tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]
+            ] = []
+            fl_det_keys: list[tuple[int, int]] = []
+            fl_sto_items: list[
+                tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]
+            ] = []
+            fl_sto_keys: list[tuple[int, int]] = []
             d1_envs: list[int] = []
             d1_seats: list[int] = []
             encoded_rows: dict[tuple[int, int], dict[str, np.ndarray]] = {}
@@ -1237,15 +1261,28 @@ def collect_v32_shards(
                 for env_i in active_envs:
                     role = slot_seat_role[(env_i, seat_i)]
                     if role == "everlight" and (env_i, seat_i) in slot_sids:
-                        fl_items.append(
-                            (
-                                slot_sids[(env_i, seat_i)],
-                                slot_adapters[(env_i, seat_i)],
-                                vb.observations[env_i, seat_i],
-                                vb.masks[env_i, seat_i],
-                            )
+                        item = (
+                            slot_sids[(env_i, seat_i)],
+                            slot_adapters[(env_i, seat_i)],
+                            vb.observations[env_i, seat_i],
+                            vb.masks[env_i, seat_i],
                         )
-                        fl_keys.append((env_i, seat_i))
+                        cur_ep_tick = int(vb.infos[env_i, tick_col])
+                        if bool(cfg.everlight_asym_det):
+                            if int(slot_ep_plays[env_i]) == 0 and cur_ep_tick >= 160:
+                                use_det_step = False
+                            elif cfg.mode == "specialist_a":
+                                use_det_step = seat_i == 0
+                            else:
+                                use_det_step = seat_i == (int(slot_ep_id[env_i]) % 2)
+                        else:
+                            use_det_step = not bool(cfg.everlight_sample)
+                        if use_det_step:
+                            fl_det_items.append(item)
+                            fl_det_keys.append((env_i, seat_i))
+                        else:
+                            fl_sto_items.append(item)
+                            fl_sto_keys.append((env_i, seat_i))
                     elif role == "search_d1" and teacher_d1 is not None:
                         d1_envs.append(env_i)
                         d1_seats.append(seat_i)
@@ -1272,13 +1309,32 @@ def collect_v32_shards(
                     else:
                         actions_mat[env_i, seat_i] = ACTION_WAIT
 
-            if fl_items and fl_runner is not None:
-                fl_acts = fl_runner.step_batch(fl_items, sample=bool(cfg.everlight_sample))
-                for (env_i, seat_i), act_i in zip(fl_keys, fl_acts, strict=True):
+            if fl_det_items and fl_runner is not None:
+                fl_det_acts = fl_runner.step_batch(fl_det_items, sample=False)
+                for (env_i, seat_i), act_i in zip(fl_det_keys, fl_det_acts, strict=True):
                     if bool(vb.masks[env_i, seat_i, int(act_i)]):
                         actions_mat[env_i, seat_i] = int(act_i)
                     else:
                         actions_mat[env_i, seat_i] = ACTION_WAIT
+
+            if fl_sto_items and fl_runner is not None:
+                fl_sto_acts = fl_runner.step_batch(fl_sto_items, sample=True)
+                for (env_i, seat_i), act_i in zip(fl_sto_keys, fl_sto_acts, strict=True):
+                    if bool(vb.masks[env_i, seat_i, int(act_i)]):
+                        actions_mat[env_i, seat_i] = int(act_i)
+                    else:
+                        actions_mat[env_i, seat_i] = ACTION_WAIT
+
+            for env_i in active_envs:
+                if int(actions_mat[env_i, 0]) > 0 or int(actions_mat[env_i, 1]) > 0:
+                    slot_ep_plays[env_i] += 1
+                if int(actions_mat[env_i, 0]) >= FIRST_ABILITY_ACTION:
+                    ab_plays += 1
+                if (
+                    cfg.mode == "generalist_b"
+                    and int(actions_mat[env_i, 1]) >= FIRST_ABILITY_ACTION
+                ):
+                    ab_plays += 1
 
             # Pre-step state for trajectory buffers
             pre_ticks = vb.infos[:, tick_col].copy()
@@ -1327,6 +1383,7 @@ def collect_v32_shards(
                         rate_m = float(session_eps) * 60.0 / elapsed_now
                         print(
                             f"[ShardCollector] progress: {collected_eps}/{n_episodes_target} eps "
+                            f"ab_plays={ab_plays} dropped_stalls={zero_play_dropped} "
                             f"({rate_m:.1f} eps/min, {elapsed_now:.1f}s)",
                             flush=True,
                         )
@@ -1353,11 +1410,16 @@ def collect_v32_shards(
                                 and len(buf["actions"]) >= 120
                                 and sum(1 for a in buf["actions"] if int(a) > 0) <= 2
                             ):
+                                zero_play_dropped += 1
                                 continue
                             sw = (
                                 float(cfg.win_sample_weight)
                                 if won_s
-                                else (float(cfg.loss_sample_weight) if lost_s else 1.0)
+                                else (
+                                    float(cfg.loss_sample_weight)
+                                    if lost_s
+                                    else 0.5 * float(cfg.win_sample_weight)
+                                )
                             )
                             outcome_t = 1.0 if won_s else (0.0 if lost_s else 0.5)
                             ep_dict: dict[str, Any] = {
@@ -1517,6 +1579,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--everlight-prob", type=float, default=None)
     parser.add_argument("--search-d1-prob", type=float, default=None)
     parser.add_argument("--everlight-device", default=None)
+    parser.add_argument(
+        "--everlight-asym-det",
+        dest="everlight_asym_det",
+        action="store_true",
+        default=None,
+    )
+    parser.add_argument(
+        "--no-everlight-asym-det", dest="everlight_asym_det", action="store_false"
+    )
     parser.add_argument("--compress", dest="compress", action="store_true", default=None)
     parser.add_argument("--no-compress", dest="compress", action="store_false")
     parser.add_argument("--hf-repo-id", default=None)
@@ -1555,6 +1626,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.search_d1_prob = float(args.search_d1_prob)
     if args.everlight_device is not None:
         cfg.everlight_device = str(args.everlight_device)
+    if args.everlight_asym_det is not None:
+        cfg.everlight_asym_det = bool(args.everlight_asym_det)
     if args.compress is not None:
         cfg.compress = bool(args.compress)
     if args.hf_repo_id is not None:

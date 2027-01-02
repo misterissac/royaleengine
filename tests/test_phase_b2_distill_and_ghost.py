@@ -1621,3 +1621,327 @@ def test_anchor_only_value_loss_and_stage_cli_override(tmp_path: Path) -> None:
     assert float(cmd_out[cmd_out.index("--lr") + 1]) == 7.5e-5
     assert float(cmd_out[cmd_out.index("--lr-end") + 1]) == 1.5e-5
     assert cmd_out[cmd_out.index("--anchor-only-value-loss") + 1] == "0"
+
+
+def test_path1_ability_weight_unbiased_value_trim_drills_and_ghost_flags(
+    tmp_path: Path,
+) -> None:
+    from features.encoder import ObsEncoder
+    from models import build_model_from_config
+    from scripts.kaggle_tpu_kernel import train_tpu_v32_offline
+    from training.shard_collector import convert_micro_drills_v32, episode_to_v32_chunks
+
+    # 1. Verify --type-ability-pos-weight upweights AB0 in w_type & vw_flat ignores sw=0
+    ensure_java_home()
+    inst, tbl = resolve_crforge_paths()
+    stats = CardStatsTable(tbl)
+    with VectorBattle(
+        1, 1, install=inst, tables=tbl, config=LadderConfig(decision_ticks=10, max_ticks=600)
+    ) as vb:
+        csm = stats.build_vocab_matrix(vb.vocabulary)
+        vocab_names = list(vb.vocabulary)
+        enc = ObsEncoder(vb.schema, vb.vocabulary, stats, enable_v32_obs=True)
+        d_ch = convert_micro_drills_v32(
+            enc,
+            seq_len=32,
+            burn_in=4,
+            repeats=1,
+            install=inst,
+            tables=tbl,
+            seed=2025,
+        )
+        assert len(d_ch) > 0
+        # No valid dummy trailing WAITs beyond last_act + 2
+        for ch in d_ch:
+            acts_c = ch["actions"][4:]
+            val_c = ch["valid"][4:]
+            nz = np.flatnonzero(acts_c != ACTION_WAIT)
+            if nz.size > 0:
+                last_nz = int(nz.max())
+                if last_nz + 3 < len(val_c):
+                    assert not bool(np.any(val_c[last_nz + 3 :]))
+
+    smoke_cfg = EntitySpatialZ2Config.smoke().to_dict()
+    model = build_model_from_config(csm, smoke_cfg)
+    init_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    model.train()
+
+    bsz, t_len = 2, 10
+    n_voc = len(vocab_names) + 1
+    tile_mask = torch.ones((bsz, t_len, 4, 576), dtype=torch.bool)
+    slot_mask = torch.ones((bsz, t_len, 4), dtype=torch.bool)
+    type_mask = torch.ones((bsz, t_len, 4), dtype=torch.bool)
+    gs = torch.zeros((bsz, t_len, GLOBAL_SCALAR_DIM), dtype=torch.float32)
+    gs[:, :, 7] = 0.50
+    hand_ids = torch.ones((bsz, t_len, 4), dtype=torch.long)
+    hand_meta = torch.ones((bsz, t_len, 4, HAND_META_DIM), dtype=torch.float32) * 0.5
+
+    # b=0 has sample_weight=0.0 (loss) and ACTION_WAIT; b=1 has sample_weight=1.5 and AB0 at t=5
+    acts = torch.zeros((bsz, t_len), dtype=torch.long)
+    acts[1, 5] = FIRST_ABILITY_ACTION
+    sw = torch.zeros((bsz, t_len), dtype=torch.float32)
+    sw[1, :] = 1.5
+    outs = torch.tensor([[0.0], [1.0]], dtype=torch.float32).expand(bsz, t_len).clone()
+
+    batch_zero_sw = {
+        "actions": acts[:1],
+        "dones": torch.zeros((1, t_len), dtype=torch.float32),
+        "valid": torch.ones((1, t_len), dtype=torch.bool),
+        "returns": torch.full((1, t_len), -1.0, dtype=torch.float32),
+        "outcomes": outs[:1],
+        "sample_weight": sw[:1],
+        "value_mask": torch.ones((1, t_len), dtype=torch.float32),
+        "is_spell_play": torch.zeros((1, t_len), dtype=torch.bool),
+        "is_eq_play": torch.zeros((1, t_len), dtype=torch.bool),
+        "is_wincon_bldg_play": torch.zeros((1, t_len), dtype=torch.bool),
+        "is_ability_play": torch.zeros((1, t_len), dtype=torch.bool),
+        "grid_base": torch.zeros((1, t_len, GRID_BASE_CHANNELS, 32, 18), dtype=torch.float32),
+        "grid_friendly_ids": torch.zeros((1, t_len, 32, 18), dtype=torch.long),
+        "grid_enemy_ids": torch.zeros((1, t_len, 32, 18), dtype=torch.long),
+        "global_scalars": gs[:1],
+        "hand_meta": hand_meta[:1],
+        "hand_ids": hand_ids[:1],
+        "next_id": torch.ones((1, t_len), dtype=torch.long),
+        "queue_ids": torch.ones((1, t_len, 4), dtype=torch.long),
+        "ability_champ_ids": torch.ones((1, t_len, 2), dtype=torch.long),
+        "enemy_seen_ids": torch.zeros((1, t_len, 8), dtype=torch.long),
+        "enemy_seen_meta": torch.zeros((1, t_len, 8, ENEMY_SEEN_META_DIM), dtype=torch.float32),
+        "self_cycle_ids": torch.ones((1, t_len, 8), dtype=torch.long),
+        "self_cycle_meta": torch.zeros((1, t_len, 8, SELF_CYCLE_META_DIM), dtype=torch.float32),
+        "type_mask": type_mask[:1],
+        "slot_mask": slot_mask[:1],
+        "tile_mask": tile_mask[:1],
+        "tower_archetype_ids": torch.ones((1, t_len, 2), dtype=torch.long),
+        "tower_spec_stats": torch.zeros((1, t_len, 2, TOWER_SPEC_STAT_DIM), dtype=torch.float32),
+        "tower_princess_dyn": torch.zeros(
+            (1, t_len, 4, TOWER_PRINCESS_DYN_DIM), dtype=torch.float32
+        ),
+        "tower_king_dyn": torch.zeros((1, t_len, 2, TOWER_KING_DYN_DIM), dtype=torch.float32),
+        "tower_spatial": torch.zeros(
+            (1, t_len, TOWER_SPATIAL_CHANNELS, 32, 18), dtype=torch.float32
+        ),
+        "grid_v32": torch.zeros((1, t_len, GRID_V32_CHANNELS, 32, 18), dtype=torch.float32),
+        "entity_ids": torch.zeros((1, t_len, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_mask": torch.zeros((1, t_len, MAX_ENTITY_TOKENS_V32), dtype=torch.bool),
+        "entity_pos": torch.zeros((1, t_len, MAX_ENTITY_TOKENS_V32, 2), dtype=torch.float32),
+        "entity_dir": torch.zeros(
+            (1, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_DIR_DIM), dtype=torch.float32
+        ),
+        "entity_feats": torch.zeros(
+            (1, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_INV_FEAT_DIM), dtype=torch.float32
+        ),
+        "entity_state_ids": torch.zeros((1, t_len, MAX_ENTITY_TOKENS_V32), dtype=torch.long),
+        "entity_buff_ids": torch.zeros(
+            (1, t_len, MAX_ENTITY_TOKENS_V32, ENTITY_BUFF_SLOTS), dtype=torch.long
+        ),
+        "enemy_play_ids": torch.zeros((1, t_len, ENEMY_PLAY_ROWS), dtype=torch.long),
+        "enemy_play_meta": torch.zeros(
+            (1, t_len, ENEMY_PLAY_ROWS, ENEMY_PLAY_META_DIM), dtype=torch.float32
+        ),
+    }
+    loss_sw0, st_sw0 = _compute_supervised_batch_loss(
+        model,
+        batch_zero_sw,
+        device=torch.device("cpu"),
+        use_bf16=False,
+        burn_in=2,
+        type_loss_weight=1.0,
+        slot_loss_weight=1.0,
+        tile_loss_weight=1.0,
+        value_coef=0.5,
+        v_obs_coef=0.25,
+        p_win_coef=0.25,
+        type_play_pos_weight=1.5,
+        type_ability_pos_weight=3.5,
+        slot_label_smoothing=0.02,
+        spell_weight=1.5,
+        eq_weight=2.0,
+        wb_weight=1.5,
+        ability_weight=1.5,
+        mirror_augment=False,
+        high_elixir_play_margin_coef=0.0,
+    )
+    assert float(st_sw0["type_nll"]) == 0.0
+    assert float(st_sw0["vo_loss"]) > 0.0 and float(st_sw0["pw_loss"]) > 0.0
+
+    # Ability positive weight > 1 produces a strictly larger gradient push toward P(AB0)
+    from training.tpu_xla_worker import _ACTOR_SHARD_KEYS as _ACTOR_KEYS_LOCAL
+
+    batch_ab = {k: v.clone() for k, v in batch_zero_sw.items()}
+    batch_ab["actions"] = acts[1:2]
+    batch_ab["sample_weight"] = sw[1:2]
+
+    def _p_ab0_after_step(ab_w: float) -> float:
+        m_c = build_model_from_config(csm, smoke_cfg, init_state)
+        m_c.load_state_dict(init_state, strict=True)
+        m_c.train()
+        loss_c, _ = _compute_supervised_batch_loss(
+            m_c,
+            batch_ab,
+            device=torch.device("cpu"),
+            use_bf16=False,
+            burn_in=2,
+            type_loss_weight=1.0,
+            slot_loss_weight=1.0,
+            tile_loss_weight=1.0,
+            value_coef=0.0,
+            v_obs_coef=0.0,
+            p_win_coef=0.0,
+            type_play_pos_weight=1.5,
+            type_ability_pos_weight=ab_w,
+            slot_label_smoothing=0.0,
+            spell_weight=1.0,
+            eq_weight=1.0,
+            wb_weight=1.0,
+            ability_weight=1.0,
+            mirror_augment=False,
+            high_elixir_play_margin_coef=0.0,
+        )
+        loss_c.backward()
+        m_c.eval()
+        with torch.no_grad():
+            for p in m_c.parameters():
+                if p.grad is not None:
+                    p.add_(p.grad, alpha=-0.05)
+            d_after, _, _, _ = m_c.forward_sequence(
+                {k: v.transpose(0, 1) for k, v in batch_ab.items() if k in _ACTOR_KEYS_LOCAL},
+                m_c.init_hidden(1, torch.device("cpu")),
+                batch_ab["dones"].transpose(0, 1),
+                include_critic_full=False,
+            )
+            lp_t_after, _, _ = m_c.action_head._log_probs(d_after)
+            return float(lp_t_after.reshape(t_len, 1, 4)[5, 0, 2].exp().item())
+
+    assert _p_ab0_after_step(5.0) > _p_ab0_after_step(1.0)
+
+    # 2. episode_to_v32_chunks keeps sw=0 losing episodes when value_mask > 0
+    ep_zero_sw = {
+        "obs_keys": [
+            "hand_ids",
+            "type_mask",
+            "slot_mask",
+            "tile_mask",
+            "global_scalars",
+            "grid_v32",
+        ],
+        "actions": np.zeros(16, dtype=np.int64),
+        "rewards": np.zeros(16, dtype=np.float32),
+        "dt_ticks": np.full(16, 10, dtype=np.int32),
+        "dones": np.zeros(16, dtype=np.float32),
+        "valid": np.ones(16, dtype=bool),
+        "phi_hp": np.zeros(16, dtype=np.float32),
+        "sample_weight": np.zeros(16, dtype=np.float32),
+        "value_mask": np.ones(16, dtype=np.float32),
+        "outcome_target": 0.0,
+        "hand_ids": np.ones((16, 4), dtype=np.int16),
+        "type_mask": np.ones((16, 4), dtype=bool),
+        "slot_mask": np.ones((16, 4), dtype=bool),
+        "tile_mask": np.ones((16, 4, 576), dtype=bool),
+        "global_scalars": np.zeros((16, GLOBAL_SCALAR_DIM), dtype=np.float32),
+        "grid_v32": np.zeros((16, GRID_V32_CHANNELS, 32, 18), dtype=np.float32),
+    }
+    kept = episode_to_v32_chunks(
+        ep_zero_sw,
+        np.zeros((n_voc, 24), dtype=np.float32),
+        seq_len=16,
+        burn_in=4,
+        gamma=0.998,
+        decision_ticks=10,
+        vocab_names=vocab_names,
+    )
+    assert len(kept) == 1
+    assert float(kept[0]["value_mask"].sum()) == 16.0
+    assert float(kept[0]["sample_weight"].sum()) == 0.0
+
+    # 3. Verify --prefix-suffix _v2 routing in train_tpu_v32_offline.main
+    sh_v2 = tmp_path / "sh_v2"
+    anc_v2 = tmp_path / "anc_v2"
+    sh_v2.mkdir()
+    anc_v2.mkdir()
+    for p in (sh_v2 / "s0.pt", anc_v2 / "a0.pt"):
+        torch.save({"actions": torch.zeros((2, 8), dtype=torch.long)}, p)
+    captured_v2: list[list[str]] = []
+    orig_run2 = train_tpu_v32_offline._run
+    try:
+        train_tpu_v32_offline._run = lambda cmd, **kw: captured_v2.append(list(cmd))
+        rc2 = train_tpu_v32_offline.main(
+            [
+                "--config",
+                str(REPO_ROOT / "configs" / "phase_b2_pretrain_v32.yaml"),
+                "--stage",
+                "ghost_distill_a",
+                "--prefix-suffix",
+                "_v2",
+                "--no-hf",
+                "--use-tpu",
+                "0",
+                "--shard-dir",
+                str(sh_v2),
+                "--anchor-shard-dir",
+                str(anc_v2),
+                "--out-dir",
+                str(tmp_path / "out_v2"),
+                "--ckpt-in",
+                "none",
+            ]
+        )
+        assert rc2 == 0
+    finally:
+        train_tpu_v32_offline._run = orig_run2
+    assert len(captured_v2) == 1
+    c2 = captured_v2[0]
+    assert "--type-ability-pos-weight" in c2
+    assert float(c2[c2.index("--type-ability-pos-weight") + 1]) == 3.5
+    assert c2[c2.index("--epochs") + 1] == "2"
+    assert float(c2[c2.index("--lr") + 1]) == 8.0e-5
+    assert c2[c2.index("--anchor-shards-per-group") + 1] == "4"
+
+    # 4. ghost_review_match with require_win=True & ghost_opp_mode="adaptive_generalist"
+    from sim.deck_pool import META_OPPONENT_DECKS
+
+    with VectorBattle(
+        1,
+        1,
+        install=inst,
+        tables=tbl,
+        config=LadderConfig(decision_ticks=10, max_ticks=600, arena=default_arena(tbl)),
+    ) as vb_r:
+        vb_r.reset(
+            [707],
+            list(HOG_26_EQ.cards),
+            list(META_OPPONENT_DECKS[0].cards),
+            slots0=list(HOG_26_EQ.slots),
+            slots1=list(META_OPPONENT_DECKS[0].slots),
+        )
+        for _ in range(5):
+            vb_r.actions[0, 0] = ACTION_WAIT
+            vb_r.actions[0, 1] = ACTION_WAIT
+            vb_r.step()
+        r_json = SnapshotManager.export_replay(vb_r, 0)
+    rec_gw = LostMatchRecord(
+        replay_json=r_json,
+        deck0=HOG_26_EQ,
+        deck1=META_OPPONENT_DECKS[0],
+        opp_action_trace={},
+        start_tick=20,
+        orig_final_phi=-0.5,
+        orig_crown_diff=-1,
+        orig_lost_chunks=[],
+    )
+    gw_cfg = GhostReviewConfig(
+        num_ghosts=2,
+        use_search_ghosts=False,
+        search_ghost_indices=(),
+        ghost_opp_mode="adaptive_generalist",
+        require_win=True,
+        min_phi_improvement=-999.0,
+        seq_len=32,
+        burn_in=4,
+        max_ticks=400,
+        threads=2,
+        seed=707,
+    )
+    ch_gw, st_gw = ghost_review_match(rec_gw, model, gw_cfg, generalist_model=model)
+    assert st_gw.faults == 0
+    assert st_gw.improved_matches == 0
+    assert ch_gw == []

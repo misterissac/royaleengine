@@ -26,11 +26,12 @@ model:
 collector:
   mode: generalist_b
   deck_pool: expanded
-  teacher: mixed
-  everlight_prob: 0.75
+  teacher: everlight
+  everlight_prob: 1.0
   search_d1_prob: 0.0
   everlight_device: auto
   everlight_sample: true
+  everlight_asym_det: true
   num_envs: 8
   threads: 2
   decision_ticks: 10
@@ -39,7 +40,7 @@ collector:
   max_ticks: 0
   level: 11
   tower_level: 11
-  episodes_total: 2500
+  episodes_total: 3000
   episodes_per_shard: 50
   compress: true
   drop_zero_play_draws: true
@@ -48,13 +49,13 @@ collector:
   gamma: 0.998
   keep_policy: all_weighted
   win_sample_weight: 1.5
-  loss_sample_weight: 0.5
+  loss_sample_weight: 0.0
   enable_v32_obs: true
   potential_mode: hp_point_weighted
   exact_gauge_dropout_p: 0.25
   gauge_mask_dropout_p: 0.10
   include_micro_drills: true
-  micro_drill_repeats: 4
+  micro_drill_repeats: 2
   micro_drill_weight: 1.5
   mine_contrastive_eq: true
   lethal_eq_hp_threshold: 0.18
@@ -68,13 +69,15 @@ collector:
 
 ghost_review:
   num_ghosts: 8
-  doctrine_fracs: [0.25, 0.20, 0.35, 0.50, 0.30, 0.40, 0.25, 0.45]
-  ghost_temperatures: [0.0, 0.45, 0.65, 0.85, 0.55, 0.75, 0.95, 0.35]
+  doctrine_fracs: [0.15, 0.10, 0.20, 0.30, 0.15, 0.25, 0.20, 0.25]
+  ghost_temperatures: [0.0, 0.25, 0.35, 0.45, 0.25, 0.35, 0.50, 0.0]
   search_ghost_indices: [0, 7]
   use_search_ghosts: true
   search_num_worlds: 1
   search_num_candidates: 4
   min_phi_improvement: 0.05
+  ghost_opp_mode: adaptive_everlight
+  require_win: true
   ghost_sample_weight: 2.0
   negative_eq_sample_weight: 1.5
   seq_len: 64
@@ -91,9 +94,9 @@ ghost_review:
   wasteful_eq_hp_threshold: 0.70
   anti_eq_cannon_min_row: 12
   pre_blunder_lead_ticks: 160
-  opp_mode: mixed
-  everlight_prob: 0.70
-  generalist_prob: 0.20
+  opp_mode: everlight
+  everlight_prob: 1.0
+  generalist_prob: 0.0
   everlight_sample: true
   matches_per_shard: 50
   compress: true
@@ -116,6 +119,7 @@ worker:
   v_obs_coef: 0.25
   p_win_coef: 0.25
   type_play_pos_weight: 1.5
+  type_ability_pos_weight: 3.5
   slot_label_smoothing: 0.02
   spell_weight: 1.5
   eq_weight: 2.0
@@ -124,6 +128,12 @@ worker:
   alpha_stage: 1.0
   beta_hp: 0.20
   contrastive_eq_coef: 0.25
+  ghost_epochs: 2
+  ghost_lr: 8.0e-5
+  ghost_lr_end: 2.0e-5
+  ghost_contrastive_eq_coef: 0.30
+  ghost_anchor_shards_per_group: 4
+  ghost_anchor_only_value_loss: true
   critic_warmup_epochs: 1
   max_grad_norm: 1.0
   mirror_augment: false

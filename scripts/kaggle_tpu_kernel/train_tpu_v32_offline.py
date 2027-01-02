@@ -286,6 +286,8 @@ def build_worker_command(
         str(float(worker_cfg.get("p_win_coef", 0.25))),
         "--type-play-pos-weight",
         str(float(worker_cfg.get("type_play_pos_weight", 1.5))),
+        "--type-ability-pos-weight",
+        str(float(worker_cfg.get("type_ability_pos_weight", 3.5))),
         "--slot-label-smoothing",
         str(float(worker_cfg.get("slot_label_smoothing", 0.02))),
         "--spell-weight",
@@ -364,9 +366,11 @@ def resolve_stage_settings(
         }
     if st == "ghost_distill_a":
         worker_cfg["critic_warmup_epochs"] = 0
-        worker_cfg["lr"] = 1.5e-4
-        worker_cfg["lr_end"] = 3.0e-5
-        worker_cfg["contrastive_eq_coef"] = 0.35
+        worker_cfg["lr"] = float(worker_cfg.get("ghost_lr", 1.5e-4))
+        worker_cfg["lr_end"] = float(worker_cfg.get("ghost_lr_end", 3.0e-5))
+        worker_cfg["contrastive_eq_coef"] = float(
+            worker_cfg.get("ghost_contrastive_eq_coef", 0.35)
+        )
         worker_cfg["epochs"] = int(worker_cfg.get("ghost_epochs", 4))
         worker_cfg["anchor_shards_per_group"] = int(
             worker_cfg.get("ghost_anchor_shards_per_group", 2)
@@ -427,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
         "--sync-prefix",
         default=os.environ.get("ROYALE_SYNC_PREFIX", ""),
     )
+    parser.add_argument(
+        "--prefix-suffix",
+        default=os.environ.get("ROYALE_PREFIX_SUFFIX", ""),
+    )
     parser.add_argument("--no-hf", action="store_true")
     parser.add_argument("--use-tpu", type=int, default=-1)
     parser.add_argument("--batch-seqs", type=int, default=0)
@@ -444,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--high-elixir-play-min-elixir", type=float, default=0.0)
     parser.add_argument("--high-elixir-play-margin", type=float, default=-1.0)
     parser.add_argument("--high-elixir-play-margin-coef", type=float, default=-1.0)
+    parser.add_argument("--type-ability-pos-weight", type=float, default=0.0)
     args = parser.parse_args(argv)
 
     is_kaggle = Path("/kaggle/working").is_dir()
@@ -480,6 +489,11 @@ def main(argv: list[str] | None = None) -> int:
     worker_cfg = dict(cfg.get("worker") or {})
     model_cfg = dict(cfg.get("model") or {})
     stage_info = resolve_stage_settings(args.stage, sync_cfg, worker_cfg)
+    suf = str(args.prefix_suffix or "").strip()
+    if suf:
+        for key in ("shard_prefix", "sync_prefix", "init_prefix", "anchor_prefix"):
+            if stage_info.get(key):
+                stage_info[key] = f"{stage_info[key].rstrip('/')}{suf}"
     if args.use_tpu in (0, 1):
         worker_cfg["use_tpu"] = bool(args.use_tpu)
     if args.batch_seqs > 0:
@@ -512,6 +526,8 @@ def main(argv: list[str] | None = None) -> int:
         worker_cfg["high_elixir_play_margin"] = float(args.high_elixir_play_margin)
     if args.high_elixir_play_margin_coef >= 0.0:
         worker_cfg["high_elixir_play_margin_coef"] = float(args.high_elixir_play_margin_coef)
+    if args.type_ability_pos_weight > 0.0:
+        worker_cfg["type_ability_pos_weight"] = float(args.type_ability_pos_weight)
 
     stage_tag = str(args.stage or "default").strip().lower() or "default"
     run_base = (

@@ -130,6 +130,7 @@ def _compute_supervised_batch_loss(
     v_obs_coef: float,
     p_win_coef: float,
     type_play_pos_weight: float,
+    type_ability_pos_weight: float = 3.5,
     slot_label_smoothing: float,
     spell_weight: float,
     eq_weight: float,
@@ -218,13 +219,12 @@ def _compute_supervised_batch_loss(
     acts_flat = acts.reshape(n_flat)
     valid_flat = valid.reshape(n_flat)
     valid_f = valid_flat.float()
-    sw_flat = sample_w.reshape(n_flat) * valid_f
     val_mask_f = (
         batch["value_mask"].to(device, non_blocking=nb).transpose(0, 1).float().reshape(n_flat)
         if "value_mask" in batch
         else torch.ones_like(valid_f)
     )
-    vw_flat = sw_flat * val_mask_f
+    vw_flat = valid_f * val_mask_f
     vw_sum = vw_flat.sum().clamp_min(1.0)
     rets_flat = rets.reshape(n_flat)
     out_flat = outcomes.reshape(n_flat)
@@ -256,6 +256,7 @@ def _compute_supervised_batch_loss(
     tile_legal = slot_tile_mask.gather(-1, a_tile.unsqueeze(-1)).squeeze(-1)
 
     is_play = valid_flat & is_play_raw & type_legal & slot_legal & tile_legal
+    is_ab_act = valid_flat & (is_ab0 | is_ab1) & type_legal
     policy_valid = valid_flat & type_legal & (dist_f.type_mask.sum(dim=-1) > 1)
     has_ceq = "contrastive_eq_sign" in batch
     if has_ceq:
@@ -289,9 +290,13 @@ def _compute_supervised_batch_loss(
     else:
         hi_clean = torch.zeros_like(policy_valid)
     pos_w = torch.where(
-        is_play,
-        torch.full_like(valid_f, float(type_play_pos_weight)),
-        torch.ones_like(valid_f),
+        is_ab_act,
+        torch.full_like(valid_f, float(type_ability_pos_weight)),
+        torch.where(
+            is_play,
+            torch.full_like(valid_f, float(type_play_pos_weight)),
+            torch.ones_like(valid_f),
+        ),
     )
     if float(high_elixir_wait_weight) != 1.0:
         pos_w = torch.where(
@@ -1002,6 +1007,9 @@ def _train_worker_fn(rank: int, flags: dict[str, Any]) -> None:
                         v_obs_coef=float(flags["v_obs_coef"]),
                         p_win_coef=float(flags["p_win_coef"]),
                         type_play_pos_weight=float(flags["type_play_pos_weight"]),
+                        type_ability_pos_weight=float(
+                            flags.get("type_ability_pos_weight", 3.5)
+                        ),
                         slot_label_smoothing=float(flags["slot_label_smoothing"]),
                         spell_weight=float(flags["spell_weight"]),
                         eq_weight=float(flags["eq_weight"]),
@@ -1238,6 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--v-obs-coef", type=float, default=0.5)
     parser.add_argument("--p-win-coef", type=float, default=0.5)
     parser.add_argument("--type-play-pos-weight", type=float, default=1.5)
+    parser.add_argument("--type-ability-pos-weight", type=float, default=3.5)
     parser.add_argument("--slot-label-smoothing", type=float, default=0.05)
     parser.add_argument("--spell-weight", type=float, default=2.0)
     parser.add_argument("--eq-weight", type=float, default=2.5)
@@ -1296,6 +1305,7 @@ def main(argv: list[str] | None = None) -> int:
         "v_obs_coef": float(args.v_obs_coef),
         "p_win_coef": float(args.p_win_coef),
         "type_play_pos_weight": float(args.type_play_pos_weight),
+        "type_ability_pos_weight": float(args.type_ability_pos_weight),
         "slot_label_smoothing": float(args.slot_label_smoothing),
         "spell_weight": float(args.spell_weight),
         "eq_weight": float(args.eq_weight),

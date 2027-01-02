@@ -91,6 +91,10 @@ class GhostReviewConfig:
     anti_eq_cannon_min_row: int = 12
     pre_blunder_lead_ticks: int = 160
     opp_mode: Literal["everlight", "search_d0", "generalist_b", "mixed"] = "mixed"
+    ghost_opp_mode: Literal[
+        "adaptive_everlight", "adaptive_generalist", "frozen_trace"
+    ] = "frozen_trace"
+    require_win: bool = False
     everlight_prob: float = 0.70
     generalist_prob: float = 0.20
     everlight_sample: bool = True
@@ -789,6 +793,9 @@ def ghost_review_match(
     encoder: ObsEncoder | None = None,
     opp_fallback: SearchTeacher | None = None,
     search_policy: RolloutSearchPolicy | None = None,
+    fl_runner: FirstLightBatchedPolicyOpponent | None = None,
+    fl_catalog: FirstLightCatalogIndex | None = None,
+    generalist_model: torch.nn.Module | None = None,
 ) -> tuple[list[dict[str, np.ndarray]], GhostReviewStats]:
     """Run `cfg.num_ghosts` counterfactual branches on one lost match and mine winning chunks."""
     ensure_java_home()
@@ -886,6 +893,51 @@ def ghost_review_match(
         rng = np.random.default_rng(int(cfg.seed) + int(record.start_tick))
         hx_all = model.init_hidden(n_ghosts, dev)
         search_set = set(cfg.search_ghost_indices) if cfg.use_search_ghosts else set()
+        use_live_el = (
+            cfg.ghost_opp_mode == "adaptive_everlight"
+            and fl_runner is not None
+            and fl_catalog is not None
+        )
+        use_live_gen = (
+            not use_live_el
+            and cfg.ghost_opp_mode in ("adaptive_everlight", "adaptive_generalist")
+            and generalist_model is not None
+        )
+        hx_gen_g = (
+            generalist_model.init_hidden(n_ghosts, dev)
+            if (use_live_gen and generalist_model is not None)
+            else None
+        )
+        opp_fl_sids: dict[int, str] = {}
+        opp_fl_adapters: dict[int, CrforgeToFirstLightAdapter] = {}
+        if use_live_el and fl_runner is not None and fl_catalog is not None:
+            for g in range(n_ghosts):
+                sid_g = f"gr_opp_w{cfg.worker_id}_{record.start_tick}_{g}"
+                try:
+                    ad_g = CrforgeToFirstLightAdapter(
+                        fl_catalog,
+                        s,
+                        vb_ghosts.vocabulary,
+                        seat=1,
+                        own_deck=record.deck1.cards,
+                        own_slots=record.deck1.slots,
+                        enemy_deck=record.deck0.cards,
+                        enemy_slots=record.deck0.slots,
+                        own_tower_troop=record.deck1.tower_troop,
+                        enemy_tower_troop=record.deck0.tower_troop,
+                        episode_id=sid_g,
+                        seed=int(cfg.seed) + g + 1,
+                    )
+                    fl_runner.start_session(
+                        sid_g,
+                        ad_g,
+                        vb_ghosts.observations[g, 1],
+                        vb_ghosts.masks[g, 1],
+                    )
+                    opp_fl_sids[g] = sid_g
+                    opp_fl_adapters[g] = ad_g
+                except KeyError:
+                    pass
 
         bufs: list[dict[str, Any]] = [
             {
@@ -994,6 +1046,47 @@ def ghost_review_match(
                         for pos_i, g in enumerate(ns_g):
                             batched_actions[g] = int(greedy_b[pos_i])
 
+            opp_batched_actions: dict[int, int] = {}
+            if use_live_el and fl_runner is not None:
+                el_items_g: list[
+                    tuple[str, CrforgeToFirstLightAdapter, np.ndarray, np.ndarray]
+                ] = []
+                el_gs: list[int] = []
+                for g in active:
+                    if g in opp_fl_sids and g in opp_fl_adapters:
+                        el_items_g.append(
+                            (
+                                opp_fl_sids[g],
+                                opp_fl_adapters[g],
+                                vb_ghosts.observations[g, 1],
+                                vb_ghosts.masks[g, 1],
+                            )
+                        )
+                        el_gs.append(g)
+                if el_items_g:
+                    el_acts_g = fl_runner.step_batch(el_items_g, sample=False)
+                    for g, act1 in zip(el_gs, el_acts_g, strict=True):
+                        opp_batched_actions[g] = int(act1)
+            elif use_live_gen and generalist_model is not None and hx_gen_g is not None:
+                eb1_g = encoder.encode_batch(
+                    vb_ghosts.observations[active, 1],
+                    vb_ghosts.masks[active, 1],
+                    opp_obs=vb_ghosts.observations[active, 0],
+                    opp_tier=2,
+                    stream_ids=[n_ghosts + g for g in active],
+                )
+                with torch.inference_mode():
+                    dist1_g, _, _, nhx_gen_g = _model_forward_step(
+                        generalist_model,
+                        eb1_g.to_torch(dev),
+                        hx_gen_g[:, active],
+                        doctrine_frac=0.0,
+                    )
+                    hx_gen_g[:, active] = nhx_gen_g
+                    gen_acts_g = generalist_model.action_head.greedy(dist1_g).tolist()
+                for g, act1 in zip(active, gen_acts_g, strict=True):
+                    opp_batched_actions[g] = int(act1)
+
             for idx_a, g in enumerate(active):
                 row_d = _extract_batch_row_dict(eb, idx_a, include_priv=True)
                 if bufs[g]["obs_keys"] is None:
@@ -1038,17 +1131,23 @@ def ghost_review_match(
                         if bool(is_eq_lut[int(eb.hand_ids[idx_a, sl])]):
                             bufs[g]["lethal_eq_hits"] += 1
 
-                # Opponent replays frozen recorded action if still legal, else SearchTeacher(d=0)
-                cur_tick = int(vb_ghosts.infos[g, tick_col])
-                rec_a1 = record.opp_action_trace.get(cur_tick)
-                if rec_a1 is not None and bool(vb_ghosts.masks[g, 1, int(rec_a1)]):
-                    a1 = int(rec_a1)
+                # Reactive opponent (Everlight/Generalist B) or frozen trace + SearchTeacher(d=0)
+                if g in opp_batched_actions:
+                    rec_a1 = int(opp_batched_actions[g])
+                    a1 = rec_a1 if bool(vb_ghosts.masks[g, 1, rec_a1]) else ACTION_WAIT
                 else:
-                    a1 = int(
-                        opp_fallback(vb_ghosts.observations[g, 1], vb_ghosts.masks[g, 1], rng)
-                    )
-                    if not bool(vb_ghosts.masks[g, 1, a1]):
-                        a1 = ACTION_WAIT
+                    cur_tick = int(vb_ghosts.infos[g, tick_col])
+                    rec_a1 = record.opp_action_trace.get(cur_tick)
+                    if rec_a1 is not None and bool(vb_ghosts.masks[g, 1, int(rec_a1)]):
+                        a1 = int(rec_a1)
+                    else:
+                        a1 = int(
+                            opp_fallback(
+                                vb_ghosts.observations[g, 1], vb_ghosts.masks[g, 1], rng
+                            )
+                        )
+                        if not bool(vb_ghosts.masks[g, 1, a1]):
+                            a1 = ACTION_WAIT
 
                 actions_mat[g, 0] = a0
                 actions_mat[g, 1] = a1
@@ -1077,6 +1176,10 @@ def ghost_review_match(
                             s, vb_ghosts.observations[g, 0], mode=cfg.potential_mode
                         )
                     )
+                    old_opp_sid = opp_fl_sids.pop(g, None)
+                    if old_opp_sid is not None and fl_runner is not None:
+                        fl_runner.end_session(old_opp_sid)
+                    opp_fl_adapters.pop(g, None)
                     done_flags[g] = True
 
             if not bool(np.all(done_flags)):
@@ -1118,7 +1221,11 @@ def ghost_review_match(
         if best_g is not None:
             best_win, best_cd, best_phi = best_key
             phi_gain = float(best_phi - record.orig_final_phi)
-            improved = (best_win == 1) or (phi_gain >= float(cfg.min_phi_improvement))
+            improved = (
+                (best_win == 1)
+                if bool(cfg.require_win)
+                else ((best_win == 1) or (phi_gain >= float(cfg.min_phi_improvement)))
+            )
             if improved and bufs[best_g]["rows"]:
                 buf = bufs[best_g]
                 ep_dict: dict[str, Any] = {
@@ -1190,6 +1297,11 @@ def ghost_review_match(
         )
         return saved_chunks, match_stats
     finally:
+        if fl_runner is not None:
+            for sid_g in list(opp_fl_sids.values()):
+                fl_runner.end_session(sid_g)
+        opp_fl_sids.clear()
+        opp_fl_adapters.clear()
         if owns_search and search_policy is not None:
             search_policy.close()
         if owns_fallback and opp_fallback is not None:
@@ -1232,8 +1344,17 @@ def run_ghost_review(
 
     fl_runner: FirstLightBatchedPolicyOpponent | None = None
     fl_catalog: FirstLightCatalogIndex | None = None
-    if records is None:
-        fl_runner, fl_catalog = _spawn_everlight_if_needed(cfg)
+    if records is None or cfg.ghost_opp_mode == "adaptive_everlight":
+        need_el_spawn = (
+            cfg.opp_mode in ("everlight", "mixed")
+            or cfg.ghost_opp_mode == "adaptive_everlight"
+        )
+        if need_el_spawn:
+            orig_opp_mode = cfg.opp_mode
+            if orig_opp_mode not in ("everlight", "mixed"):
+                cfg.opp_mode = "mixed"
+            fl_runner, fl_catalog = _spawn_everlight_if_needed(cfg)
+            cfg.opp_mode = orig_opp_mode
 
     try:
         if "card_stats_matrix" in ckpt:
@@ -1247,7 +1368,10 @@ def run_ghost_review(
         model = build_model_from_config(card_stats_matrix, ckpt["model_config"], state).to(dev)
         model.load_state_dict_compat(state, zero_init_new_branches=False)
         model.eval()
-        generalist_model = _load_generalist_model(cfg, dev) if records is None else None
+        need_gen = (
+            records is None and cfg.opp_mode in ("generalist_b", "mixed")
+        ) or cfg.ghost_opp_mode in ("adaptive_everlight", "adaptive_generalist")
+        generalist_model = _load_generalist_model(cfg, dev) if need_gen else None
 
         out_path = Path(out_dir).expanduser().resolve()
         out_path.mkdir(parents=True, exist_ok=True)
@@ -1400,6 +1524,9 @@ def run_ghost_review(
                         encoder=encoder,
                         opp_fallback=opp_fb,
                         search_policy=search_pol,
+                        fl_runner=fl_runner,
+                        fl_catalog=fl_catalog,
+                        generalist_model=generalist_model,
                     )
                     wave_chunks.extend(ch)
                     agg.matches_reviewed += st.matches_reviewed
@@ -1539,6 +1666,17 @@ def main(argv: list[str] | None = None) -> int:
         choices=["everlight", "search_d0", "generalist_b", "mixed"],
         default=None,
     )
+    parser.add_argument(
+        "--ghost-opp-mode",
+        choices=["adaptive_everlight", "adaptive_generalist", "frozen_trace"],
+        default=None,
+    )
+    parser.add_argument(
+        "--require-win", dest="require_win", action="store_true", default=None
+    )
+    parser.add_argument(
+        "--no-require-win", dest="require_win", action="store_false"
+    )
     parser.add_argument("--generalist-ckpt", default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--everlight-device", default=None)
@@ -1567,6 +1705,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.num_ghosts = int(args.num_ghosts)
     if args.opp_mode is not None:
         cfg.opp_mode = args.opp_mode
+    if args.ghost_opp_mode is not None:
+        cfg.ghost_opp_mode = args.ghost_opp_mode
+    if args.require_win is not None:
+        cfg.require_win = bool(args.require_win)
     if args.generalist_ckpt is not None:
         cfg.generalist_ckpt = str(args.generalist_ckpt)
     if args.device is not None:
